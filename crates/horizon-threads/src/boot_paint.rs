@@ -95,7 +95,7 @@ pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[
         // then the sizes in dp (the wordmark at `DISPLAY`, the console at
         // `MICRO` with 1.5 line heights).
         let density = (w / 1040.0).min(h / 700.0).clamp(1.0, 4.0);
-        let size = ((w / density / 16.0).clamp(40.0, 96.0) * density).round();
+        let size = ((w / density / 24.0).clamp(40.0, 72.0) * density).round();
         let line = 11.0 * density * 1.5;
         let pad = 16.0 * density;
         let face = |px: i32, weight: i32, name: &str| {
@@ -125,7 +125,7 @@ pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[
         let old_mark = SelectObject(hdc, mark);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, WORDMARK);
-        let text: Vec<u16> = "Horizon".encode_utf16().collect();
+        let text: Vec<u16> = "Always and Forever".encode_utf16().collect();
         let mut mark_rect = RECT {
             left: 0,
             top: top as i32,
@@ -142,7 +142,7 @@ pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[
         let tagline = face(small as i32, 400, "Geist Mono");
         let old_tagline = SelectObject(hdc, tagline);
         SetTextColor(hdc, CONSOLE);
-        let tagline_text: Vec<u16> = "Rust based minecraft client".encode_utf16().collect();
+        let tagline_text: Vec<u16> = "Love edition".encode_utf16().collect();
         let tagline_top = top + size * 1.45 + small * 0.6;
         let mut tagline_rect = RECT {
             left: 0,

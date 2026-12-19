@@ -153,7 +153,10 @@ impl Title {
                         ];
                     }
                 }
-                let mut version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
+                let mut version = format!(
+                    "Always and Forever {} (Horizon NX, Ely.by)",
+                    horizon_core::VANILLA_VERSION
+                );
                 // The Switch build names itself: what an update changes.
                 if cfg!(target_os = "horizon") {
                     use crate::switch_update::{Version, current_version};
@@ -225,7 +228,7 @@ impl Title {
                 let state = self
                     .sign_in
                     .as_ref()
-                    .map(horizon_client_render::msa::SignIn::state);
+                    .map(horizon_client_render::ely_signin::SignIn::state);
                 let (message, _) = account_lines(state.as_ref());
                 let mut lines = Vec::new();
                 for (text, color) in &message {
@@ -241,7 +244,7 @@ impl Title {
                 centered(
                     atlas,
                     batch,
-                    &lang::get_or("horizon.account.title", "Microsoft Account"),
+                    &lang::get_or("horizon.ely.title", "Ely.by Account"),
                     top,
                     u32::MAX,
                 );

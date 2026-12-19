@@ -9,8 +9,9 @@ use crate::{
 use horizon_protocol::rsa::RsaPublicKey;
 use std::time::Duration;
 
-/// Mojang's services discovery document.
-pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
+/// The default services: Ely.by's built-in document (`horizon_core::ely`; this fork signs in
+/// with Ely.by only). Mojang's was `https://discovery.minecraftservices.com/minecraft/client`.
+pub const DEFAULT_DISCOVERY: &str = horizon_core::ely::DISCOVERY_URL;
 
 /// The discovery document's URL: `HORIZON_API_DISCOVERY` overrides it like
 /// authlib's discovery-host system property (the value after `-D`).
@@ -47,7 +48,11 @@ pub fn find_by_name(discovery: &str, name: &str) -> Option<NameAndId> {
         .timeout(Duration::from_secs(15))
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
         .build();
-    let doc = json::parse(&agent.get(discovery).call().ok()?.into_string().ok()?, true).ok()?;
+    let text = match horizon_core::ely::builtin_discovery(discovery) {
+        Some(d) => d.to_owned(),
+        None => agent.get(discovery).call().ok()?.into_string().ok()?,
+    };
+    let doc = json::parse(&text, true).ok()?;
     let url = endpoint(&doc, "profiles", "getByName")?.replace("{name}", &name.to_lowercase());
     found(&agent.get(&url).call().ok()?.into_string().ok()?, name)
 }
@@ -59,7 +64,11 @@ pub fn find_by_id(discovery: &str, id: u128) -> Option<NameAndId> {
         .timeout(Duration::from_secs(15))
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
         .build();
-    let doc = json::parse(&agent.get(discovery).call().ok()?.into_string().ok()?, true).ok()?;
+    let text = match horizon_core::ely::builtin_discovery(discovery) {
+        Some(d) => d.to_owned(),
+        None => agent.get(discovery).call().ok()?.into_string().ok()?,
+    };
+    let doc = json::parse(&text, true).ok()?;
     let url =
         endpoint(&doc, "session", "getProfileById")?.replace("{profileId}", &format!("{id:032x}"));
     let separator = if url.contains('?') { '&' } else { '?' };
@@ -85,10 +94,20 @@ pub fn fetch_profile_key_keys(discovery: &str) -> Result<Vec<RsaPublicKey>, &'st
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
         .build();
     let get = |url: &str| agent.get(url).call().ok()?.into_string().ok();
-    let doc = get(discovery)
-        .and_then(|d| json::parse(&d, true).ok())
-        .ok_or(FAILED)?;
+    // Ely.by's built-in document and keys are answered here: `ely:` is no URL to fetch.
+    let doc = match horizon_core::ely::builtin_discovery(discovery) {
+        Some(d) => Some(d.to_owned()),
+        None => get(discovery),
+    }
+    .and_then(|d| json::parse(&d, true).ok())
+    .ok_or(FAILED)?;
     let url = endpoint(&doc, "authentication", "getPublicKeys").ok_or(FAILED)?;
+    if horizon_core::ely::is_builtin_public_keys(&url) {
+        let meta = get(horizon_core::ely::AUTHLIB_INJECTOR_META);
+        // A malformed fetched key must not cost the built-in ones.
+        return profile_key_keys(&horizon_core::ely::public_keys_answer(meta.as_deref()))
+            .or_else(|_| profile_key_keys(&horizon_core::ely::public_keys_answer(None)));
+    }
     profile_key_keys(&get(&url).ok_or(FAILED)?)
 }
 

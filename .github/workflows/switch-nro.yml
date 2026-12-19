@@ -1,4 +1,5 @@
-# Builds horizon.nro (the Nintendo Switch homebrew build) with packaging/switch/build.sh:
+# Builds horizon.nro ("Always and Forever", Seth's Ely.by-only build of Horizon NX) with
+# packaging/switch/build.sh:
 # docs/switch.md. Run it from the Actions tab (Run workflow), or push to switch-build.
 #
 # The build's log is also committed to the ci-logs branch (switch-nro/<run>.log), so that it can
@@ -42,11 +43,8 @@ env:
   MESA_SWITCH_REV: ${{ inputs.driver != 'public' && '7789c1de1d42120b3032696ad71d5b9a736a8d4f' || '606441c90e459028a50fca352daebfc20211f890' }}
   # The public driver hangs the GPU with NAK's plat and ofold passes (horizon-nx lib.rs); 0.1.0's doesn't.
   HORIZON_NX_NAK_SAFE: ${{ inputs.driver != 'public' && '0' || '' }}
-  # The Azure app for the title screen's Microsoft sign-in (crates/horizon-client-render/src/msa.rs),
-  # from the repository's secret so that the source doesn't carry it and a fork brings its own.
-  # A device-code client has no secret of its own: the ID still ends up in the built program, and
-  # Mojang has to approve it before the Minecraft step accepts it. Without it, sign-in is off.
-  HORIZON_MSA_CLIENT_ID: ${{ secrets.HORIZON_MSA_CLIENT_ID }}
+  # "Always and Forever" signs in with Ely.by only (crates/horizon-client-render/src/ely_signin.rs):
+  # no Azure app, no secret.
 
 jobs:
   nro:
@@ -119,13 +117,6 @@ jobs:
           else
             export VERSION="dev ${GITHUB_SHA::7}"
           fi
-          if [ -z "$HORIZON_MSA_CLIENT_ID" ]; then
-            if [ -n "$release" ]; then
-              echo "::error::The HORIZON_MSA_CLIENT_ID secret is missing (Settings > Secrets and variables > Actions): a release without it would have no Microsoft sign-in."
-              exit 1
-            fi
-            echo "::warning::No HORIZON_MSA_CLIENT_ID secret: this test build has no Microsoft sign-in." | tee -a build.log
-          fi
           JOBS=4 horizon-nx/packaging/switch/build.sh nro 2>&1 | tee -a build.log
 
       - name: Package
@@ -165,12 +156,12 @@ jobs:
           gh release create "$TAG" "$zip_name" horizon.nro horizon.nro.sha256 release.json \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "Horizon NX ${TAG}" \
+            --title "Always and Forever (Switch) ${TAG}" \
             --notes-file horizon-nx/packaging/switch/release-notes.md
 
       - uses: actions/upload-artifact@v4
         with:
-          name: horizon-switch-${{ github.sha }}
+          name: always-and-forever-switch-${{ github.sha }}
           path: out
           if-no-files-found: error
 

@@ -9,8 +9,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// MinecraftServicesEnvironment.PROD.
-pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
+/// The default services: Ely.by's, built in (this fork signs in with Ely.by only; see
+/// `horizon_core::ely`). Mojang's document was
+/// `https://discovery.minecraftservices.com/minecraft/client`.
+pub const DEFAULT_DISCOVERY: &str = horizon_core::ely::DISCOVERY_URL;
 /// A session file older than this is refused: it can't be replayed later.
 const MAX_SESSION_FILE_AGE: Duration = Duration::from_secs(120);
 
@@ -62,7 +64,8 @@ impl AuthSession {
     pub fn access_token(&self) -> &str {
         &self.access_token
     }
-    /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
+    /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "mojang" (Ely.by)
+    /// or "msa", "provider", "xuid"}.
     pub fn parse(text: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "the session is not valid JSON")?;
@@ -77,8 +80,9 @@ impl AuthSession {
         let access_token = field("access_token")
             .filter(|t| !t.is_empty())
             .ok_or("the session has no access token")?;
-        if field("user_type").is_some_and(|t| t != "msa") {
-            return Err("the session is not a Microsoft account session".into());
+        // "mojang" is the launcher's Ely.by (Yggdrasil) session; "msa" stays readable.
+        if field("user_type").is_some_and(|t| t != "msa" && t != "mojang") {
+            return Err("the session is not an Ely.by account session".into());
         }
         Ok(Self {
             name: name.to_owned(),
@@ -223,12 +227,17 @@ pub(crate) fn discovery() -> Result<Arc<serde_json::Value>, JoinError> {
     if let Some(d) = CACHE.lock().unwrap().clone() {
         return Ok(d);
     }
-    let doc: serde_json::Value = agent()
-        .get(&discovery_url())
-        .call()
-        .inspect_err(|e| log::warn!("The services discovery document: {e}"))
-        .ok()
-        .and_then(|r| r.into_string().ok())
+    let url = discovery_url();
+    let text = match horizon_core::ely::builtin_discovery(&url) {
+        Some(doc) => Some(doc.to_owned()),
+        None => agent()
+            .get(&url)
+            .call()
+            .inspect_err(|e| log::warn!("The services discovery document: {e}"))
+            .ok()
+            .and_then(|r| r.into_string().ok()),
+    };
+    let doc: serde_json::Value = text
         .and_then(|t| serde_json::from_str(&t).ok())
         .ok_or(JoinError::Unavailable)?;
     let doc = Arc::new(doc);
@@ -540,23 +549,38 @@ pub fn chat_keys_for(uuid: u128) -> Option<Arc<ChatKeyPair>> {
         .filter(|k| !k.public.has_expired(now_millis()))
 }
 
-const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
-
-/// The signed-in account's active skin and cape from `GET /minecraft/profile`.
-/// Single-player and integrated servers often send no `textures` property, or
-/// one without the equipped cape; the client asks the profile endpoint once.
+/// The signed-in account's active skin and cape: its own profile from the session service's
+/// `getProfileById` (Ely.by has no `/minecraft/profile`). Single-player and integrated servers
+/// often send no `textures` property; the client asks once.
 pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
+    let doc = discovery().ok()?;
+    let url = endpoint(&doc, "session", "getProfileById")?
+        .replace("{profileId}", &format!("{:032x}", session.uuid));
+    let separator = if url.contains('?') { '&' } else { '?' };
     let response = agent()
-        .get(MINECRAFT_PROFILE)
-        .set("Authorization", &format!("Bearer {}", session.access_token))
+        .get(&format!("{url}{separator}unsigned=false"))
         .call()
         .ok()?;
     if response.status() != 200 {
         return None;
     }
-    let body = response.into_string().ok()?;
-    let profile: serde_json::Value = serde_json::from_str(&body).ok()?;
-    Some(crate::skins::services_profile_textures(&profile))
+    let profile: serde_json::Value = serde_json::from_str(&response.into_string().ok()?).ok()?;
+    let property = profile
+        .get("properties")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("textures"))?;
+    let value = property.get("value")?.as_str()?;
+    let signed = property
+        .get("signature")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let signature = if signed {
+        crate::skins::Signature::Signed
+    } else {
+        crate::skins::Signature::Unsigned
+    };
+    Some(crate::skins::unpack_known(value, signature))
 }
 
 /// What the session service says about a player joining this server

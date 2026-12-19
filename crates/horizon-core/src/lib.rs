@@ -13,6 +13,7 @@ pub mod color;
 pub mod connection_kind;
 pub mod density;
 pub mod dimension;
+pub mod ely;
 pub mod equipment_slot;
 pub mod fast_hash;
 pub mod game_mode;

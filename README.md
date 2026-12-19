@@ -20,6 +20,20 @@ No Java, no emulation, no streaming: [Horizon](https://github.com/horizon-rust/h
 
 </div>
 
+> [!NOTE]
+> **This fork is "Always and Forever" (Love edition)**, Seth's branded build of Horizon NX:
+> - **Ely.by sign-in only.** Microsoft sign-in is removed. On the title screen choose **Ely.by Sign In**, then
+>   **Sign In with Ely.by**: the Switch keyboard asks for your Ely.by nickname or e-mail and password (and the
+>   two-factor code when your account has one). The game keeps only the Ely.by token in `account.json`, never the
+>   password, and renews it at start-up. Joins, skins and profile lookups go to Ely.by (authserver.ely.by).
+> - **Ely.by skins**: Ely.by's built-in endpoints and texture-signing keys are built in.
+> - **Branding**: purple-and-black theme, the couple's scene as the title background, "Always and Forever" and
+>   "Love edition" in place of the Minecraft logo and on the boot screen, and its own HOME-menu title and icon.
+> - **Updates** come only from this fork's releases (`Sethvt/horizon-nx`), never from the original.
+>
+> Everything else is Horizon NX by KoHaku743, under the same LGPL-3.0-or-later license (see LICENSE and
+> THIRD_PARTY_NOTICES.md). Built by `.github/workflows/switch-nro.yml`.
+
 > [!IMPORTANT]
 > **Unofficial.** Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.
 > This repository contains no Minecraft code, assets or game files: you need your own copy of Minecraft: Java
@@ -65,7 +79,7 @@ Tested on a Switch OLED with Atmosphère, November 2026. Current release: **v2.2
 - A Nintendo Switch running **[Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)** custom firmware.
 - About **1.5 GB free** on the SD card.
 - A computer (Windows, macOS or Linux) to prepare the game files, and **your own copy of Minecraft: Java Edition**.
-- For online servers: the Microsoft account that owns Minecraft: Java Edition.
+- For online servers: an [Ely.by](https://ely.by) account (this fork signs in with Ely.by only).
 
 ## Install
 

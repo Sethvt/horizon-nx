@@ -13,6 +13,12 @@ use horizon_theme as theme;
 /// vanilla's own surfaces (`docs/ui-kit.md`, "Its look").
 const STYLE_VAR: &str = "HORIZON_MENU_STYLE";
 
+/// "Always and Forever"'s colours, from the Windows launcher's frame (`love_chrome.rs`).
+const LOVE_PANEL: u32 = 0x140b20;
+const LOVE_LAVENDER: u32 = 0xc4b5fd;
+const LOVE_PILL_EDGE: u32 = 0xa78bfa;
+const LOVE_CARD: u32 = 0x5b2d9e;
+
 /// Give the engine Horizon's look; call it once, before the first window opens.
 pub(crate) fn give() {
     horizon_client::window::set_icon_png(theme::ICON_PNG);
@@ -22,29 +28,30 @@ pub(crate) fn give() {
     let (blocks, dark) = (theme::BLOCKS_DARK, theme::DARK);
     horizon_client::menu_style::install(MenuStyle {
         settings: SettingsColours {
-            page: blocks.page,
+            // "Always and Forever": the Windows launcher's purple-black panel and purples.
+            page: LOVE_PANEL,
             ink: blocks.ink,
             ink_soft: blocks.ink_soft,
             muted: blocks.muted,
             outline: blocks.outline,
-            accent: blocks.accent,
-            face: blocks.face,
+            accent: LOVE_PILL_EDGE,
+            face: LOVE_CARD,
             // The face's hover, lighter than `face`: the settings screen's own shade.
-            face_hover: 0x6a50e6,
+            face_hover: 0x6a36b4,
             success: blocks.success,
             warn: blocks.warn,
             danger: blocks.danger,
         },
         overlay: OverlayColours {
-            page: dark.page,
+            page: LOVE_PANEL,
             backdrop_muted: theme::BACKDROP_MUTED,
             ink: dark.ink,
             ink_soft: dark.ink_soft,
             rule: dark.rule,
-            accent: dark.accent,
-            on_accent: dark.on_accent,
-            lit: theme::night::NIGHT.accent,
-            lit_edge: theme::night::NIGHT.accent_hi,
+            accent: LOVE_PILL_EDGE,
+            on_accent: 0xffffff,
+            lit: LOVE_PILL_EDGE,
+            lit_edge: LOVE_LAVENDER,
         },
         sizes: Sizes {
             caption: theme::CAPTION.px,

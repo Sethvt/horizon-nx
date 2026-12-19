@@ -682,7 +682,12 @@ fn button_with_room(
     } else {
         "gui/sprites/widget/button"
     };
-    nine_slice(batch, atlas, sprite, x, y, w, h, u32::MAX);
+    let tint = match (crate::love::ON, active, hover || focused) {
+        (true, true, true) => LOVE_BUTTON_FOCUSED,
+        (true, true, false) => LOVE_BUTTON,
+        _ => u32::MAX,
+    };
+    nine_slice(batch, atlas, sprite, x, y, w, h, tint);
     let color = if active {
         rgba(255, 255, 255, 255)
     } else {
@@ -833,12 +838,23 @@ pub fn menu_background(
     } else {
         "gui/menu_background"
     };
+    if !in_world && crate::love::ON {
+        // "Always and Forever": the menus sit on the theme's purple-black panel (the Windows
+        // launcher's sidebar, #140b20) over the couple's scene, not on vanilla's tiles.
+        batch.fill(atlas, x, y, w, h, LOVE_PANEL);
+        return;
+    }
     if atlas.sprites.contains_key(sprite) {
         tiled(batch, atlas, sprite, x, y, w, h, 32.0, u32::MAX);
     } else {
         batch.fill(atlas, x, y, w, h, rgba(0, 0, 0, 160));
     }
 }
+/// "Always and Forever"'s menu panel: #140b20, mostly opaque.
+pub const LOVE_PANEL: u32 = rgba(0x14, 0x0b, 0x20, 0xd8);
+/// The tint on buttons: vanilla's grey sprites turn the theme's purple (#a78bfa when focused).
+pub const LOVE_BUTTON: u32 = rgba(0xb8, 0x9c, 0xff, 0xff);
+pub const LOVE_BUTTON_FOCUSED: u32 = rgba(0xd8, 0xc8, 0xff, 0xff);
 /// Header and footer separators of list screens.
 pub fn separators(
     batch: &mut HudBatch,

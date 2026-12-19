@@ -21,6 +21,36 @@ pub struct Faces {
     colour: [u8; 4],
     /// The texels decoded while loading, which the first cube takes.
     decoded: Mutex<Option<Vec<u8>>>,
+    /// The love edition's drawn cube ([`Faces::love`]).
+    love: bool,
+}
+
+/// The love cube's face size in texels.
+const LOVE_FACE: usize = 384;
+
+/// The love cube's texels, layer after layer in cube order (+X, -X, +Y, -Y, +Z, -Z), each face's
+/// rows flipped as `CubeMapTexture` flips the files'.
+fn love_texels() -> Vec<u8> {
+    static CUBE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CUBE.get_or_init(|| {
+        let n = LOVE_FACE;
+        let side = crate::love::face_rgba(n);
+        let solid = |c: [u8; 3]| [c[0], c[1], c[2], 255].repeat(n * n);
+        let mut flipped_side = Vec::with_capacity(side.len());
+        for row in side.chunks_exact(n * 4).rev() {
+            flipped_side.extend_from_slice(row);
+        }
+        let mut cube = Vec::with_capacity(n * n * 4 * 6);
+        for layer in 0..6 {
+            match layer {
+                2 => cube.extend(solid(crate::love::SKY_TOP)),
+                3 => cube.extend(solid(crate::love::SKY_FOOT)),
+                _ => cube.extend_from_slice(&flipped_side),
+            }
+        }
+        cube
+    })
+    .clone()
 }
 
 impl Faces {
@@ -31,6 +61,10 @@ impl Faces {
     /// falls back to the grey placeholder that an installation without the
     /// imported panorama shows.
     pub fn load(root: &ResourceSource, defaults: &ResourceSource) -> Self {
+        // "Always and Forever": the couple's scene stands in for the pack's panorama.
+        if crate::love::on() {
+            return Self::love();
+        }
         Self::try_load(root, defaults).unwrap_or_else(|error| {
             log::warn!(
                 "Horizon: no title panorama ({error}); prepare the game again in the launcher \
@@ -47,6 +81,19 @@ impl Faces {
             files: Vec::new(),
             colour,
             decoded: Mutex::new(None),
+            love: false,
+        }
+    }
+
+    /// "Always and Forever"'s cube (`crate::love`): the couple's scene on the four sides, the
+    /// sky's black above and its violet below. Drawn once, then kept (about 2 MiB at 384).
+    pub fn love() -> Self {
+        Self {
+            size: LOVE_FACE as u32,
+            files: Vec::new(),
+            colour: [0; 4],
+            decoded: Mutex::new(None),
+            love: true,
         }
     }
 
@@ -74,11 +121,15 @@ impl Faces {
             files,
             colour: [0; 4],
             decoded: Mutex::new(Some(texels)),
+            love: false,
         })
     }
 
     /// The cube's texels, layer after layer.
     pub fn texels(&self) -> Vec<u8> {
+        if self.love {
+            return love_texels();
+        }
         if self.files.is_empty() {
             return self.colour.repeat(6);
         }

@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 
 /// The only repository updates come from: this fork's, whose releases carry its fixes (an
 /// upstream Switch release would replace them).
-pub const REPO: &str = "KoHaku743/horizon-nx";
+/// "Always and Forever" (Seth's Ely.by-only build) updates only from its own fork, so the original
+/// Horizon NX's releases are never offered over it.
+pub const REPO: &str = "Sethvt/horizon-nx";
 /// What a Switch release is tagged: `v<version>`, as `v0.1.0`.
 const TAG_PREFIX: &str = "v";
 /// `release.json`'s target.

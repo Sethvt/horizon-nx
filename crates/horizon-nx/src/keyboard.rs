@@ -15,6 +15,9 @@ unsafe extern "C" {
     fn swkbdConfigMakePresetDefault(c: *mut SwkbdConfig);
     fn swkbdShow(c: *mut SwkbdConfig, out: *mut c_char, out_size: usize) -> u32;
     fn swkbdConfigSetInitialText(c: *mut SwkbdConfig, text: *const c_char);
+    fn swkbdConfigMakePresetPassword(c: *mut SwkbdConfig);
+    fn swkbdConfigSetHeaderText(c: *mut SwkbdConfig, text: *const c_char);
+    fn swkbdConfigSetGuideText(c: *mut SwkbdConfig, text: *const c_char);
 }
 
 /// The text the keyboard can hand back: 1 KiB of UTF-8, the NUL included.
@@ -47,4 +50,38 @@ pub fn software_keyboard(initial: &str) -> Option<String> {
     }
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     Some(String::from_utf8_lossy(&text[..end]).into_owned())
+}
+
+/// Shows the system keyboard empty, with `header` above the field and `guide` inside it while it
+/// is empty; `password` hides what is typed (libnx's password preset). Blocks the calling thread
+/// until the player is done. The text they confirmed, or `None` when they cancelled or the
+/// keyboard couldn't start. The text is never logged.
+pub fn text_entry(header: &str, guide: &str, password: bool) -> Option<String> {
+    let header = CString::new(header.replace('\0', "")).unwrap_or_default();
+    let guide = CString::new(guide.replace('\0', "")).unwrap_or_default();
+    let mut config = Box::new(SwkbdConfig([0; 4096]));
+    let config: *mut SwkbdConfig = &mut *config;
+    let mut text = [0u8; TEXT_BYTES];
+    // SAFETY: as in `software_keyboard`; the header and guide setters copy their strings into
+    // the keyboard's own buffers.
+    let rc = unsafe {
+        if swkbdCreate(config, 0) != 0 {
+            return None;
+        }
+        if password {
+            swkbdConfigMakePresetPassword(config);
+        } else {
+            swkbdConfigMakePresetDefault(config);
+        }
+        swkbdConfigSetHeaderText(config, header.as_ptr());
+        swkbdConfigSetGuideText(config, guide.as_ptr());
+        let rc = swkbdShow(config, text.as_mut_ptr().cast(), text.len());
+        swkbdClose(config);
+        rc
+    };
+    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+    let typed = String::from_utf8_lossy(&text[..end]).into_owned();
+    // Wipe the buffer: it may hold a password.
+    text.fill(0);
+    (rc == 0).then_some(typed)
 }

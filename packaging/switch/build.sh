@@ -15,11 +15,11 @@
 # `cargo build` arguments), FEATURES (horizon-game features; by default audio, controllers,
 # nx-allocator, which also links NVK, and horizon-extras: Horizon Settings and the mod browser), VERSION, AUTHOR, ICON (a 256x256 JPEG for the HOME menu),
 # HORIZON_SWITCH_BUILD (the build number the in-game updater compares: docs/switch-updates.md),
-# HORIZON_MSA_CLIENT_ID (the Azure app the title screen's Microsoft sign-in uses: msa.rs),
 # HORIZON_VERSION (the version the game shows) and HORIZON_SWITCH_VERSION (the one the in-game
 # updater compares; set both only for a release), HORIZON_GAME_BUILD_ID (the build identity
 # horizon-mod-host records; by default this checkout's commit: git can't read the mounted
-# checkout inside the container). ICON defaults to packaging/switch/icon.jpg.
+# checkout inside the container). ICON defaults to packaging/switch/icon-love.jpg ("Always and
+# Forever"; the original Horizon icon is packaging/switch/icon.jpg).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -31,9 +31,9 @@ MESA_SWITCH_REV=606441c90e459028a50fca352daebfc20211f890
 IMAGE=horizon-switch-toolchain:local
 ENGINE="${CONTAINER_ENGINE:-$(command -v docker >/dev/null && echo docker || echo podman)}"
 VERSION="${VERSION:-1.0.0}"
-AUTHOR="${AUTHOR:-KoHaku743}"
-ICON="${ICON:-$ROOT/packaging/switch/icon.jpg}"
-TITLE="${TITLE:-Horizon}"
+AUTHOR="${AUTHOR:-Seth (based on Horizon NX by KoHaku743)}"
+ICON="${ICON:-$ROOT/packaging/switch/icon-love.jpg}"
+TITLE="${TITLE:-Always and Forever}"
 BIN=horizon-client
 OUT=target/aarch64-nintendo-horizon/release
 
@@ -86,7 +86,6 @@ nro() {
         -e HORIZON_SWITCH_BUILD="${HORIZON_SWITCH_BUILD:-}" \
         -e HORIZON_GAME_BUILD_ID="${HORIZON_GAME_BUILD_ID:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo switch-build)}" \
         -e HORIZON_NX_NAK_SAFE="${HORIZON_NX_NAK_SAFE:-}" \
-        -e HORIZON_MSA_CLIENT_ID="${HORIZON_MSA_CLIENT_ID:-}" \
         -e HORIZON_VERSION="${HORIZON_VERSION:-}" \
         -e HORIZON_SWITCH_VERSION="${HORIZON_SWITCH_VERSION:-}" \
         "${mounts[@]}" -w /src/horizon-nx "$IMAGE" \

@@ -763,7 +763,8 @@ impl<'a> Ui<'a> {
 /// The boot screen's palette on the pure black: a white wordmark and dimmed
 /// console lines (the theme's ink is for light pages).
 const BOOT_TEXT: u32 = color::hex(0xFFFFFF, 255);
-const BOOT_LOG: u32 = color::hex(0x9BA1A6, 255);
+/// "Always and Forever": the boot console and tagline in the theme's lavender.
+const BOOT_LOG: u32 = color::hex(0xC4B5FD, 255);
 
 /// The boot screen while the menu is not ready yet: the wordmark centred on
 /// pure black and the console's last lines at the bottom right, as the
@@ -779,6 +780,23 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
         batch.height,
         color::hex(0x000000, 255),
     );
+    // "Always and Forever": black at the top through the theme's purple at the foot, as the
+    // couple's sky.
+    let bands = 24;
+    let band_h = (batch.height / bands as f32).ceil();
+    for i in 0..bands {
+        let t = i as f32 / (bands - 1) as f32;
+        let mix = |a: f32, b: f32| (a + (b - a) * t) as u32;
+        let rgb = mix(8.0, 76.0) << 16 | mix(6.0, 30.0) << 8 | mix(14.0, 133.0);
+        batch.fill(
+            atlas,
+            0.0,
+            i as f32 * band_h,
+            batch.width,
+            band_h,
+            color::hex(rgb, 255),
+        );
+    }
     wordmark(atlas, batch);
     draw_boot_log(atlas, batch, logs);
 }
@@ -786,18 +804,18 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
 /// The wordmark with its tagline, centred.
 fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
-    let size = (ui.w / 16.0).clamp(display(), 96.0);
+    let size = (ui.w / 24.0).clamp(display(), 72.0);
     let small = (size * 0.25).clamp(micro(), 18.0);
     let block = size * 1.45 + small * 0.6 + small * 1.5;
     let top = (ui.h - block) / 2.0;
-    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Horizon");
+    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Always and Forever");
     ui.text_centered(
         Face::Mono,
         small,
         ui.w / 2.0,
         top + size * 1.45 + small * 0.6,
         BOOT_LOG,
-        "Rust based minecraft client",
+        "Love edition",
     );
     ui.finish();
 }

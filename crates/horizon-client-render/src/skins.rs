@@ -46,9 +46,9 @@ pub const TEXTURE_URIS: [&str; 2] = [
 pub fn texture_uris() -> &'static [String] {
     static URIS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     URIS.get_or_init(|| {
-        crate::auth::discovery_overridden()
-            .then(|| crate::auth::discovery().ok())
-            .flatten()
+        // Ely.by's built-in document lists its own texture hosts, so it is always asked.
+        crate::auth::discovery()
+            .ok()
             .and_then(|doc| discovery_texture_uris(&doc))
             .unwrap_or_else(|| TEXTURE_URIS.map(str::to_owned).to_vec())
     })

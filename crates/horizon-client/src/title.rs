@@ -110,20 +110,33 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// apart): the title's top.
 /// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
 /// edition banner's top 14 of 16 rows overlapping its bottom by 7.
+/// "Always and Forever"'s wordmark where vanilla's logo sits: the name large in white over a
+/// purple shadow, and "Love edition" under it in lavender with a heart, as the Windows launcher's
+/// sidebar shows them. Both fit in the logo's 44 + 14 pixels.
 fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
-    batch.sprite_region(
-        atlas,
-        "gui/title/minecraft",
-        [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
-        256.0,
-        64.0,
-    );
-    batch.sprite_region(
-        atlas,
-        crate::title_edition::SPRITE,
-        [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
-        128.0,
-        16.0,
+    let cx = (w / 2.0).floor();
+    let scaled = |batch: &mut HudBatch, text: &str, top: f32, scale: f32, color: u32| {
+        let tw = HudBatch::text_width(atlas, text);
+        let start = batch.vertices.len();
+        batch.text(atlas, text, -(tw / 2.0), 0.0, color, false);
+        for v in &mut batch.vertices[start..] {
+            let [x, y] = v.pos;
+            v.pos = [cx + x * scale, top + y * scale];
+        }
+    };
+    let name = lang::get_or("horizon.love.title", "Always and Forever");
+    // The name's width at 1x decides its size: as large as fits 300 pixels, at most 3x.
+    let scale = (300.0 / HudBatch::text_width(atlas, &name).max(1.0)).clamp(1.5, 3.0);
+    // A drop shadow in the theme's purple, then the name in white.
+    scaled(batch, &name, 30.0 + scale, scale, rgba(0x4c, 0x2a, 0x85, 255));
+    scaled(batch, &name, 30.0, scale, rgba(255, 255, 255, 255));
+    let tagline = lang::get_or("horizon.love.tagline", "\u{2665} Love edition");
+    scaled(
+        batch,
+        &tagline,
+        30.0 + 9.0 * scale + 6.0,
+        1.25,
+        rgba(0xc4, 0xb5, 0xfd, 255),
     );
 }
 
@@ -189,7 +202,7 @@ pub(super) fn update_button(status: &crate::switch_update::Status) -> Option<(St
     })
 }
 
-/// The Main screen's Microsoft account button (`msa`), beside Realms on the Switch.
+/// The Main screen's Ely.by account button, beside Realms on the Switch.
 pub(super) const ACCOUNT: u8 = 150;
 /// The account screen's buttons.
 pub(super) const ACCOUNT_SIGN_IN: u8 = 151;
@@ -197,65 +210,75 @@ pub(super) const ACCOUNT_SIGN_OUT: u8 = 152;
 pub(super) const ACCOUNT_CANCEL: u8 = 153;
 pub(super) const ACCOUNT_BACK: u8 = 154;
 
-/// Whether the title offers the Microsoft account button: on the Switch, where no launcher signs
+/// Whether the title offers the Ely.by account button: on the Switch, where no launcher signs
 /// in (`HORIZON_ACCOUNT_BUTTON=1` shows it elsewhere, to try it).
 pub(super) fn account_button_shown() -> bool {
     cfg!(target_os = "horizon") || std::env::var_os("HORIZON_ACCOUNT_BUTTON").is_some()
 }
 
+/// Text typed for the Ely.by sign-in: the Switch's system keyboard (libnx `swkbd`), which takes
+/// over the screen until the player confirms. Elsewhere (trying the screen on a computer) the
+/// `HORIZON_ELY_LOGIN`, `HORIZON_ELY_PASSWORD` and `HORIZON_ELY_CODE` variables answer. `None`
+/// when the player cancelled.
+pub(super) fn ely_keyboard(field: ElyField) -> Option<String> {
+    #[cfg(target_os = "horizon")]
+    {
+        let (header, guide) = match field {
+            ElyField::Login => ("Ely.by sign-in", "Nickname or e-mail"),
+            ElyField::Password => ("Ely.by sign-in", "Password"),
+            ElyField::Code => ("Two-factor code", "The 6-digit code from your authenticator app"),
+        };
+        horizon_nx::text_entry(header, guide, matches!(field, ElyField::Password))
+            .filter(|t| !t.trim().is_empty())
+    }
+    #[cfg(not(target_os = "horizon"))]
+    {
+        let var = match field {
+            ElyField::Login => "HORIZON_ELY_LOGIN",
+            ElyField::Password => "HORIZON_ELY_PASSWORD",
+            ElyField::Code => "HORIZON_ELY_CODE",
+        };
+        std::env::var(var).ok().filter(|t| !t.trim().is_empty())
+    }
+}
+
+/// What [`ely_keyboard`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ElyField {
+    Login,
+    Password,
+    Code,
+}
+
 /// What the account screen shows: its lines, and whether a sign-in is under way.
 pub(super) fn account_lines(
-    sign_in: Option<&horizon_client_render::msa::State>,
+    sign_in: Option<&horizon_client_render::ely_signin::State>,
 ) -> (Vec<(String, u32)>, bool) {
-    use horizon_client_render::msa::State;
+    use horizon_client_render::ely_signin::State;
     let white = u32::MAX;
-    let grey = rgba(170, 170, 170, 255);
-    let yellow = rgba(255, 255, 85, 255);
+    let lavender = rgba(0xc4, 0xb5, 0xfd, 255);
     match sign_in {
         Some(State::Contacting) => (
             vec![(
-                lang::get_or("horizon.account.contacting", "Contacting Microsoft..."),
+                lang::get_or("horizon.ely.contacting", "Signing in to Ely.by..."),
                 white,
             )],
             true,
         ),
-        Some(State::Code { url, code }) => (
-            vec![
-                (
-                    lang::get_or(
-                        "horizon.account.code.step",
-                        "On your phone or computer, open this page:",
-                    ),
-                    white,
-                ),
-                (url.clone(), yellow),
-                (
-                    lang::get_or("horizon.account.code.enter", "and enter this code:"),
-                    white,
-                ),
-                (code.clone(), yellow),
-                (String::new(), white),
-                (
-                    lang::get_or(
-                        "horizon.account.code.waiting",
-                        "Waiting for you to sign in...",
-                    ),
-                    grey,
-                ),
-            ],
-            true,
-        ),
-        Some(State::Finishing) => (
+        Some(State::NeedsCode) => (
             vec![(
-                lang::get_or("horizon.account.finishing", "Signing in to Minecraft..."),
-                white,
+                lang::get_or(
+                    "horizon.ely.needs_code",
+                    "This Ely.by account has two-factor authentication. Choose Enter Code and type the code from your authenticator app.",
+                ),
+                lavender,
             )],
-            true,
+            false,
         ),
         Some(State::Failed(reason)) => (
             vec![
                 (
-                    lang::get_or("horizon.account.failed", "Sign-in failed"),
+                    lang::get_or("horizon.ely.failed", "Sign-in failed"),
                     rgba(255, 85, 85, 255),
                 ),
                 (reason.clone(), white),
@@ -266,8 +289,8 @@ pub(super) fn account_lines(
             Some(session) => (
                 vec![(
                     translate(
-                        "horizon.account.signed_in",
-                        "Signed in as %s",
+                        "horizon.ely.signed_in",
+                        "Signed in to Ely.by as %s",
                         &[&session.name],
                     ),
                     white,
@@ -277,8 +300,8 @@ pub(super) fn account_lines(
             None => (
                 vec![(
                     lang::get_or(
-                        "horizon.account.signed_out",
-                        "Sign in with the Microsoft account that owns Minecraft: Java Edition to play on online servers as yourself. Your sign-in is kept on the SD card until you sign out.",
+                        "horizon.ely.signed_out",
+                        "Sign in with your Ely.by account to play on online servers as yourself, with your Ely.by skin. Your sign-in is kept on the SD card until you sign out; your password never is.",
                     ),
                     white,
                 )],
@@ -397,8 +420,8 @@ pub enum Alert {
 #[derive(Clone, Debug)]
 pub enum Mode {
     Main,
-    /// Horizon's Microsoft account screen (`msa`): sign in with a code, or sign out. The Switch
-    /// has no launcher to sign in for it.
+    /// The Ely.by account screen (`ely_signin`): sign in with the Switch's keyboard, or sign
+    /// out. The Switch has no launcher to sign in for it.
     Account,
     /// The Switch update's question before it downloads (`switch_update`): the version on offer.
     ConfirmUpdate {
@@ -602,8 +625,8 @@ pub struct Title {
     /// (`RealmsCreateWorldFlow.createWorld`): its settings upload into the Realm's slot.
     realms_create: Option<crate::realms::CreateWorldRequest>,
     message_lines: Cell<usize>,
-    /// The account screen's sign-in under way (`msa`); dropping it cancels it.
-    sign_in: Option<horizon_client_render::msa::SignIn>,
+    /// The account screen's sign-in under way (`ely_signin`); dropping it cancels it.
+    sign_in: Option<horizon_client_render::ely_signin::SignIn>,
     /// The SafetyScreen's checkbox as last drawn: x, y, width, height.
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
@@ -2136,7 +2159,7 @@ impl Title {
             // TitleScreen: `narrator.screen.title`, not its (empty) title.
             Mode::Main => ScreenInfo::new("title", get("narrator.screen.title", "Title Screen")),
             Mode::Account => {
-                ScreenInfo::new("account", get("horizon.account.title", "Microsoft Account"))
+                ScreenInfo::new("account", get("horizon.ely.title", "Ely.by Account"))
             }
             Mode::ConfirmUpdate { .. } => ScreenInfo::new(
                 "update",
@@ -2652,15 +2675,43 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Action::None
             }
             (Mode::Account, Some(ACCOUNT_SIGN_IN)) => {
-                if let Some(dir) = self.saves.parent() {
-                    self.sign_in =
-                        Some(horizon_client_render::msa::SignIn::start(dir.to_path_buf()));
+                use horizon_client_render::ely_signin::{Credentials, SignIn, State};
+                let Some(dir) = self.saves.parent().map(Path::to_path_buf) else {
+                    return Action::None;
+                };
+                let waiting_for_code = self
+                    .sign_in
+                    .as_ref()
+                    .is_some_and(|s| s.state() == State::NeedsCode);
+                if waiting_for_code {
+                    // The two-factor code, then the same login and password again with it.
+                    if let Some(code) = ely_keyboard(ElyField::Code)
+                        && let Some(previous) = self.sign_in.as_ref()
+                    {
+                        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                        self.sign_in = Some(previous.with_code(dir, code));
+                    }
+                    return Action::None;
                 }
+                let Some(login) = ely_keyboard(ElyField::Login) else {
+                    return Action::None;
+                };
+                let Some(password) = ely_keyboard(ElyField::Password) else {
+                    return Action::None;
+                };
+                self.sign_in = Some(SignIn::start(
+                    dir,
+                    Credentials {
+                        login: login.trim().to_owned(),
+                        password,
+                        totp: None,
+                    },
+                ));
                 Action::None
             }
             (Mode::Account, Some(ACCOUNT_SIGN_OUT)) => {
                 if let Some(dir) = self.saves.parent() {
-                    horizon_client_render::msa::sign_out(dir);
+                    horizon_client_render::ely_signin::sign_out(dir);
                 }
                 self.sign_in = None;
                 Action::None

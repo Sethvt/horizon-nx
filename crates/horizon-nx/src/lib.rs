@@ -54,7 +54,7 @@ pub use boost::loading_world;
 #[cfg(target_os = "horizon")]
 pub use clocks::splitscreen_clocks;
 #[cfg(target_os = "horizon")]
-pub use keyboard::software_keyboard;
+pub use keyboard::{software_keyboard, text_entry};
 #[cfg(target_os = "horizon")]
 pub use motion::{Motion, motion, stop_motion};
 #[cfg(target_os = "horizon")]

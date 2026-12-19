@@ -39,7 +39,7 @@ impl Title {
                         4,
                     ),
                     {
-                        // On the Switch the Microsoft account button (msa) takes the row's right
+                        // On the Switch the Ely.by account button (ely_signin) takes the row's right
                         // half, and an update on offer (switch_update) stands in for Realms.
                         let width = if account_button_shown() { 98.0 } else { 200.0 };
                         match update_button(&crate::switch_update::status()) {
@@ -80,7 +80,7 @@ impl Title {
                 if account_button_shown() {
                     let label = match crate::auth::current() {
                         Some(session) => session.name.clone(),
-                        None => lang::get_or("horizon.account.button", "Sign In"),
+                        None => lang::get_or("horizon.ely.button", "Ely.by Sign In"),
                     };
                     buttons.push(b(cx + 2.0, y + 48.0, 98.0, &label, true, ACCOUNT));
                 }
@@ -144,7 +144,7 @@ impl Title {
                 let state = self
                     .sign_in
                     .as_ref()
-                    .map(horizon_client_render::msa::SignIn::state);
+                    .map(horizon_client_render::ely_signin::SignIn::state);
                 let (_, busy) = account_lines(state.as_ref());
                 let (cx, left, right) = (
                     (w / 2.0).floor(),
@@ -166,7 +166,7 @@ impl Title {
                             left,
                             y,
                             150.0,
-                            &lang::get_or("horizon.account.sign_out", "Sign Out"),
+                            &lang::get_or("horizon.ely.sign_out", "Sign Out"),
                             true,
                             ACCOUNT_SIGN_OUT,
                         ),
@@ -180,11 +180,13 @@ impl Title {
                         ),
                     ]
                 } else {
-                    let again = matches!(state, Some(horizon_client_render::msa::State::Failed(_)));
-                    let label = if again {
-                        lang::get_or("horizon.account.retry", "Try Again")
-                    } else {
-                        lang::get_or("horizon.account.sign_in", "Sign In")
+                    use horizon_client_render::ely_signin::State;
+                    let label = match state {
+                        Some(State::NeedsCode) => {
+                            lang::get_or("horizon.ely.enter_code", "Enter Code")
+                        }
+                        Some(State::Failed(_)) => lang::get_or("horizon.ely.retry", "Try Again"),
+                        _ => lang::get_or("horizon.ely.sign_in", "Sign In with Ely.by"),
                     };
                     vec![
                         b(left, y, 150.0, &label, true, ACCOUNT_SIGN_IN),
