@@ -1,0 +1,45 @@
+name: windows
+# Builds Always and Forever's Windows installer on every push, and on demand from the Actions tab.
+# Download it from the run's Artifacts: always-and-forever-windows (unzip, keep both files together,
+# run horizon-launcher-setup.exe).
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+          workspaces: |
+            . -> target
+            launcher -> target
+      - name: Build installer
+        shell: pwsh
+        env:
+          HORIZON_GAME_BUILD_ID: always-forever-${{ github.sha }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          ./make-installer.ps1
+          $out = Join-Path ([Environment]::GetFolderPath("Desktop")) "Horizon Ely Setup"
+          New-Item -ItemType Directory dist-win -Force | Out-Null
+          Copy-Item "$out\*" dist-win\
+          Get-ChildItem dist-win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: always-and-forever-windows
+          path: dist-win/
+          if-no-files-found: error

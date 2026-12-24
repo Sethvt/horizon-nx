@@ -1,0 +1,24 @@
+[package]
+name = "horizon-android"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Always and Forever on Android: the game as a NativeActivity library"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Everything is Android-only: on other targets the library is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+horizon-game = { path = "../horizon-game", default-features = false, features = ["audio", "horizon-extras"] }
+horizon-client = { path = "../horizon-client", default-features = false }
+horizon-guest-stack = { path = "../horizon-guest-stack" }
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+libc = "0.2"
+# `android.view.InputDevice`: a controller's name and USB ids, and whether it is still there.
+jni = "0.21"
+
+[lints]
+workspace = true

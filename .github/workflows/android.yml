@@ -1,0 +1,52 @@
+name: android
+# Builds Always and Forever's APK (arm64) on every push, and on demand from the Actions tab
+# (Run workflow). The APK is in the run's Artifacts: always-and-forever-apk.
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android build-tools, platform and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-35" "ndk;28.2.13676358" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Rust for Android and cargo-ndk
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-arm64
+      # The game's crate is large: swap so the 16 GB runner doesn't run out while compiling it.
+      - name: Make room
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/build.swap || sudo fallocate -l 12G "$RUNNER_TEMP/build.swap"
+          f=/mnt/build.swap; [ -f "$f" ] || f="$RUNNER_TEMP/build.swap"
+          sudo chmod 600 "$f" && sudo mkswap "$f" > /dev/null && sudo swapon "$f"
+          echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+          free -h
+      - name: Build the APK
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: bash packaging/android/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: always-and-forever-apk
+          path: target/apk/always-and-forever.apk
+          if-no-files-found: error
+          retention-days: 30
