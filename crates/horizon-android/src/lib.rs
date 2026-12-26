@@ -77,6 +77,19 @@ fn android_main(app: AndroidApp) {
     let home = private.join(HOME_DIR);
     let _ = std::fs::create_dir_all(&game);
     let _ = std::fs::create_dir_all(&home);
+    // The launcher screen's first-switch copy of the 26.3 folders: every file in them must be
+    // ours to write, as the world upgrade and saves rewrite them in place. Only this build's own
+    // folders (game-26.4.1, home-26.4.1); the 26.3 build's `game` and `home` are never touched.
+    for folder in [&game, &home] {
+        let fixed = repair_writable(folder, 0);
+        if fixed > 0 {
+            horizon_client::android_host::progress(&format!(
+                "made {fixed} files and folders writable again in {}",
+                folder.display()
+            ));
+        }
+    }
+    render_settings(&private);
     // SAFETY: no other thread of ours runs yet; the game reads these afterwards.
     unsafe {
         std::env::set_var("HORIZON_HOME", &home);
@@ -109,6 +122,88 @@ fn android_main(app: AndroidApp) {
     let _ = std::io::stderr().flush();
     // SAFETY: ends the process at once; nothing of ours needs to run after this.
     unsafe { libc::_exit(0) }
+}
+
+/// Gives the app (owner) read and write on every file under `dir`, and read, write and enter on
+/// every folder, where a mode lacked them. Links are not followed. Returns how many it changed.
+fn repair_writable(dir: &Path, depth: u32) -> usize {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixed = 0;
+    let want = |meta: &std::fs::Metadata| if meta.is_dir() { 0o700 } else { 0o600 };
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.is_dir()
+        && meta.permissions().mode() & 0o700 != 0o700
+        && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(meta.permissions().mode() | 0o700)).is_ok()
+    {
+        fixed += 1;
+    }
+    if depth > 64 {
+        return fixed;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return fixed;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            fixed += repair_writable(&path, depth + 1);
+        } else {
+            let mode = meta.permissions().mode();
+            let need = want(&meta);
+            if mode & need != need
+                && std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode | need)).is_ok()
+            {
+                fixed += 1;
+            }
+        }
+    }
+    fixed
+}
+
+/// Rendering choices for this phone, as environment variables the renderer reads at start.
+///
+/// Always and Forever (Android, 2026-12-26): on Seth's Adreno 660 (Vulkan) the 26.4.1 build drew
+/// scrambled terrain (giant stretched faces, wrong textures, floating shards) where the 26.3
+/// build (d667149) drew it right. Since d667149 upstream added the 12-byte "narrow" terrain
+/// records (#27397, Dec 23; also far tiles and water records) and single-pass subgroup scans in
+/// GPU Culling (#25688); desktop Vulkan players report the same stretched faces and black patches
+/// since then (upstream #28198, still open; upstream's own precaution is wide vertices on Windows
+/// Vulkan, #28323). So on Android the renderer now keeps d667149's terrain layout (compact
+/// records, not narrow: `HORIZON_NARROW_QUADS`, gfx.rs `narrow_allowed`) and does not offer GPU
+/// Culling (`HORIZON_ANDROID_GPU_CULLING`, gpu_culling.rs `supported`).
+///
+/// To try other choices without a new APK, write `render-settings.txt` in the app's files folder
+/// (the launcher's Settings can't yet), one `HORIZON_NAME=value` a line, e.g.
+/// `HORIZON_NARROW_QUADS=1` (narrow records back on), `HORIZON_ANDROID_GPU_CULLING=1` (GPU
+/// Culling offered again), `HORIZON_PACKED_QUADS=0` (wide vertices, as upstream does on Windows
+/// Vulkan; more memory) or `HORIZON_GPU_CULL=0` (no occlusion culling). Lines naming anything but a
+/// `HORIZON_` variable are ignored.
+fn render_settings(private: &Path) {
+    let text = std::fs::read_to_string(private.join("render-settings.txt")).unwrap_or_default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if !name.starts_with("HORIZON_")
+            || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            continue;
+        }
+        eprintln!("Always and Forever: render-settings.txt sets {name}={value}");
+        // SAFETY: no other thread of ours runs yet; the game reads these afterwards.
+        unsafe { std::env::set_var(name, value) };
+    }
 }
 
 /// The calling thread's stack size, for the log.

@@ -6061,9 +6061,19 @@ pub fn set_aside_player_json(path: &Path) -> std::io::Result<PathBuf> {
         .and_then(|s| s.to_str())
         .ok_or_else(|| std::io::Error::other("invalid player file name"))?;
     let backup = path.with_file_name(format!("{stem}_corrupted_{}.json", backup_stamp()));
-    fs::hard_link(path, &backup)?;
-    sync_folder(path)?;
-    fs::remove_file(path)?;
+    match fs::hard_link(path, &backup) {
+        Ok(()) => {
+            sync_folder(path)?;
+            fs::remove_file(path)?;
+        }
+        // Always and Forever (Android): apps may not make hard links there (SELinux), so the
+        // damaged file moves to its recovery name instead, which is free (checked first).
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !backup.exists() => {
+            fs::rename(path, &backup)?;
+            sync_folder(path)?;
+        }
+        Err(e) => return Err(e),
+    }
     Ok(backup)
 }
 

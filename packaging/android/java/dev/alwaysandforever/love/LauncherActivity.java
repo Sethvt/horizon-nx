@@ -218,19 +218,35 @@ public class LauncherActivity extends Activity {
             String name = from.getName();
             if (name.equals("logs") || name.equals(".horizon-cache") || name.equals("crash-reports")) return;
             to.mkdirs();
+            ownerWritable(to, true);
             File[] children = from.listFiles();
             if (children == null) return;
             for (File child : children) copyTree(child, new File(to, child.getName()));
             return;
         }
-        if (to.exists()) return;
+        if (to.exists()) {
+            ownerWritable(to, false);
+            return;
+        }
         to.getParentFile().mkdirs();
         byte[] buffer = new byte[1 << 16];
+        // Only `from` is read: the 26.3 originals are never written, renamed or re-permissioned.
         try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
             int n;
             while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
         }
         to.setLastModified(from.lastModified());
+        // The copy is the 26.4.1 game's own: it upgrades and saves the worlds in place, so every
+        // file must be the app's to write whatever the original's mode was (the native library
+        // repairs older copies the same way at launch: horizon-android `repair_writable`).
+        ownerWritable(to, false);
+    }
+
+    /** Makes `f` readable and writable by the app (and enterable, for a folder). */
+    static void ownerWritable(File f, boolean folder) {
+        f.setReadable(true, true);
+        f.setWritable(true, true);
+        if (folder) f.setExecutable(true, true);
     }
 
     @Override

@@ -46,6 +46,32 @@ pub fn narrowing() -> bool {
     NARROW.load(Ordering::Relaxed)
 }
 
+/// Whether the renderer may use the narrow form at all: `HORIZON_NARROW_QUADS=1` or `0` says,
+/// else everywhere but Android.
+///
+/// Always and Forever: Android keeps the compact 24-byte records the 26.3 build (d667149) drew
+/// right on an Adreno 660, as the narrow records (sections, far tiles and the water records that
+/// follow them) arrived after it and the 26.4.1 build drew scrambled terrain there (stretched
+/// giant faces, wrong textures, shards), as desktop Vulkan does in upstream #28198.
+/// `render-settings.txt` (horizon-android) can set `HORIZON_NARROW_QUADS=1` to try them again.
+pub fn narrow_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        narrow_wanted(
+            cfg!(target_os = "android"),
+            std::env::var("HORIZON_NARROW_QUADS").ok().as_deref(),
+        )
+    })
+}
+
+fn narrow_wanted(android: bool, setting: Option<&str>) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !android,
+    }
+}
+
 /// Whether the narrow form carries each quad's source: set by the renderer while a shader
 /// pack draws.
 static SOURCED: AtomicBool = AtomicBool::new(false);

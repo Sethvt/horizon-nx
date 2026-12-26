@@ -589,6 +589,18 @@ pub(super) fn supported(
         && limits.max_storage_buffers_per_shader_stage >= 8
         && !super::flat::is_broken_intel_vulkan(info)
         && !loses_base_vertex(info, flat_min_sections.is_some())
+        && android_allowed()
+}
+
+/// Always and Forever: GPU Culling is not offered on Android unless
+/// `HORIZON_ANDROID_GPU_CULLING=1` (horizon-android's `render-settings.txt`). Its single-pass
+/// subgroup scans arrived after the 26.3 build (d667149) that drew right on Seth's Adreno 660;
+/// on AMD Vega the same scans drew broken terrain from slots no section filled (#27799), and the
+/// 26.4.1 build drew scrambled terrain on the Adreno while GPU Culling's Auto tried it. Off, its
+/// switch greys out ("doesn't support it") and frames take the CPU's lists, as with it off.
+fn android_allowed() -> bool {
+    !cfg!(target_os = "android")
+        || std::env::var("HORIZON_ANDROID_GPU_CULLING").as_deref() == Ok("1")
 }
 
 /// DX12's count draws leave each draw's base vertex out of `vertex_index`, by which the

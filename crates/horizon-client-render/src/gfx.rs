@@ -5754,7 +5754,8 @@ impl Renderer {
         let packed_quads = flat.is_some() && !pack_starts_wide && packed_on;
         packed::pack_quads(packed_quads);
         // The visibility buffer's ids name 24-byte records.
-        let narrow_quads = packed_quads && !visbuffer::wanted(&device);
+        // Always and Forever: not on Android unless asked (`narrow::narrow_allowed`).
+        let narrow_quads = packed_quads && !visbuffer::wanted(&device) && narrow::narrow_allowed();
         narrow::narrow_quads(narrow_quads);
         let far_narrow_quads = narrow_quads;
         crate::lod::packed::far_narrow_quads(far_narrow_quads);

@@ -1657,9 +1657,40 @@ impl RegionWriter {
         write_region_header(&mut self.file, &self.offsets, &self.timestamps)?;
         self.file.sync_all()?;
         // Hard-link publication fails atomically if another writer won the name.
-        fs::hard_link(&self.temporary, &self.destination)?;
+        publish_without_replacing(&self.temporary, &self.destination)?;
         self.committed = true;
         Ok(())
+    }
+}
+
+/// Publishes `temporary` as `destination` without replacing a file already there: a hard link,
+/// which fails atomically if another writer won the name.
+///
+/// Always and Forever (Android): Android's SELinux policy never lets an app make a hard link,
+/// even in its own data folder (`app_neverallows.te`: untrusted apps get no `link` on any
+/// file), so `link()` fails there with EACCES. That stopped every world saved by the 26.3
+/// build from opening in 26.4.1 ("upgrading …/region/r.-1.-1.mca: Permission denied (os error
+/// 13)"), since the world upgrade writes each region through this writer. Where links are
+/// refused or unsupported the file is renamed into place instead, after checking the name is
+/// still free; the world's session lock keeps other writers of this game out of the folder.
+fn publish_without_replacing(temporary: &Path, destination: &Path) -> io::Result<()> {
+    match fs::hard_link(temporary, destination) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) =>
+        {
+            if destination.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination region already exists",
+                ));
+            }
+            fs::rename(temporary, destination)
+        }
+        Err(e) => Err(e),
     }
 }
 impl Drop for RegionWriter {

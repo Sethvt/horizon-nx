@@ -1203,7 +1203,11 @@ impl Renderer {
     /// per-slot side data: no looks, no visibility buffer. Leaving it drops narrow sections
     /// for the game to mesh again.
     fn follow_narrow_layout(&mut self, compact: bool) {
-        let want = compact && !self.terrain_looks && self.visbuf.is_none();
+        // Always and Forever: `narrow_allowed` keeps Android on d667149's records.
+        let want = compact
+            && !self.terrain_looks
+            && self.visbuf.is_none()
+            && crate::mesher::narrow::narrow_allowed();
         if want == self.narrow_quads {
             return;
         }
@@ -1239,7 +1243,11 @@ impl Renderer {
     /// looks or visibility buffer read per-slot side data. Flat shader packs stay enabled
     /// because far tiles carry no `solid_sources` and `PULL_FLAT` decodes `FAR_NARROW_BASE`.
     fn follow_far_narrow_layout(&mut self, compact: bool) {
-        let want = compact && !self.terrain_looks && self.visbuf.is_none();
+        // Always and Forever: `narrow_allowed` keeps Android on d667149's records.
+        let want = compact
+            && !self.terrain_looks
+            && self.visbuf.is_none()
+            && crate::mesher::narrow::narrow_allowed();
         if want == self.far_narrow_quads {
             return;
         }
