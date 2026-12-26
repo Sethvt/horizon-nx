@@ -51,7 +51,7 @@ thread_local! {
 impl Game<'_> {
     /// `chunk_heightmap`: the 256 column heights of a loaded chunk, `x + z * 16`.
     pub(super) fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         if !world.chunks.contains_key(&(cx, cz)) {
             return None;
@@ -99,11 +99,14 @@ impl Game<'_> {
         let erasable: Vec<(i32, i32)> = chunks
             .iter()
             .copied()
+            // On an aliased level a chunk's records are its stored chunk's.
+            .map(|(x, z)| self.world.chunks.canonical((x, z)))
             .filter(|&(x, z)| {
                 chunk_in_world([x, z])
                     && !self.world.chunks.contains_key(&(x, z))
-                    && !self.streaming.commanded().contains(&(x, z))
-                    && !self.streaming.mod_tickets().holds((x, z))
+                    && !self.streaming.is_commanded(x, z)
+                    && !self.streaming.mod_holds(x, z)
+                    && !self.chunk_owned_elsewhere((x, z))
             })
             .collect();
         let stamp = std::time::SystemTime::now()
@@ -158,7 +161,7 @@ impl Game<'_> {
             let chunk_ref = mod_api::__private::game::chunk_ref(level, pos);
             request.held = self
                 .mod_ticket_streaming(chunk_ref, controller)?
-                .set_transient_forced(ticket, true);
+                .set_transient_forced(ticket, controller.footprint(), true);
         }
         REQUESTS.with(|r| r.borrow_mut().insert(id, request));
         Some(ChunkRequestTicket::new(level, id))
@@ -212,10 +215,31 @@ impl Game<'_> {
                 [request.chunk.0, request.chunk.1],
             );
             if let Some(streaming) = self.mod_ticket_streaming(chunk, request.controller) {
-                streaming.set_transient_forced(request.ticket(), false);
+                streaming.set_transient_forced(
+                    request.ticket(),
+                    request.controller.footprint(),
+                    false,
+                );
             }
         }
         true
+    }
+
+    /// `level_load_chunk`: synchronously load or generate `pos` to `FULL` (resident and lit) in
+    /// any open server level, holding it under a 1-tick `UNKNOWN` ticket and firing `chunk_load`
+    /// before returning.
+    pub(super) fn level_load_chunk(&mut self, level: LevelRef, pos: [i32; 2]) -> bool {
+        if !self.is_logical_server()
+            || !horizon_client::streaming::chunk_pos_is_valid(pos[0], pos[1])
+            || !self.level_handle_current(level)
+        {
+            return false;
+        }
+        let dimension = level.dimension_id();
+        if dimension != self.dim.id() && self.levels.parked_of(dimension).is_none() {
+            return false;
+        }
+        self.load_full_chunk(dimension, (pos[0], pos[1]))
     }
 }
 
@@ -296,15 +320,29 @@ mod tests {
                 "a time in seconds since the epoch: {stamp}"
             );
             assert_eq!(game.level_saved_chunk_modified(level, [40, 40]), None);
+            #[cfg(unix)]
+            {
+                let external = game.save.root.join("entities/c.3.3.mcc");
+                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&external, &external).unwrap();
+                assert_eq!(game.level_delete_chunks_with_backup(level, &[(3, 3)]), None);
+                assert!(game.save.load(3, 3, registry, game.res.biomes()).is_some());
+                std::fs::remove_file(external).unwrap();
+            }
+            let backups = game.save.root.join("backups/delete_chunks");
+            let previous: std::collections::HashSet<_> = std::fs::read_dir(&backups)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().path())
+                .collect();
             let erased = game
                 .level_delete_chunks_with_backup(level, &[(3, 3), (40, 40)])
                 .unwrap();
             assert_eq!(erased, 2, "a chunk never saved counts as erased");
-            let backups = game.save.root.join("backups/delete_chunks");
             let copy = std::fs::read_dir(&backups)
                 .unwrap()
-                .next()
-                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| !previous.contains(&entry.path()))
                 .unwrap();
             assert!(copy.path().join("region/r.0.0.mca").is_file());
             game.save.flush().unwrap();

@@ -77,14 +77,16 @@ fn dump(i: usize, p: Vec3, replay_offset: f64) {
 /// docs/anticheat.md gives it once trusted (it only logs on the live server).
 pub(super) fn live() -> Config {
     let mut c = Config::default();
-    c.blatant.setback = 12.0;
-    c.blatant.alert = 12.0;
-    c.blatant.kick = 35.0;
+    c.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    c.blatant.restrict = 12.0;
+    c.blatant.alert = 35.0;
+    c.blatant.min_samples = 1;
     c.blatant.decay = 1.0;
     c.blatant.speed = 0.25;
-    c.prediction.setback = 5.0;
-    c.prediction.alert = 15.0;
-    c.prediction.kick = 60.0;
+    c.prediction.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    c.prediction.restrict = 5.0;
+    c.prediction.alert = 60.0;
+    c.prediction.min_samples = 1;
     c
 }
 
@@ -444,7 +446,7 @@ impl Pilot {
 enum Event {
     /// ClientboundSetEntityMotionPacket: a hit's knockback.
     Push([f64; 3]),
-    /// ClientboundExplodePacket's knockback: a wind charge, an explosion.
+    /// ClientboundAddEntityMotionPacket's impulse: a wind charge, an explosion.
     Blast([f64; 3]),
     /// The server stops the sprint (a hit landed): the flag and the modifier.
     SprintStopped,
@@ -642,6 +644,16 @@ struct Server {
     config: Config,
 }
 
+impl Server {
+    fn record_change(&mut self, tick: u64, change: Change, sent: &mut VecDeque<(u64, Change)>) {
+        self.record.changed(tick, change);
+        if let Some(worn) = carried(change, &self.body) {
+            self.record.wore(worn);
+        }
+        sent.push_back((tick, change));
+    }
+}
+
 /// One client's flight.
 #[derive(Clone, Copy)]
 pub(super) struct Flight {
@@ -729,7 +741,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         config: live(),
     };
     if let Some((kick, decay)) = kick {
-        (server.config.blatant.kick, server.config.blatant.decay) = (kick, decay);
+        (server.config.blatant.alert, server.config.blatant.decay) = (kick, decay);
     }
     // The attributes the server sends: its copy's, which no sprint or frost of the client's is in.
     let attributes = server.body.attributes.clone();
@@ -854,11 +866,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             };
             [Change::Sprinting(sprint), sprint_modifier]
         }) {
-            server.record.changed(tick, change);
-            if let Some(worn) = carried(change, &server.body) {
-                server.record.wore(worn);
-            }
-            sent.push_back((tick, change));
+            server.record_change(tick, change, &mut sent);
         }
         match event {
             Some(Event::Push(v)) => {
@@ -884,11 +892,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                     });
                 }
                 for change in changes {
-                    server.record.changed(tick, change);
-                    if let Some(worn) = carried(change, &server.body) {
-                        server.record.wore(worn);
-                    }
-                    sent.push_back((tick, change));
+                    server.record_change(tick, change, &mut sent);
                 }
             }
             Some(Event::SprintStopped) => {
@@ -899,11 +903,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                         sprint: Some(false),
                     },
                 ] {
-                    server.record.changed(tick, change);
-                    if let Some(worn) = carried(change, &server.body) {
-                        server.record.wore(worn);
-                    }
-                    sent.push_back((tick, change));
+                    server.record_change(tick, change, &mut sent);
                 }
             }
             Some(Event::Teleport) if teleport.is_none() && ride == 0 && !dismounting => {
@@ -1097,14 +1097,15 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         let honest = client.position;
         dump(i, honest, 0.0);
         if i >= 20 && teleport.is_none() {
+            let fly = |speed| {
+                let height = if grounded { before.y + 0.5 } else { before.y };
+                Some(Vec3::new(before.x, height, before.z + heading * speed))
+            };
             let lie = match cheat {
                 Some(Cheat::Speed(speed)) if grounded && client.ground.on_ground => {
                     Some(Vec3::new(honest.x, honest.y, before.z + heading * speed))
                 }
-                Some(Cheat::Fly(speed)) => {
-                    let height = if grounded { before.y + 0.5 } else { before.y };
-                    Some(Vec3::new(before.x, height, before.z + heading * speed))
-                }
+                Some(Cheat::Fly(speed)) => fly(speed),
                 Some(Cheat::Rise(speed)) => Some(Vec3::new(honest.x, before.y + speed, honest.z)),
                 Some(Cheat::Boost(times, _)) => Some(Vec3::new(
                     before.x + (honest.x - before.x) * times,
@@ -1114,10 +1115,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 Some(Cheat::Light(less)) if !client.ground.on_ground => {
                     Some(Vec3::new(honest.x, honest.y + less, honest.z))
                 }
-                Some(Cheat::Bursts(speed, on, off)) if (i - 20) % (on + off) < on => {
-                    let height = if grounded { before.y + 0.5 } else { before.y };
-                    Some(Vec3::new(before.x, height, before.z + heading * speed))
-                }
+                Some(Cheat::Bursts(speed, on, off)) if (i - 20) % (on + off) < on => fly(speed),
                 _ => None,
             };
             // A lie that would leave the scene is not told.
@@ -1322,15 +1320,15 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         if over.ticks > 0 {
             let v = levels.flag(config, Check::Prediction, over.weight, tick);
             flown.prediction = flown.prediction.max(v.vl);
-            if v.kick {
+            if v.alert {
                 flown.prediction_kick.get_or_insert(i);
             }
         }
-        if verdict.kick {
+        if verdict.alert {
             flown.kicked = Some(i);
             break;
         }
-        if verdict.setback {
+        if verdict.restrict {
             // Sent back to where the streak began (Hub::anticheat_prediction).
             flown.setbacks += 1;
             flown.first_setback.get_or_insert(i);

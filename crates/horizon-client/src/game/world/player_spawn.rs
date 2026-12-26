@@ -39,7 +39,9 @@ impl Game<'_> {
                 self.level.world_spawn.get_or_insert([x, y, z]);
                 // The "Bonus Chest" create-world option, placed once with the spawn.
                 if !self.spawn_hook_cancelled
-                    && horizon_client::save::WorldGen::read(&self.world_root)
+                    && self
+                        .level
+                        .world_gen(&self.world_root)
                         .is_some_and(|g| g.bonus_chest)
                 {
                     self.place_bonus_chest([x, y, z])?;
@@ -119,7 +121,7 @@ impl Game<'_> {
         self.bind_local_player_residency();
         self.input_player_replaced();
         self.sway = Default::default();
-        self.apply_equipment();
+        self.equip_new_body();
         self.eye = 1.62;
         self.previous_eye = 1.62;
         self.clock.reset();

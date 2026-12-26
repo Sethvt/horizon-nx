@@ -30,7 +30,77 @@ fn keep_name(name: String) {
     });
 }
 
+/// A stale dimension must not send a player write to `Dim::from_name`'s Overworld fallback.
+fn guest_dimension(name: horizon_core::LevelName) -> Option<Dim> {
+    let dim = Dim::from_name(name);
+    if dim.id() != name.as_str() {
+        log::error!("cannot act for a guest in unknown level {name}");
+        return None;
+    }
+    Some(dim)
+}
+
+#[test]
+fn an_unknown_guest_dimension_cannot_redirect_a_write_to_the_overworld() {
+    assert_eq!(guest_dimension("test:removed_guest_level".into()), None);
+}
+
 impl Game<'_> {
+    /// Put the guest's level in place *before* borrowing their body. The outer player still
+    /// belongs to `back`, including their open ender chest, even in a nested guest turn.
+    /// Only cross-level calls park a level and, if open, copy back the chest's 27 slots.
+    pub(in crate::game) fn in_guest_level<R>(
+        &mut self,
+        dimension: horizon_core::LevelName,
+        f: impl FnOnce(&mut Self, Dim) -> Option<R>,
+    ) -> Option<R> {
+        let back = self.dim;
+        let target = guest_dimension(dimension)?;
+        let chest = self.ender_open.filter(|_| target != back);
+        if chest.is_some() {
+            self.close_ender_chest();
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if target != back {
+                if let Err(e) = self.enter_level(target) {
+                    log::error!("could not open {}: {e}", target.id());
+                    return None;
+                }
+                if self.dim != target {
+                    return None;
+                }
+            }
+            f(self, back)
+        }));
+        // Both a refused turn and an unwinding one take this same way back. Never install
+        // the outer player's chest in a different level if restoration itself fails.
+        if self.dim != back
+            && let Err(e) = self.enter_level(back)
+        {
+            log::error!("could not reopen {}: {e}", back.id());
+        }
+        if self.dim == back
+            && let Some((key, expected)) = chest
+            && self.world.block_entities.generation(&key) == expected
+        {
+            self.open_ender_chest(key);
+        }
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    /// A player write can originate in any level, also when a transaction commits.
+    pub(in crate::game) fn as_guest_in_own_level<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        let dimension = self.lan.as_ref()?.hub.guest(conn)?.dimension;
+        self.in_guest_level(dimension, |game, back| {
+            let gi = game.guest_index(conn)?;
+            game.as_guest_at_from(gi, conn, back, f).ok()
+        })
+    }
+
     /// Run `f` as the guest `conn`: the host's player state is swapped for theirs.
     /// Returns `None` if the guest is missing or already active in a nested turn.
     pub(in crate::game) fn as_guest<R>(
@@ -175,6 +245,16 @@ impl Game<'_> {
         }
     }
 
+    /// During a turn the motion is live here, but `LivingEntity.tickDeath` advances
+    /// the guest record. The same body must block both here and in a nested turn.
+    pub(in crate::game) fn acting_building_bounds(&self) -> Option<Aabb> {
+        let player = self.player.as_ref()?;
+        (!self.lan_acting_fake
+            && !self.spectator()
+            && !self.player_body_removed(crate::game::commands::Target::Player))
+        .then(|| player.bounds())
+    }
+
     /// The first half of `as_guest`: the guest's state in place of the
     /// game's, which the returned swap keeps until `leave_guest`. The host
     /// stays in `self.lan`, so the guest can reach other players. Guest turns
@@ -207,14 +287,13 @@ impl Game<'_> {
                 .get(i)
                 .and_then(|g| self.spawn_protection_for(host, g.uuid))
         });
+        // Its square for the guest's motion body, taken now: the turn's
+        // body is set below while the hub borrow is live.
+        let spawn_protection_area = self.spawn_protection_area(spawn_protection);
         let outer = BuildingPlayer {
             conn: self.lan_acting,
             dimension: outer_dimension,
-            bounds: self
-                .player
-                .as_ref()
-                .filter(|p| !self.lan_acting_fake && !self.spectator() && !p.health.dead_or_dying())
-                .map(PlayerMotion::bounds),
+            bounds: self.acting_building_bounds(),
             borrowed: true,
         };
         let Some(host) = self.lan.as_mut() else {
@@ -284,6 +363,10 @@ impl Game<'_> {
         motion.position = Vec3::new(g.position[0], g.position[1], g.position[2]);
         motion.entity_id = g.entity_id;
         motion.ground.on_ground = g.on_ground;
+        motion.ground.horizontal_collision = g.horizontal_collision;
+        motion.collision.horizontal = g.horizontal_collision;
+        motion.collision.vertical = g.vertical_collision;
+        motion.collision.below = g.vertical_collision_below;
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
@@ -296,12 +379,16 @@ impl Game<'_> {
         // A player frozen for a hand-over must keep its saved record unchanged.
         motion.invulnerable = abilities.invulnerable || g.handover.is_some();
         // `ServerPlayer.isInvulnerableTo`'s connection term, as of now.
-        motion.client_loaded = g.client_loaded();
+        motion.client_loaded = g.client_loaded() && !g.restart_protected();
         // The mods' collision exclusions are the guest's (arismoko/horizon#3717).
         motion
             .collision_exclusions
             .clone_from(&g.collision_exclusions);
-        let _ = motion.set_health(g.health, false);
+        // Only a health the record changed: the same one again would be cut to a maximum that
+        // is lowered for now, which `refreshDirtyAttributes` does at the end of the tick.
+        if motion.health.health().to_bits() != g.health.to_bits() {
+            let _ = motion.set_health(g.health, false);
+        }
         motion.health.food.food = g.food;
         motion.health.food.saturation = g.saturation;
         let mut player = Some(*motion);
@@ -322,7 +409,11 @@ impl Game<'_> {
         host.hub.guests.update_nameless(i, |g| {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
-            std::mem::swap(&mut self.location_armor, &mut g.location_armor);
+            std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);
@@ -331,7 +422,6 @@ impl Game<'_> {
         let selected = std::mem::replace(&mut self.selected, g.selected);
         let (mode, creative) = (self.mode, self.creative);
         let outer_abilities = self.acting_abilities.replace(g.abilities);
-        let (entity_reach, block_reach) = (self.entity_reach, self.block_reach);
         let (game_mode, guest_previous) = (g.game_mode, g.previous_game_mode);
         self.set_mode_raw(game_mode);
         let previous_mode = std::mem::replace(
@@ -385,7 +475,13 @@ impl Game<'_> {
         let cooldowns = std::mem::replace(&mut self.cooldowns, std::mem::take(&mut play.cooldowns));
         let xp_delay = std::mem::replace(&mut self.xp_delay, play.xp_delay);
         let attack_ticks = std::mem::replace(&mut self.attack_ticks, play.attack_ticks);
+        let hand_strength = std::mem::replace(
+            &mut self.hand_strength,
+            std::mem::take(&mut play.hand_strength),
+        );
         let attack_item = std::mem::replace(&mut self.attack_item, play.attack_item.take());
+        let attack_item_broken =
+            std::mem::replace(&mut self.attack_item_broken, play.attack_item_broken);
         let swing = std::mem::replace(&mut self.swing, play.swing);
         std::mem::swap(&mut self.mount, &mut play.mount);
         // `Entity.portalCooldown` and `portalProcess` are the player's own.
@@ -460,7 +556,8 @@ impl Game<'_> {
         self.hook.begin_loan();
         std::mem::swap(&mut self.hook, &mut play.hook);
         let adv_loaded = std::mem::replace(&mut self.adv.loaded, true);
-        let last_inventory = std::mem::replace(&mut self.adv.last_inventory, play.last_inventory);
+        let last_inventory =
+            std::mem::replace(&mut self.adv.last_inventory, play.last_inventory.take());
         let levitation = std::mem::replace(&mut self.adv.levitation, play.levitation);
         let marks = std::mem::replace(&mut self.adv.marks, std::mem::take(&mut play.marks));
         // `ServerPlayer.readAdditionalSaveData`: the Nether entry and the last blast's
@@ -477,7 +574,16 @@ impl Game<'_> {
             self.lan_acting_entity.replace(g.entity_id as u32),
             std::mem::replace(&mut self.lan_acting_spawn_protection, spawn_protection),
         );
-        let acting_fake = std::mem::replace(&mut self.lan_acting_fake, !g.participates_online());
+        // The guest body's spawn square for this turn, as its border above:
+        // a landing it makes this turn is held back inside it.
+        if let Some(p) = self.player.as_mut() {
+            p.spawn_protection = spawn_protection_area;
+        }
+        let acting_fake = std::mem::replace(&mut self.lan_acting_fake, g.is_fake());
+        let acting_virtual_operator = std::mem::replace(
+            &mut self.lan_acting_virtual_operator,
+            g.is_virtual_operator(),
+        );
         g.residency.put_back();
         self.hook.finish_loan();
         self.bind_current_hook_residency();
@@ -493,16 +599,25 @@ impl Game<'_> {
             &mut self.applied_modifiers,
             std::mem::take(&mut play.modifiers),
         );
+        let equipment_applied = std::mem::replace(
+            &mut self.equipment_modifiers_applied,
+            play.equipment_applied,
+        );
         // Its equipment on its attributes, when it changed (once its tick saw a new hand item).
         let selected_item = self.inventory.get(self.selected).and_then(Option::as_ref);
         // Wear alone (an armour hit) leaves the modifiers
         // as they are: taking them off and putting the same ones back is a no-op, so a changed
-        // durability does not re-apply. A break empties the slot and still does. A mod that
+        // durability does not re-apply. Crossing the broken boundary either way is not wear
+        // alone: `collectEquipmentChanges` applies a stack's modifiers only while it is not
+        // broken, so unbreaking boots (Mending) must re-apply them and wearing to broken must
+        // take them off. A mod that
         // rewrites item modifiers or enchantment levels may read the wear, so with one listening every change counts.
         let strict = mod_api::__private::listened(mod_api::HookId::ItemAttributeModifier)
             || mod_api::__private::listened(mod_api::HookId::GetEnchantmentLevel);
         let same = |a: Option<&ItemStack>, b: Option<&ItemStack>| match (a, b) {
-            (Some(a), Some(b)) if !strict => a.matches_ignoring_damage(b),
+            (Some(a), Some(b)) if !strict => {
+                a.matches_ignoring_damage(b) && self.stack_broken(a) == self.stack_broken(b)
+            }
             _ => a == b,
         };
         let unchanged = play.equipped.as_deref().is_some_and(|eq| {
@@ -513,6 +628,7 @@ impl Game<'_> {
                     .all(|(a, b)| same(a.as_ref(), b.as_ref()))
                 && same(eq[self.armor.len()].as_ref(), selected_item)
         });
+        let absorption = self.new_body_absorption();
         if !unchanged && (play.equipped.is_none() || self.held_item_ticked()) {
             let mut equipped: Vec<Option<ItemStack>> = self.armor.to_vec();
             equipped.push(selected_item.cloned());
@@ -524,31 +640,34 @@ impl Game<'_> {
         // entity through a level change, with its attributes and effects.
         if fresh {
             self.apply_effect_status();
+            self.settle_new_body_absorption(absorption);
         }
         self.update_totem_ready();
-        self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
-        self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
         #[cfg(test)]
         LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
-        Ok(GuestSwap {
+        let outer = self.lan_outer_players.len();
+        self.lan_outer_players.push(OuterPlayer {
+            conn,
+            uuid: acting.2,
+            player,
+            selected,
             attachments,
+        });
+        Ok(GuestSwap {
+            outer,
             conn,
             i,
             play,
-            player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode,
             abilities: outer_abilities,
-            entity_reach,
-            block_reach,
             permission,
             xp,
             level_up_sound,
@@ -573,7 +692,9 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
+            attack_item_broken,
             swing,
             left,
             right,
@@ -592,6 +713,7 @@ impl Game<'_> {
             death_cause,
             acting,
             acting_fake,
+            acting_virtual_operator,
             known_movement,
             packets,
             entity_events,
@@ -599,6 +721,7 @@ impl Game<'_> {
             swings,
             projectiles,
             modifiers,
+            equipment_applied,
             cooldown_events,
             player_sounds,
             level_sounds,
@@ -617,7 +740,7 @@ impl Game<'_> {
         let turn_events = self
             .player
             .as_mut()
-            .map(|p| std::mem::take(&mut p.events))
+            .map(|p| std::mem::replace(&mut p.events, TURN_EVENT_POOL.take()))
             .unwrap_or_default();
         // A turn opened inside this one is still open (see below): the state in place is that
         // turn's player's, so the callbacks would tell it as this player's.
@@ -634,6 +757,8 @@ impl Game<'_> {
             if displaced {
                 return None;
             }
+            // A hit its hook cancelled leaves writes and no event.
+            self.apply_player_hit_writes();
             if !turn_events.is_empty() {
                 self.record_combat(&turn_events);
                 self.wear_armor(&turn_events);
@@ -681,34 +806,30 @@ impl Game<'_> {
         // here (`unplace_displaced`), before anything below can reach them, not at the server's
         // stop; `enter_guest_at` refuses their turns. A panic in the restore below leaves this
         // turn in `lan_guest_swaps`.
-        let mut interrupted = Vec::new();
+        let mut thrower = Some(swap.conn);
         if let Some(at) = self.lan_guest_swaps.iter().rposition(|&c| c == swap.conn) {
-            interrupted = self.lan_guest_swaps.split_off(at + 1);
-            if !interrupted.is_empty() {
-                let mut left_play = interrupted.clone();
+            let mut left_play = self.lan_guest_swaps.split_off(at + 1);
+            if let Some((&first, rest)) = left_play.split_first() {
+                thrower = rest.is_empty().then_some(first);
                 left_play.push(swap.conn);
                 self.unplace_displaced(&left_play);
                 self.lan_interrupted_turns.extend(left_play);
             }
         }
         let GuestSwap {
-            attachments,
+            outer,
             conn,
             i,
             mut play,
-            mut player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode: outer_previous,
             abilities: outer_abilities,
-            entity_reach,
-            block_reach,
             permission,
             xp,
             level_up_sound,
@@ -733,7 +854,9 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
+            attack_item_broken,
             swing,
             left,
             right,
@@ -754,6 +877,7 @@ impl Game<'_> {
             building_boxes,
             acting,
             acting_fake,
+            acting_virtual_operator,
             known_movement,
             packets,
             entity_events,
@@ -761,10 +885,13 @@ impl Game<'_> {
             swings,
             projectiles,
             modifiers,
+            equipment_applied,
             cooldown_events,
             player_sounds,
             level_sounds,
         } = swap;
+        // A turn left open inside this one (above) left its entry behind this one's.
+        self.lan_outer_players.truncate(outer + 1);
         // `ServerPlayer.permissions()` back to the host's after the turn.
         self.ui.registries.permission = permission;
         self.sculk.swap_player(&mut play.sculk);
@@ -772,16 +899,11 @@ impl Game<'_> {
         let guest_combat = std::mem::replace(&mut self.combat, combat);
         self.guest_combat.insert(conn, guest_combat);
         play.modifiers = std::mem::replace(&mut self.applied_modifiers, modifiers);
-        // What the guest shot is theirs (Projectile.setOwner). While displaced, what is still
-        // unclaimed was shot in the interrupted turns, whose restores never claimed it: it is the
-        // one interrupted turn's player's, or, with several, no one's rather than the host's (a
-        // player-owned projectile without a guest). Their launches are not told: those players
-        // have left play, and this one shot nothing of it.
-        let thrower = match interrupted.as_slice() {
-            [] => Some(conn),
-            [inner] => Some(*inner),
-            _ => None,
-        };
+        play.equipment_applied =
+            std::mem::replace(&mut self.equipment_modifiers_applied, equipment_applied);
+        // Projectile.setOwner: only a single interrupted guest can claim the displaced
+        // shots. Several leave them ownerless, never the host's. Those guests have left
+        // play, so their launches are not reported.
         for i in projectiles..self.creatures.projectiles.len() {
             self.creatures.projectiles.update(i, |p| {
                 if p.owner == Some(horizon_client::mobs::Who::Player) && p.guest.is_none() {
@@ -825,6 +947,16 @@ impl Game<'_> {
                 self.native_player_launch_projectile(uuid, &name, &item);
             }
         }
+        // After the listeners above: a hit one makes can still lend the displaced player.
+        let Some(OuterPlayer {
+            mut player,
+            selected,
+            attachments,
+            ..
+        }) = self.lan_outer_players.pop()
+        else {
+            unreachable!("a guest turn ends once, after the turns inside it");
+        };
         // The guest's swings are theirs: the host's own count stays the host's.
         play.swings += self.swings_started.wrapping_sub(swings);
         self.swings_started = swings;
@@ -848,7 +980,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for packet in outgoing {
                 host.hub.send_to(conn, &packet);
             }
@@ -856,7 +988,7 @@ impl Game<'_> {
         // ServerPlayer.connection.send: the guest's own entity events.
         let entity_id = host.hub.guests[i].entity_id;
         let outgoing_events = std::mem::replace(&mut self.guest_entity_events, entity_events);
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for event in outgoing_events {
                 host.hub.send_to(
                     conn,
@@ -873,7 +1005,7 @@ impl Game<'_> {
         }
         // ServerItemCooldowns.onCooldownStarted: the guest's own cooldown.
         let outgoing_cooldowns = std::mem::replace(&mut self.guest_cooldowns, cooldown_events);
-        if host.hub.guests[i].participates_online() {
+        if host.hub.guests[i].receives_packets() {
             for (group, duration) in outgoing_cooldowns {
                 host.hub.send_to(
                     conn,
@@ -899,6 +1031,7 @@ impl Game<'_> {
             self.lan_acting_spawn_protection,
         ) = acting;
         self.lan_acting_fake = acting_fake;
+        self.lan_acting_virtual_operator = acting_virtual_operator;
         self.known_movement = known_movement;
         self.lan_building_boxes = building_boxes;
         play.death_cause = std::mem::replace(&mut self.ui.death_cause, death_cause);
@@ -935,7 +1068,10 @@ impl Game<'_> {
         play.cooldowns = std::mem::replace(&mut self.cooldowns, cooldowns);
         play.xp_delay = std::mem::replace(&mut self.xp_delay, xp_delay);
         play.attack_ticks = std::mem::replace(&mut self.attack_ticks, attack_ticks);
+        play.hand_strength = std::mem::replace(&mut self.hand_strength, hand_strength);
         play.attack_item = std::mem::replace(&mut self.attack_item, attack_item);
+        play.attack_item_broken =
+            std::mem::replace(&mut self.attack_item_broken, attack_item_broken);
         play.swing = std::mem::replace(&mut self.swing, swing);
         std::mem::swap(&mut self.mount, &mut play.mount);
         std::mem::swap(&mut self.portals.player, &mut play.portal);
@@ -955,7 +1091,7 @@ impl Game<'_> {
             std::mem::replace(&mut self.command_block_screen, host_command_block).map(|s| s.pos());
         // A mount inventory the guest's action opened (shift + use, or the
         // inventory key while riding).
-        let guest_mount = std::mem::replace(&mut self.mount_menu, host_mount_menu).opened_mob();
+        let mut guest_mount_menu = std::mem::replace(&mut self.mount_menu, host_mount_menu);
         self.keys = host_keys;
         let new_mode = self.mode_id();
         let turn_previous = std::mem::replace(&mut self.previous_mode, outer_previous);
@@ -1015,11 +1151,13 @@ impl Game<'_> {
             let stat_events = std::mem::take(&mut play.stats.events);
             let name = g.name.clone();
             self.potions.swap_player(&mut g.effects, &mut play.potions);
-            if let Some(key) = host_ender {
-                self.world
-                    .block_entities
-                    .insert(key, BlockEntity::Chest(self.ender_items.clone()));
-                self.ender_open = Some(key);
+            if let Some((key, expected)) = host_ender {
+                if self.world.block_entities.generation(&key) == expected {
+                    self.world
+                        .block_entities
+                        .insert(key, BlockEntity::Chest(self.ender_items.clone()));
+                }
+                self.ender_open = Some((key, expected));
             }
             play.level_up_sound = std::mem::replace(&mut self.level_up_sound, level_up_sound);
             let new_xp = std::mem::replace(&mut self.experience, xp);
@@ -1029,12 +1167,14 @@ impl Game<'_> {
             g.score = new_xp.score;
             self.mode = mode;
             self.creative = creative;
-            self.entity_reach = entity_reach;
-            self.block_reach = block_reach;
             g.selected = std::mem::replace(&mut self.selected, selected);
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
-            std::mem::swap(&mut self.location_armor, &mut g.location_armor);
+            std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);
@@ -1058,6 +1198,9 @@ impl Game<'_> {
             if let Some(mut m) = player {
                 // Travel can end a glide on a climbable before the next action.
                 g.fall_flying = m.fall_flying;
+                g.horizontal_collision = m.collision.horizontal;
+                g.vertical_collision = m.collision.vertical;
+                g.vertical_collision_below = m.collision.below;
                 g.health = m.health.health();
                 g.food = m.health.food.food;
                 g.saturation = m.health.food.saturation;
@@ -1141,11 +1284,36 @@ impl Game<'_> {
         // LivingEntity.checkTotemDeathProtection's entity event, to every
         // client tracking the guest and its own; this window draws it too.
         if let Some(body) = totem {
-            let id = host.hub.guests[i].entity_id;
+            let g = &host.hub.guests[i];
+            let id = g.entity_id;
+            let pos = g.position;
+            let client_tick = g.record.as_ref().map_or(0, |r| r.ended());
+            let hand = body.hand;
             host.hub.entity_event(id, crate::game::totem::TOTEM_EVENT);
+            host.hub.record_combat_event(
+                conn,
+                horizon_client::lan::prediction::window::CombatEventKind::TotemPop {
+                    pos,
+                    hand,
+                    client_tick,
+                },
+                Some([
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ]),
+                None,
+            );
+            host.hub.record_guest_equip(
+                conn,
+                horizon_client::lan::prediction::window::EquipSwapCause::TotemConsume,
+            );
             if self.player.is_some() {
                 self.totem_event(horizon_client::particles::TrackingTarget::Entity(id), body);
             }
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.record_guest_vitals(conn);
         }
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
@@ -1186,7 +1354,8 @@ impl Game<'_> {
                 self.provenance_finished_guests.push(conn);
             }
         }
-        for event in turn_events {
+        let mut turn_events = turn_events;
+        for event in turn_events.drain(..) {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
@@ -1196,16 +1365,13 @@ impl Game<'_> {
                 _ => {}
             }
         }
+        if turn_events.capacity() <= 64 {
+            TURN_EVENT_POOL.set(turn_events);
+        }
         self.stat_criteria_changed(&name, stat_events);
-        if let Some(pos) = opened
-            && !self.lan_open_container(conn, pos)
-            && self
-                .lan
-                .as_ref()
-                .is_some_and(|host| !host.hub.guests[i].spectator())
-        {
-            // Nothing the guest can use opened: its lid closes again.
-            self.container_openers_changed(pos, false);
+        self.finish_ender_request(conn);
+        if let Some(pos) = opened {
+            self.lan_open_container(conn, pos);
         }
         if let Some(station) = opened_station {
             self.lan_station_opened(conn, station);
@@ -1222,7 +1388,10 @@ impl Game<'_> {
         if let Some(pos) = opened_table {
             self.lan_open_crafting(conn, pos);
         }
-        if let Some(mob) = guest_mount {
+        for (mob, replaced) in guest_mount_menu.take_written() {
+            self.mount_menu_written(mob, replaced);
+        }
+        if let Some(mob) = guest_mount_menu.opened_mob() {
             self.lan_open_mount(conn, mob);
         }
         // The turn's teleports are in the hub now: the mods hear them.
@@ -1262,20 +1431,12 @@ impl Game<'_> {
         host.hub.damage_event(id, kind, None, None, at);
     }
 
-    /// `LivingEntity.playHurtSound` for a guest: the server's `Entity.playSound`
-    /// reaches every player around but the hurt one, whose own client plays it
-    /// from `handleDamageEvent` (arismoko/horizon#4149).
+    /// `Player.playSound` excludes the guest; its client plays its own sound.
+    /// The copy the others hear is `LivingEntity.makeSound`'s, at
+    /// `getSoundVolume` and `getVoicePitch`.
     pub(super) fn guest_hurt_sound(&mut self, conn: u32, sound: &str) {
-        let Some(at) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-            .map(|g| g.position)
-        else {
-            return;
-        };
-        self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
-        self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
+        let pitch = crate::game::remote::player_voice_pitch();
+        self.own_sound(conn, sound, 1.0, pitch);
     }
 
     /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
@@ -1374,6 +1535,12 @@ impl Game<'_> {
         self.mode = crate::game::game_mode::mode_from_id(id);
         self.creative = self.mode == GameMode::Creative;
     }
+}
+
+thread_local! {
+    /// The empty event list the next turn's body starts with: the last turn's, emptied, so its
+    /// events (a move records one each) do not grow a list afresh every tick.
+    static TURN_EVENT_POOL: std::cell::Cell<Vec<MotionEvent>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[cfg(test)]

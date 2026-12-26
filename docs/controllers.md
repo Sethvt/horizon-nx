@@ -28,6 +28,18 @@ is on ABS_Z/ABS_RX without that row), and corrects that pad by vendor/product
 when no SDL row matched. No second windowing or event stack: gilrs is polled
 once per loop iteration next to winit's events.
 
+On macOS there is one exception, a fallback rather than a second stack. Some
+Bluetooth pads (a Switch-mode pad in particular) arrive through an HID path
+gilrs' IOKit reader never sees, while Apple's GameController framework reads
+the same pad fine. When the reader opened but no pad has made input for two
+seconds and none is active, the game adopts the first attached controller
+(`horizon-gamecontroller`) and polls it once per frame instead; its input
+plays exactly like gilrs' own, and a pad that talks again cancels the
+takeover that frame. `pad status` lists the pads GameController's reader
+reads under `gamecontroller`, and the log says `Controller input via
+GameController ...` once per pad.
+The read is main-thread-only, which the game's poll already is.
+
 - The pure logic (mapping table, deadzones and curves, button edges, the
   settings file, glyph choice) lives in `crates/horizon-client-input/src/gamepad.rs`
   and is unit-tested. The game owns a thin gilrs backend and applies actions.
@@ -81,9 +93,11 @@ once per loop iteration next to winit's events.
   and "Xbox One and DualShock 4 output" below). The log says `Controller
   output off` when the reader starts. Gilrs' force feedback is not part of
   it: vibration still plays through the system's driver, and the Vibration
-  option turns that off. It is for a pad whose input stops after a press or
-  two: with the switch set and Vibration off the game only reads the pad, so
-  a pad that then keeps working was stopped by the game's writes, and one
+  option turns that off. A pad gilrs can't vibrate (Steam Input's on Linux,
+  "Rumble" below) doesn't vibrate with the switch set. It is for a pad whose
+  input stops after a press or two: with the switch set and Vibration off the
+  game only reads the pad, so a pad that then keeps working was stopped by
+  the game's writes, and one
   that still stops was not.
 
 ## Default mapping
@@ -394,7 +408,8 @@ on it is out of the pad's reach. Moving the real mouse hands control back at onc
 
 A screen registers what it draws as focus targets with their kind
 (`widgets::target_as`): classic buttons, sliders, edit
-boxes and list rows (worlds, servers, languages, superflat layers and presets, biomes), icon buttons (the title's,
+boxes and list rows (worlds, servers, languages, superflat layers and presets, biomes, the Mods screen's mods,
+the open chat's links), icon buttons (the title's,
 the pause menu's and Realms'), inventory and container slots, creative and recipe-book
 tabs, and the stations' own buttons (trades, loom patterns, beacon effects,
 enchantments, stonecutter recipes, the recipe book's recipes, pages and
@@ -437,6 +452,10 @@ the crafting result, armour to the player's grid.
   `widgets::steps_value`. Stepping at once rather than after A, as sliders do, keeps A's step and adds no
   mode to find: passing over a choice with up and down never changes it.
 - **The server list**: the bumpers move the selected server up or down, as its arrows do.
+- **The Mods screen**: the focus on a row of the list selects that mod, the controller's or the keyboard's, so the panel beside
+  it and its Homepage, Issues and Config buttons follow the focus. The screen scrolls what the pointer is over,
+  and the pad's sits on the focused widget: the right stick scrolls the list from the search box or the sort
+  button, and the panel from its buttons.
 - **Lists** follow focus: a step out of a list that can still scroll that way
   scrolls it and lands on the next row once it is drawn, so every row can be
   reached; the buttons below or above come after its last or first row.
@@ -501,7 +520,9 @@ for the pad, the screens draw their highlight from the pointer, so the focus
 puts Horizon's pointer (not the OS one, which stays where the mouse left it
 and stays visible) on the focused widget, and Enter is a click there. Moving
 the mouse hands the pointer back; a click or a scroll first puts it back
-where the mouse is.
+where the mouse is. A pointer event that names the place the mouse was
+already at (the window telling it again) is no move: the pad or the keyboard
+keeps the pointer and its focus.
 
 Approximations:
 
@@ -528,8 +549,15 @@ Approximations:
   numbers live in one place (`horizon_client_input::snap`).
 - D-pad hops to the nearest target that way (a slot, a button). Held, it stops
   at the edge of the slots it is on; a fresh press crosses.
+- The creative inventory's **Destroy Item** is a target one step right of the hotbar. A held direction stops at
+  the hotbar's last slot, so only a fresh press reaches it, and a drag never does. There A or X empties the hand and Y, the pad's
+  Shift + click, empties the whole inventory, as the mouse does.
 - A = left click, X = right click, Y = quick move, B = back; View and the left
   stick click throw, as in focus mode.
+- While the mouse has the pointer (it moved, or the screen was opened from the
+  keyboard), the first of those presses only lands the crosshair, as the D-pad's
+  first step does: nothing is picked up, moved or thrown from a slot the
+  crosshair wasn't shown on.
 - LB / RB switch tabs (creative, Statistics, Advancements); with the recipe book
   open they turn its pages, stopping at the ends, and LT / RT change its
   category. Right stick scrolls.
@@ -537,7 +565,8 @@ Approximations:
 - **The recipe book's categories**: RT changes to the next category as it goes down. LT changes to the previous one
   as it goes down on a furnace's, smoker's or blast furnace's book; on the crafting book (the inventory's and the
   crafting table's), where LT + A crafts, it changes it as it's let go instead, however long it was held, unless A
-  was pressed meanwhile.
+  was pressed meanwhile. A pad that goes away with LT held (unplugged, or another pad taking over) changes nothing.
+  Nor does one that goes away mid-drag: the stack stays in the hand.
 - **Direct crafting**: LT + A on a recipe crafts it once into the inventory.
   With both still held past the repeat delay it keeps crafting until either is
   let go, the items run out or the inventory is full. It's the recipe book's
@@ -617,12 +646,22 @@ Done, which is Enter there. Over chat, RT is Tab: it fills in the selected comma
 the next one (`CommandSuggestions`); the right stick pushed up or down picks the suggestion before or after
 (the arrow keys), so the suggestions are reached without closing the keyboard. It opens by itself when the pad opens chat or a
 sign, but not over the chat a sleeper gets (the game opens that one): there
-it waits for A on the chat box. It types into chat (local and server), signs, books being written, the title screens' fields,
+it waits for A on the chat box. With the keyboard closed (B), up from the chat box goes to the log: each stretch
+of text with a click event in the lines in view is a row (a link, a player's name, a server's `[click here]`, a
+screenshot's file name, the row of messages Chat Delay holds back), and A on the focused one is a click there.
+The right stick scrolls the log. With PvP & HUD's copy on click, the rest of each line is a row too, which
+copies its message. What the command suggestions or Leave Bed cover is no row: a press there is theirs. The
+chat still opens on its box, or on Leave Bed in a bed. It types into chat (local and server), signs, books being written, the title screens' fields,
 every options page's fields (searches, the packs', the language list's,
 splitscreen profiles), the creative and recipe-book searches, the mod browser's search, the anvil, the
 LAN screen's port and its game rules, a server dialog's inputs, command blocks, the game master blocks'
 edit screens, Player Social's search, Debug Options' search and a focused text field on a native mod's
 own screen (`Screen::Mod`), whose keys and text reach the mod through its screen hooks.
+
+The keyboard is the pad's and belongs to the screen it opened over. When the mouse or a real keyboard
+takes over, or the pad is disconnected, it closes, so Tab and the arrows move the focus again; over chat or a
+sign it opens again once the pad is back. When another screen comes up under it (dying with chat open, a screen
+the server opens) it closes too. What was typed stays in the field either way.
 
 Done (Menu, or the keyboard's Done key) closes the keyboard, and on the way:
 
@@ -670,9 +709,10 @@ specific physical button, without changing its position in Nintendo letter mode
 
 | Family | Art | Text |
 |---|---|---|
-| Xbox, also Auto, Steam Deck and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
+| Xbox, also Auto and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
 | PlayStation | `psx_*`: cross circle square triangle, l1 r1 l2 r2, create options, l3 r3, up down left right | none |
 | Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left right | none |
+| Steam | `st_*`: a b x y, l1 r1 l2 r2, view menu, l3 r3, up down left right | none |
 
 Each family has its own file for every picture, so a family's art can change without touching
 another's. L3 and R3 share an Xbox-style GreatDocBrown design with family-specific colours; each
@@ -708,7 +748,8 @@ clicks (`pad_cursor.rs`).
 The family comes from the pad's USB ids (`GlyphStyle::of_device`) unless Controller Settings > Device
 forces one: Sony 054c and a few licensed pads (HORIPAD 4 FPS and FPS Plus, Razer Raiju, Nacon Revolution
 Pro) are PlayStation; Nintendo 057e and a few licensed pads (HORIPAD for Nintendo Switch, PowerA Wired
-Plus, PDP Faceoff Wired Pro) are Nintendo; Microsoft, Valve's Steam Deck and Steam Input's virtual pad,
+Plus, PDP Faceoff Wired Pro) are Nintendo; Valve's own
+pads (28de) are Steam; Microsoft, Steam Input's virtual pad (28de:11ff)
 and everything else are Xbox.
 
 ## Options and remapping
@@ -829,9 +870,17 @@ its level still spins at well over half its speed and is felt near full force
 (a slider at 50% played like 100%), so halfway on the slider is a quarter of
 the level and is felt as a quarter. 1 is the full pulse, 0 silences it.
 The split's tick only plays when the pad's own cursor made the click: the
-mouse never buzzes. Other pads go through gilrs force feedback: Linux (evdev
-force feedback, including Steam Input's virtual pad) and Windows support it;
-macOS gilrs has no force feedback, so it is silently skipped there.
+mouse never buzzes. Other pads go through gilrs force feedback, which Linux
+(evdev) and Windows support and macOS doesn't. On Linux gilrs only takes a pad
+that also lists the periodic effects and a gain, as every kernel driver's does.
+Steam Input's virtual pad (28de:11ff) lists `FF_RUMBLE` alone, so
+`horizon-dualsense`'s `evdev` writes such a pad's effect to its event device
+itself, and the stop at its end, since Steam
+[ignores the effect's length](https://github.com/ValveSoftware/steam-for-linux/issues/13997).
+A newer vibration replaces the one playing. Turning vibration off, playing on
+with another pad and quitting stop it at once.
+A pad's first vibration logs `Controller vibration:` with the way it takes or
+why there is none; a write that fails is logged once.
 
 ## DualSense output
 
@@ -886,7 +935,10 @@ shared, so gilrs keeps reading the same pad), the HID API on Windows.
   until gilrs sees a controller come or go; one that worked longer is looked
   for at once (`retry.rs`, #21990). The Xbox writer follows the same rule.
 - **Off-safe.** Quitting (and the thread ending any other way) frees the
-  triggers and stops the motors before the pad is closed. Another game on the
+  triggers and stops the motors before the pad is closed. The game doesn't
+  wait for that, as a write to the pad can hang: the thread releases the pad
+  and ends by itself, and the next one writes nothing before then. Only
+  quitting waits, 200 ms at most. Another game on the
   same pad is left alone: nothing is written while this window is unfocused.
 - **Fallback.** If the pad can't be opened (Linux without access to its
   hidraw node), vibration silently stays with gilrs, as before.
@@ -988,7 +1040,10 @@ Over HID they drive the motors' emulation (the compatible-vibration bytes).
 Measured on the pad, that emulation has inertia: after a full-strength step it
 takes about half a second to settle, so short shapes blur. The Xbox output
 (below) starts a broken block in the handles, then adds the triggers after
-150 ms without stopping the handles; a hit gives the grips 220 ms. Its shaped fade had dropped the
+150 ms without stopping the handles. A hit starts all enabled motors at once.
+For a network player, the pad reacts to the player's own damage event with
+the hurt sound, using a short hit since the event has no amount. A health
+drop without that event still uses the amount lost. The shaped fade had dropped the
 handle motors below what they answer, while starting all four together let the
 immediate trigger motors mask the slower handles. A split remains one step on
 either path.
@@ -1221,7 +1276,8 @@ ids.
   both (the handles carry it too), and the radial menu's ticks neither. The
   broken block's tick keeps the grips at 70%/65% for 250 ms and adds the
   triggers at 45% after the first 150 ms, so the grips have time to spin up
-  before the faster trigger motors enter. A hit gives its grips a 220 ms lead
+  before the faster trigger motors enter. With the grips muted, the triggers
+  start immediately instead. A hit has no lead
   (both handles 100%, the triggers 65%, 350–600 ms). Turning Impulse Triggers
   off uses the controller driver's native grip-only force feedback instead of a
   four-channel Windows state with two zero trigger channels; three tested Xbox
@@ -1234,11 +1290,20 @@ ids.
   the split's.
 - **Handles and triggers.** Windows lists an Xbox pad twice, the WGI gamepad
   with force feedback and a raw HID entry without one; when the pad in use is
-  the second, falling back to gilrs' rumble goes to its gamepad twin. That
-  fallback only runs while the pad's own output isn't open.
+  the second, grip fallback goes to its gamepad twin. With direct output
+  enabled, native grip feedback uses an on-demand WGI writer. The gilrs
+  mixer would send zeroes every 50 ms even when idle, interrupting direct
+  reports. With `HORIZON_CONTROLLER_OUTPUT=0`, gilrs remains the only writer.
 - **Thread.** A report can block for milliseconds, so a thread of its own owns
   the pad, as the DualSense's does: the game hands it the vibration's steps, it
   writes the motors and ends them, and it looks for the pad again when it goes.
+  Letting go of an Xbox pad doesn't wait for its thread: a Windows call can hang.
+  The thread stops the motors and ends by itself, and until then nothing else
+  writes to that model of pad. Quitting waits 200 ms at most.
+- **Two identical pads on Windows.** Gilrs doesn't say which Windows device a
+  pad is, so the outputs count it among the pads with its ids. After one of the
+  two reconnects, Windows may list them the other way round and their vibration
+  can swap until the game restarts.
 - **Failures.** A failed write drops the handle and the thread scans again
   after the usual second: a pad that refuses every report is not opened and
   dropped thousands of times a second, which is what a report ID its Bluetooth
@@ -1299,7 +1364,7 @@ real pad, which is how to check a change without the game.
   default "Gamepad" layout works with no setup; the trackpads stay mouse.
 - Started outside Steam on the Deck, the kernel's `hid-steam` driver exposes
   the controls as a gamepad too (while Steam isn't holding them), so it also
-  works out of the box.
+  works out of the box, with Steam's own glyphs.
 - Text entry uses Steam's keyboard (Steam + X).
 
 ## PR plan

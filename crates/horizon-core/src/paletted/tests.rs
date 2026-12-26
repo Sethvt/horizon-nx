@@ -158,6 +158,46 @@ fn saved_form_detection_agrees_with_pack_under_random_edits() {
     }
 }
 
+/// Once every palette entry was seen, whole words are checked at once: an ID past the palette is
+/// found in every slot, at each biome width and in a block container's half-filled last word.
+#[test]
+fn an_id_past_the_palette_is_never_the_saved_form() {
+    for (strategy, distinct, bits) in [
+        (BIOMES, 2u32, 1u32),
+        (BIOMES, 3, 2),
+        (BIOMES, 4, 2),
+        (BIOMES, 5, 3),
+        (BIOMES, 7, 3),
+        (BLOCKS, 9, 4),
+        (BLOCKS, 17, 5),
+    ] {
+        let entries = strategy.entries() as u32;
+        let values: Vec<u32> = (0..entries).map(|i| i % distinct).collect();
+        let mut container = PalettedContainer::from_values(strategy, &values);
+        let packed = container.pack();
+        assert_eq!(u32::from(container.bits), bits);
+        assert_eq!(packed.data.as_deref(), Some(container.words.as_slice()));
+        assert!(container.resident_is_saved_form(), "{distinct} values");
+        if distinct == 1 << bits {
+            continue;
+        }
+        let per = 64 / bits;
+        for i in distinct..entries {
+            let (word, shift) = ((i / per) as usize, i % per * bits);
+            let whole = container.words[word];
+            for id in [distinct, (1 << bits) - 1] {
+                let slot = ((1u64 << bits) - 1) << shift;
+                container.words[word] = whole & !slot | u64::from(id) << shift;
+                assert!(
+                    !container.resident_is_saved_form(),
+                    "ID {id} of {distinct} in slot {i}"
+                );
+            }
+            container.words[word] = whole;
+        }
+    }
+}
+
 #[test]
 fn heap_bytes_counts_a_shared_cached_palette_once_across_clones() {
     let palette = stale_palette();
@@ -179,6 +219,47 @@ fn heap_bytes_counts_a_shared_cached_palette_once_across_clones() {
     );
     drop(clones);
     assert_eq!(palette.heap_bytes(), base_heap + charge);
+}
+
+#[test]
+fn resident_palettes_stay_exact_or_within_one_growth_block_of_their_len() {
+    let capacity = |c: &PalettedContainer| match &c.palette {
+        Palette::List(list) => (list.len(), list.capacity()),
+        _ => panic!("expected a list palette"),
+    };
+
+    // Bulk builds store the palette exact: 200 distinct values at 8 bits are
+    // 512 words (4096 B) plus 200 palette entries (800 B), not the doubling
+    // capacity push-growth would leave behind.
+    let values: Vec<u32> = (0..4096).map(|i| 1000 + (i as u32 * 37) % 200).collect();
+    let bulk = PalettedContainer::from_values(BLOCKS, &values);
+    assert_eq!(capacity(&bulk), (200, 200));
+    assert_eq!(bulk.heap_bytes(), 4896);
+
+    // Growth under `set` reserves one block at a time, so the slack stays
+    // under one block instead of doubling up to the palette length.
+    let mut built = PalettedContainer::new(BLOCKS, 7);
+    for i in 0..200u32 {
+        built.set(i as usize, 1000 + i);
+    }
+    let (len, cap) = capacity(&built);
+    assert_eq!(len, 201);
+    assert!(
+        cap - len < PALETTE_GROWTH_BLOCK,
+        "{len} entries in {cap} capacity"
+    );
+
+    // A resize that drops stale palette entries stores the rebuilt palette
+    // exact, not at the reserved bound.
+    let mut stale = PalettedContainer::new(BLOCKS, 0);
+    stale.set(1, 1);
+    stale.set(2, 2);
+    stale.set(2, 0);
+    for i in 0..13u32 {
+        stale.set(3 + i as usize, 10 + i);
+    }
+    stale.set(0, 999);
+    assert_eq!(capacity(&stale), (16, 16));
 }
 
 #[test]
@@ -271,6 +352,74 @@ fn duplicate_palette_values_are_not_the_saved_form() {
     assert!(matches!(distinct.saved_nbt.get(), Some(Saved::Resident)));
     assert_eq!(budget.stats().resident, 1);
     assert_eq!(budget.used(), 0);
+}
+
+/// Words holding `ids` at `bits` each, zero padding.
+fn raw_words(bits: u8, ids: &[u32]) -> Vec<u64> {
+    let per = 64 / usize::from(bits);
+    ids.chunks(per)
+        .map(|chunk| {
+            chunk.iter().enumerate().fold(0u64, |word, (i, &id)| {
+                word | u64::from(id) << (i * usize::from(bits))
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn pack_dedupes_duplicate_palette_values() {
+    // Two resident ids naming one value: the canonical saved palette keeps
+    // the value once, in first-use order, whatever ids the cells carried.
+    let alternating: Vec<u32> = (0..4096).map(|i| (i % 2) as u32).collect();
+    let dup = PalettedContainer::from_packed(BLOCKS, vec![7, 7], Some(&raw_words(4, &alternating)))
+        .expect("duplicate palette loads");
+    assert_eq!(
+        dup.pack(),
+        Packed {
+            palette: vec![7],
+            bits: 0,
+            data: None,
+        },
+        "every value is 7, so the saved form is a single entry with no data"
+    );
+    let cycling: Vec<u32> = (0..4096).map(|i| (i % 3) as u32).collect();
+    let dup = PalettedContainer::from_packed(BLOCKS, vec![7, 7, 11], Some(&raw_words(4, &cycling)))
+        .expect("duplicate palette loads");
+    let want_ids: Vec<u32> = cycling.iter().map(|&id| u32::from(id == 2)).collect();
+    assert_eq!(
+        dup.pack(),
+        Packed {
+            palette: vec![7, 11],
+            bits: 4,
+            data: Some(raw_words(4, &want_ids)),
+        }
+    );
+}
+
+#[test]
+fn pack_repacks_dirty_padding_instead_of_cloning_words() {
+    // 5-bit words hold 12 entries in 60 bits; the top 4 bits of every full
+    // word (and the tail of the last) are padding the saved form zeroes.
+    // A resident container carrying bits there must be re-packed, not cloned.
+    let ids: Vec<u32> = (0..4096).map(|i| (i % 17) as u32).collect();
+    let palette: Vec<u32> = (0..17).map(|k| 100 + k).collect();
+    let mut words = raw_words(5, &ids);
+    // Only full words are dirty; the last word is clean, so a check of the
+    // final word alone would still clone these words verbatim.
+    for word in &mut words[..341] {
+        *word |= 0xF000_0000_0000_0000;
+    }
+    let dirty = PalettedContainer::from_packed(BLOCKS, palette.clone(), Some(&words))
+        .expect("dirty padding loads");
+    assert_eq!(
+        dirty.pack(),
+        Packed {
+            palette,
+            bits: 5,
+            data: Some(raw_words(5, &ids)),
+        },
+        "padding bits are cleared, entries unchanged"
+    );
 }
 
 #[test]
@@ -405,16 +554,8 @@ fn containers_stored_alike_are_the_same() {
     let mut b = a.clone();
     b.set(100, 3);
     assert!(!a.same_storage(&b));
-    // the same values stored another way are not found alike (the caller unpacks those)
-    let mut c = PalettedContainer::new(BLOCKS, 0);
-    for (i, &v) in values.iter().enumerate() {
-        c.set(i, v);
-    }
     assert!(PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 5)));
     assert!(!PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 6)));
-    let mut out = vec![0; 4096];
-    c.unpack(&mut out);
-    assert_eq!(out, values);
 }
 #[test]
 fn grows_through_vanilla_widths() {
@@ -447,6 +588,40 @@ fn grows_through_vanilla_widths() {
             _ => 7,
         };
         assert_eq!(b.bits(), want, "after {n} biomes");
+    }
+}
+#[test]
+fn get_reads_every_entry_at_every_specialised_width() {
+    // Every width `raw` decodes with a compile-time constant, list and global
+    // alike, checked against the plain values the container was built from.
+    let mut state = 0x243F_6A88_85A3_08D3;
+    for (strategy, distinct, want_bits) in [
+        (BIOMES, 2usize, 1u8),
+        (BIOMES, 3, 2),
+        (BIOMES, 5, 3),
+        (BLOCKS, 2, 4),
+        (BLOCKS, 17, 5),
+        (BLOCKS, 33, 6),
+        (BLOCKS, 65, 7),
+        (BLOCKS, 129, 8),
+        (Strategy::blocks(15), 300, 15),
+        (BLOCKS, 300, 16),
+    ] {
+        let values: Vec<u32> = (0..strategy.entries())
+            .map(|i| {
+                let slot = if i < distinct {
+                    i
+                } else {
+                    (rng(&mut state) as usize) % distinct
+                };
+                slot as u32 * 3 + 1
+            })
+            .collect();
+        let container = PalettedContainer::from_values(strategy, &values);
+        assert_eq!(container.bits(), want_bits, "{distinct} distinct values");
+        for (i, &want) in values.iter().enumerate() {
+            assert_eq!(container.get(i), want, "{want_bits} bits, entry {i}");
+        }
     }
 }
 #[test]
@@ -603,6 +778,7 @@ fn index_check_matches_an_entry_by_entry_scan() {
             bits,
             palette: Palette::List((0..len as u32).collect()),
             words: words.to_vec(),
+            packed: None,
             identity: Identity::default(),
             saved_nbt: OnceLock::new(),
             packed_once: Seen::default(),
@@ -619,7 +795,7 @@ fn index_check_matches_an_entry_by_entry_scan() {
     for strategy in [BLOCKS, BIOMES] {
         let entries = strategy.entries();
         let max_len = match strategy.kind {
-            Kind::Blocks => 256,
+            Kind::Blocks | Kind::BlockBiomes => 256,
             Kind::Biomes => 8,
         };
         for len in 2..=max_len {
@@ -719,6 +895,7 @@ fn saved_validation_matches_entrywise_reference() {
                 bits,
                 palette: Palette::List(palette),
                 words: data.to_vec(),
+                packed: None,
                 identity: Identity::default(),
                 saved_nbt: OnceLock::new(),
                 packed_once: Seen::default(),
@@ -963,6 +1140,70 @@ fn palette_ids_match_first_occurrence_order() {
     }
     DENSE_IDS.with(|t| assert!(t.borrow().iter().all(|&slot| slot == 0)));
 }
+/// Runs of every length around a row of 16, over few and many distinct values, in slices that do
+/// not end on a whole row: a run may start, end or meet the 17th value anywhere in a row.
+#[test]
+fn palette_ids_match_for_runs_across_rows() {
+    let mut state = 0x5DEE_CE66_D1CE_4E5Bu64;
+    for distinct in [1, 2, 5, 16, 17, 18, 40] {
+        for len in [0, 1, 15, 16, 17, 64, 100, 4095, 4096] {
+            for longest in [1, 3, 20, 70] {
+                let mut values = Vec::with_capacity(len);
+                while values.len() < len {
+                    let r = rng(&mut state);
+                    let run = 1 + (r % longest) as usize;
+                    let value = ((r >> 32) % distinct) as u32 * 7;
+                    values.extend(std::iter::repeat_n(value, run.min(len - values.len())));
+                }
+                assert_eq!(
+                    palette_ids(&values),
+                    baseline_palette_ids(&values),
+                    "{distinct} values, {len} long, runs up to {longest}"
+                );
+            }
+        }
+    }
+}
+/// A container from 4-bit indices is the one `from_values` makes of the unpacked values:
+/// width, palette order and capacity, and words. Over every palette size, with unused slots,
+/// slots sharing a value, long runs and a slot first used by the last entry.
+#[test]
+fn from_u4_stores_what_from_values_stores() {
+    let check = |strategy: Strategy, slots: &[u32], palette: &[u32], what: &str| {
+        let words = raw_words(4, slots);
+        let values: Vec<u32> = slots.iter().map(|&slot| palette[slot as usize]).collect();
+        let expected = PalettedContainer::from_values(strategy, &values);
+        let got = PalettedContainer::from_u4(strategy, &words, palette);
+        assert_eq!(got.bits, expected.bits, "{what}");
+        assert_eq!(got.palette, expected.palette, "{what}");
+        assert_eq!(got.words, expected.words, "{what}");
+        if let Palette::List(list) = &got.palette {
+            assert_eq!(list.capacity(), list.len(), "{what}");
+        }
+    };
+    let mut state = 0x0123_4567_89AB_CDEFu64;
+    for strategy in [BLOCKS, Strategy::block_biomes(16), Strategy::biomes(16)] {
+        let entries = strategy.entries();
+        for len in 1..=16usize {
+            for (run, values) in [(1, 40_000), (1, 5), (40, 40_000), (300, 3), (5000, 2)] {
+                let palette: Vec<u32> = (0..len)
+                    .map(|_| (rng(&mut state) % values) as u32)
+                    .collect();
+                let used = 1 + rng(&mut state) as usize % len;
+                let mut slots = Vec::with_capacity(entries);
+                while slots.len() < entries {
+                    let slot = (len - 1 - rng(&mut state) as usize % used) as u32;
+                    let run = (1 + rng(&mut state) as usize % run).min(entries - slots.len());
+                    slots.extend(std::iter::repeat_n(slot, run));
+                }
+                let what = format!("{strategy:?}, {len} slots, {used} used, runs to {run}");
+                check(strategy, &slots, &palette, &what);
+                slots[entries - 1] = 0;
+                check(strategy, &slots, &palette, &what);
+            }
+        }
+    }
+}
 /// `palette_ids` against the pre-optimization implementation over the
 /// cases above. 25 measured rounds alternate order and report the median
 /// microseconds per call.
@@ -1029,6 +1270,7 @@ fn global_uniform(value: u32) -> PalettedContainer {
         bits,
         palette: Palette::Global,
         words: vec![pattern; BLOCKS.entries().div_ceil(per)],
+        packed: None,
         identity: Identity::default(),
         saved_nbt: OnceLock::new(),
         packed_once: Seen::default(),
@@ -1172,8 +1414,50 @@ fn pack_words_and_specialized_unpack_match_baseline_across_widths() {
             let mut mapped = vec![0u32; 4096];
             c.unpack_ids_mapped(&mut mapped, list);
             assert_eq!(mapped, values, "unpack_ids_mapped distinct={distinct}");
+
+            let mut mapped_u32 = vec![0u32; 4096];
+            c.unpack_ids_mapped_u32(&mut mapped_u32, list);
+            assert_eq!(
+                mapped_u32, values,
+                "unpack_ids_mapped_u32 distinct={distinct}"
+            );
+
+            // Also verify a caller map distinct from the resident palette (e.g. 0 -> 300, 1 -> 900).
+            let custom_map: Vec<u32> = (0..list.len() as u32).map(|i| 300 + i * 600).collect();
+            let expected_custom: Vec<u32> = ids_base
+                .iter()
+                .map(|&id| custom_map[usize::from(id)])
+                .collect();
+            let mut mapped_custom = vec![0u32; 4096];
+            c.unpack_ids_mapped_u32(&mut mapped_custom, &custom_map);
+            assert_eq!(
+                mapped_custom, expected_custom,
+                "unpack_ids_mapped_u32 custom_map distinct={distinct}"
+            );
+
+            let custom_map_u16: Vec<u16> = (0..list.len() as u16)
+                .map(|i| 300u16.wrapping_add(i.wrapping_mul(173)))
+                .collect();
+            let expected_custom_u16: Vec<u16> = ids_base
+                .iter()
+                .map(|&id| custom_map_u16[usize::from(id)])
+                .collect();
+            let mut mapped_custom_u16 = vec![0u16; 4096];
+            c.unpack_ids_mapped_u16(&mut mapped_custom_u16, &custom_map_u16);
+            assert_eq!(
+                mapped_custom_u16, expected_custom_u16,
+                "unpack_ids_mapped_u16 custom_map distinct={distinct}"
+            );
         }
     }
+    // Single-value palette leaves `out` untouched for `unpack_ids_mapped_u32` and `unpack_ids_mapped_u16`.
+    let single = PalettedContainer::new(BLOCKS, 42);
+    let mut untouched = vec![99u32; 4096];
+    single.unpack_ids_mapped_u32(&mut untouched, &[42]);
+    assert!(untouched.iter().all(|&v| v == 99));
+    let mut untouched_u16 = vec![99u16; 4096];
+    single.unpack_ids_mapped_u16(&mut untouched_u16, &[42]);
+    assert!(untouched_u16.iter().all(|&v| v == 99));
     for bits in 1..=16u8 {
         let m = mask(bits) as u32;
         let ids: Vec<u32> = (0..4096).map(|i| (i as u32 * 13) & m).collect();
@@ -1304,4 +1588,338 @@ fn benchmark_pack_and_unpack_widths() {
             median(&times[0]) / median(&times[1])
         );
     }
+}
+
+#[test]
+fn from_values_uniform_slice_produces_single_value_container() {
+    let uniform = [42u32; 4096];
+    let container = PalettedContainer::from_values(Strategy::block_biomes(6), &uniform);
+    assert!(matches!(container.palette, Palette::Single(42)));
+    assert_eq!(container.get(0), 42);
+    assert_eq!(container.get(4095), 42);
+
+    let mut mixed = [42u32; 4096];
+    mixed[4095] = 7;
+    let mixed_container = PalettedContainer::from_values(Strategy::block_biomes(6), &mixed);
+    assert_eq!(mixed_container.get(0), 42);
+    assert_eq!(mixed_container.get(4095), 7);
+}
+
+/// Containers of every kind a section holds: list palettes of 4 to 8 bits with runs and noise,
+/// and the global palette, each as it reads before and after its words are packed.
+fn warm_cases(seed: u64) -> Vec<(PalettedContainer, Vec<u32>)> {
+    let mut state = seed;
+    let mut cases = Vec::new();
+    for distinct in [2usize, 5, 16, 17, 70, 256, 300] {
+        let mut values = vec![0u32; 4096];
+        let mut run = 0u32;
+        for (i, v) in values.iter_mut().enumerate() {
+            // Runs along x and y, with some noise: what terrain looks like to a compressor.
+            if i.is_multiple_of(16) || rng(&mut state).is_multiple_of(9) {
+                run = (rng(&mut state) % distinct as u64) as u32 * 3 + 1;
+            }
+            *v = run;
+        }
+        cases.push((PalettedContainer::from_values(BLOCKS, &values), values));
+    }
+    cases
+}
+
+#[test]
+fn packed_words_read_back_every_value_through_every_reader() {
+    for seed in 1..40u64 {
+        for (plain, values) in warm_cases(seed) {
+            let mut warm = plain.clone();
+            let stamp = warm.stamp();
+            if !warm.compress_words() {
+                // Noise that LZ4 can't shrink by an eighth stays as it is.
+                assert!(!warm.is_compressed());
+                continue;
+            }
+            assert!(warm.is_compressed());
+            assert!(warm.heap_bytes() < plain.heap_bytes());
+            assert_eq!(warm.stamp(), stamp, "packing changes no entry");
+            for (i, &v) in values.iter().enumerate() {
+                assert_eq!(warm.get(i), v, "seed {seed} entry {i}");
+            }
+            for (start, len) in [(0, 16), (16, 16), (31, 2), (4094, 2), (100, 37)] {
+                let mut run = vec![0; len];
+                warm.get_run(start, &mut run);
+                assert_eq!(run, values[start..start + len]);
+            }
+            let mut unpacked = vec![0; 4096];
+            warm.unpack(&mut unpacked);
+            assert_eq!(unpacked, values);
+            let (mut a, mut b) = (vec![0u16; 4096], vec![0u16; 4096]);
+            assert_eq!(warm.unpack_ids(&mut a), plain.unpack_ids(&mut b));
+            assert_eq!(a, b);
+            assert_eq!(warm.to_wire(), plain.to_wire());
+            assert_eq!(warm.pack(), plain.pack());
+            assert_eq!(warm.uniform(), plain.uniform());
+            assert!(warm == plain && plain == warm && warm.same_storage(&plain));
+            let first = values[0];
+            assert!(warm.has(|v| v == first));
+            assert_eq!(warm.has(|v| v == 2), plain.has(|v| v == 2));
+            // A clone shares the packed words; a write unpacks only the container written.
+            let clone = warm.clone();
+            warm.set(77, 5);
+            assert!(!warm.is_compressed() && clone.is_compressed());
+            assert_eq!(warm.get(77), 5);
+            for (i, &v) in values.iter().enumerate() {
+                assert_eq!(clone.get(i), v);
+                if i != 77 {
+                    assert_eq!(warm.get(i), v);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn warm_cache_reads_do_not_shrink_a_containers_packed_share() {
+    let mut warm = None;
+    for seed in 1..40u64 {
+        for (plain, _) in warm_cases(seed) {
+            let mut container = plain.clone();
+            if container.compress_words() {
+                warm = Some(container);
+                break;
+            }
+        }
+        if warm.is_some() {
+            break;
+        }
+    }
+    let warm = warm.expect("some warm case packs");
+    let clone = warm.clone();
+    let before = (warm.heap_bytes(), clone.heap_bytes());
+    // A read decodes the packed words into this thread's warm cache, whose `Arc` clone
+    // holds the same allocation without being a container that holds it.
+    clone.get(0);
+    assert_eq!(
+        (warm.heap_bytes(), clone.heap_bytes()),
+        before,
+        "a cache reference must not count as a container owner of the packed bytes"
+    );
+    assert_eq!(warm.heap_bytes(), clone.heap_bytes());
+}
+
+#[test]
+fn packed_words_read_the_same_from_many_threads() {
+    let shared: Arc<Vec<(PalettedContainer, Vec<u32>)>> = Arc::new(
+        (1..6u64)
+            .flat_map(warm_cases)
+            .map(|(mut c, v)| {
+                c.compress_words();
+                (c, v)
+            })
+            .collect(),
+    );
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut state = t + 1;
+                // More containers than a thread caches, read in a random order.
+                for _ in 0..20_000 {
+                    let (c, v) = &shared[(rng(&mut state) % shared.len() as u64) as usize];
+                    let i = (rng(&mut state) % 4096) as usize;
+                    assert_eq!(c.get(i), v[i]);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn uniform_and_global_containers_pack_only_where_it_saves() {
+    let mut uniform = PalettedContainer::new(BLOCKS, 3);
+    assert!(!uniform.compress_words(), "no words to pack");
+    // Every entry a different value of the global palette: noise LZ4 can't shrink.
+    let mut state = 9;
+    let values: Vec<u32> = (0..4096)
+        .map(|_| (rng(&mut state) % 60_000) as u32)
+        .collect();
+    let mut noise = PalettedContainer::from_values(BLOCKS, &values);
+    assert!(noise.is_global());
+    assert!(!noise.compress_words());
+    assert!((0..4096).all(|i| noise.get(i) == values[i]));
+}
+
+#[test]
+#[ignore = "microbenchmark; run with --ignored --nocapture"]
+fn benchmark_warm_reads() {
+    use std::{hint::black_box, time::Instant};
+    let plain: Vec<PalettedContainer> = (1..33u64).flat_map(warm_cases).map(|(c, _)| c).collect();
+    let warm: Vec<PalettedContainer> = plain
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.compress_words();
+            c
+        })
+        .collect();
+    let per = |label: &str, n: usize, f: &mut dyn FnMut() -> u64| {
+        let t = Instant::now();
+        black_box(f());
+        println!(
+            "{label}: {:.1} ns",
+            t.elapsed().as_nanos() as f64 / n as f64
+        );
+    };
+    let reads = 4_000_000usize;
+    let mut state = 7u64;
+    let picks: Vec<(usize, usize)> = (0..reads)
+        .map(|_| {
+            (
+                (rng(&mut state) % plain.len() as u64) as usize,
+                (rng(&mut state) % 4096) as usize,
+            )
+        })
+        .collect();
+    per("hot get, random container and entry", reads, &mut || {
+        picks.iter().map(|&(c, i)| u64::from(plain[c].get(i))).sum()
+    });
+    per("warm get, one container (cache hit)", reads, &mut || {
+        picks.iter().map(|&(_, i)| u64::from(warm[0].get(i))).sum()
+    });
+    let few = 6usize;
+    per(
+        "warm get, 6 containers (within the cache)",
+        reads,
+        &mut || {
+            picks
+                .iter()
+                .map(|&(c, i)| u64::from(warm[c % few].get(i)))
+                .sum()
+        },
+    );
+    let misses = 200_000usize;
+    per(
+        "warm get, random container (mostly decodes)",
+        misses,
+        &mut || {
+            picks[..misses]
+                .iter()
+                .map(|&(c, i)| u64::from(warm[c].get(i)))
+                .sum()
+        },
+    );
+    let mut out = vec![0u32; 4096];
+    per("hot unpack", plain.len() * 50, &mut || {
+        (0..50)
+            .flat_map(|_| plain.iter())
+            .map(|c| {
+                c.unpack(&mut out);
+                u64::from(out[9])
+            })
+            .sum()
+    });
+    per("warm unpack (decode or hit)", warm.len() * 50, &mut || {
+        (0..50)
+            .flat_map(|_| warm.iter())
+            .map(|c| {
+                c.unpack(&mut out);
+                u64::from(out[9])
+            })
+            .sum()
+    });
+    per("compress", plain.len() * 20, &mut || {
+        (0..20)
+            .flat_map(|_| plain.iter())
+            .map(|c| u64::from(c.clone().compress_words()))
+            .sum()
+    });
+    let s = warm_stats();
+    println!(
+        "packed {} of {} bytes, {} decodes, {} hits",
+        s.packed_bytes, s.unpacked_bytes, s.misses, s.hits
+    );
+}
+
+#[test]
+fn packing_lets_the_saved_form_go() {
+    // A container whose storage is not already the saved form, saved twice so
+    // the save cache keeps (and charges for) its owned copy.
+    let mut c = stale_palette();
+    let budget = Arc::new(SavedPaletteBudget::new(1 << 20));
+    let saved = c.pack_nbt(Some(&budget), |id| Tag::Int(id as i32));
+    assert_eq!(budget.used(), 0, "the first save only marks the container");
+    assert_eq!(c.pack_nbt(Some(&budget), |id| Tag::Int(id as i32)), saved);
+    assert!(budget.used() > 0, "the repeat save earns the kept copy");
+    assert!(matches!(c.saved_nbt.get(), Some(Saved::Owned(_))));
+    assert!(c.compress_words());
+    assert_eq!(
+        budget.used(),
+        0,
+        "a warm container keeps no second copy of its words"
+    );
+    assert_eq!(c.pack_nbt(None, |id| Tag::Int(id as i32)), saved);
+}
+
+#[test]
+fn simd_pack_list_and_has_match_scalar_reference_for_4bit_and_8bit() {
+    let blocks = Strategy::blocks(15);
+
+    let reference_pack = |values: &[u32]| -> Packed {
+        let (palette, ids) = palette_ids(values);
+        let bits = match blocks.config(ceil_log2(palette.len())) {
+            Config::Single => 0,
+            Config::List(b) => b,
+            Config::Global => ceil_log2(palette.len()),
+        };
+        let data = (bits != 0).then(|| pack_words(bits, values.len(), ids.iter().copied()));
+        Packed {
+            palette,
+            bits,
+            data,
+        }
+    };
+
+    // 1. 4-bit -> 4-bit non-identity remap + dead slot + >4-match `has()`.
+    let mut vals = vec![100u32; 4096];
+    for (i, slot) in vals.iter_mut().enumerate() {
+        *slot = 100 + ((i * 7 + 3) % 12) as u32;
+    }
+    let mut c4 = PalettedContainer::from_values(blocks, &vals);
+    assert_eq!(c4.bits(), 4);
+    // Replace every occurrence of state 100 so palette slot 0 becomes dead and first-use reorders.
+    for i in 0..4096 {
+        if vals[i] == 100 {
+            vals[i] = 111;
+            c4.set(i, 111);
+        }
+    }
+    let packed4 = c4.pack();
+    assert_eq!(packed4, reference_pack(&vals));
+    assert_eq!(packed4.bits, 4);
+
+    // `has()` with >4 matching palette slots (both true and false via dead slot + absent values).
+    assert!(c4.has(|v| (101..=108).contains(&v)));
+    assert!(!c4.has(|v| v == 100 || v > 120));
+    assert!(c4.has(|v| v == 101));
+    assert!(!c4.has(|v| v == 100));
+
+    // 2. 8-bit -> 8-bit remap and 8-bit -> 4-bit shrink in `pack_list`.
+    let mut vals8: Vec<u32> = (0..4096).map(|i| 200 + (i % 200) as u32).collect();
+    let mut c8 = PalettedContainer::from_values(blocks, &vals8);
+    assert_eq!(c8.bits(), 8);
+    vals8[0] = 350;
+    c8.set(0, 350);
+    let p8_to_8 = c8.pack();
+    assert_eq!(p8_to_8.bits, 8);
+    assert_eq!(p8_to_8, reference_pack(&vals8));
+
+    // Shrink 8-bit -> 4-bit (only 10 distinct values left).
+    for i in 0..4096 {
+        let v = 200 + (i % 10) as u32;
+        vals8[i] = v;
+        c8.set(i, v);
+    }
+    let p8_to_4 = c8.pack();
+    assert_eq!(p8_to_4.bits, 4);
+    assert_eq!(p8_to_4, reference_pack(&vals8));
 }

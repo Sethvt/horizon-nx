@@ -78,6 +78,33 @@ fn block_updates(rx: &mpsc::Receiver<Out>) -> Vec<[i32; 3]> {
     result
 }
 
+/// One line of the above-build-limit trace the crack-feedback parity harness
+/// compares with vanilla (`tools/test_crack_feedback_parity.py`): the
+/// corrections' heights, then the destroy clock conn 1's dig last set
+/// (`digY`/`digStart`: `destroy_pos`/`dig_start`, retained after a dig ends
+/// until the next START sets them, `-1`/`0` before any dig).
+fn append_above_limit_trace(line: String) {
+    if let Some(path) = std::env::var_os("HORIZON_ABOVE_LIMIT_TRACE") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+fn dig_trace(game: &Game<'_>) -> (i32, i64) {
+    match game.lan.as_ref().and_then(|host| host.play.get(&1)) {
+        Some(play) => (
+            play.destroy_pos.map(|pos| pos[1]).unwrap_or(-1),
+            play.dig_start as i64,
+        ),
+        None => (-1, 0),
+    }
+}
+
 /// A LAN host with a stone block at `[0, 100, 0]` and `guests` joined (conn 1 first), its
 /// world in a scratch folder removed afterwards.
 fn with_dig_game(
@@ -260,6 +287,44 @@ fn crack_packets_follow_start_clock_and_strict_observer_radius() {
             );
             assert!(block_updates(&receivers[0]).is_empty(), "far ABORT");
             assert!(cracks(&receivers[1]).is_empty(), "far ABORT");
+            // Out of reach, STOP is acknowledged and ignored: the active dig and its
+            // START clock stand, so the ABORT that follows still ends that dig (and
+            // clears its crack). The guest must be back for the sections below.
+            game.lan_guest_packet(1, action(0));
+            assert_eq!(cracks(&receivers[1]), [(1, pos, 0)]);
+            let dig_start = game.lan.as_ref().unwrap().play[&1].dig_start;
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = [40.0, 100.0, 0.5]);
+            game.lan_guest_packet(1, action(3));
+            assert!(cracks(&receivers[1]).is_empty(), "far STOP sends no crack");
+            let play = &game.lan.as_ref().unwrap().play[&1];
+            assert_eq!(
+                play.digging.map(|(dug, _)| dug),
+                Some(pos),
+                "far STOP keeps the dig"
+            );
+            assert!(play.mining.is_some(), "far STOP keeps the mining state");
+            assert_eq!(
+                play.destroy_pos,
+                Some(pos),
+                "far STOP keeps the clock's block"
+            );
+            assert_eq!(play.dig_start, dig_start, "far STOP keeps the clock");
+            game.lan_guest_packet(1, action(2));
+            let far_abort = cracks(&receivers[1]);
+            assert_eq!(far_abort, [(1, pos, 255)], "far ABORT clears the kept dig");
+            trace.extend(far_abort);
+            assert!(game.lan.as_ref().unwrap().play[&1].digging.is_none());
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.position = [0.5, 100.0, 0.5]);
             // A restricted START must not publish the previous dig's mining state for
             // a different target, nor replace its START clock.
             game.lan_guest_packet(1, action(0));
@@ -391,6 +456,137 @@ fn a_dig_cracks_off_the_face_the_client_turned_to() {
             game.lan_guest_packet(1, action(1, [0, 100, 40], 5));
             tick(game);
             assert_eq!(dig_event_faces(&receivers[1]), [2]);
+        },
+    );
+}
+
+/// `ServerPlayerGameMode.handleBlockBreakAction` tests reach first, then
+/// fails a dig above the build limit, sending the block back
+/// (`ClientboundBlockUpdatePacket` with the current state) and returning
+/// before the action switch: every destroy action from above the limit (in
+/// reach) is corrected, starts no dig of its own, and leaves a dig already
+/// in progress untouched.
+#[test]
+#[ignore = "daily"]
+fn a_dig_above_the_build_limit_is_sent_back() {
+    with_dig_game(
+        "above-build-limit",
+        &[([0.5, 320.0, 0.5], "minecraft:overworld")],
+        |game, receivers, pos, stone| {
+            let above = [pos[0], game.world.shape.max_y(), pos[2]];
+            let dig = [pos[0], game.world.shape.max_y() - 1, pos[2]];
+            let action = |action, at, direction| {
+                S::PlayerAction(play::PlayerAction {
+                    action,
+                    pos: at,
+                    direction,
+                    sequence: 0,
+                })
+            };
+            set_game_ticks(game, 100);
+            // A dig already in progress just below the limit, in reach.
+            game.world.set(dig[0], dig[1], dig[2], stone).unwrap();
+            game.lan_guest_packet(1, action(0, dig, 1));
+            let _ = block_updates(&receivers[0]);
+            assert_eq!(
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .play
+                    .get(&1)
+                    .and_then(|p| p.digging.map(|(at, _)| at)),
+                Some(dig),
+                "the in-reach START began a dig below the limit"
+            );
+            assert_eq!(dig_trace(game), (dig[1], 100));
+            for (kind, name) in [(0, "start"), (1, "change"), (3, "stop"), (2, "abort")] {
+                game.lan_guest_packet(1, action(kind, above, 1));
+                let corrections = block_updates(&receivers[0]);
+                assert_eq!(
+                    corrections,
+                    vec![above],
+                    "destroy action {kind} above the build limit"
+                );
+                assert_eq!(
+                    dig_trace(game),
+                    (dig[1], 100),
+                    "destroy action {kind} above the build limit leaves the dig untouched"
+                );
+                let heights: Vec<i32> = corrections.iter().map(|at| at[1]).collect();
+                let (dig_y, dig_start) = dig_trace(game);
+                append_above_limit_trace(format!(
+                    "in {name} corrections={heights:?} digY={dig_y} digStart={dig_start}"
+                ));
+            }
+        },
+    );
+}
+
+/// `handleBlockBreakAction` tests reach before the build limit: an ABORT
+/// above the limit from out of reach still ends the dig in progress and is
+/// sent no correction (the in-reach correction is the test above).
+#[test]
+#[ignore = "daily"]
+fn an_abort_above_the_build_limit_from_out_of_reach_ends_the_dig_without_a_correction() {
+    with_dig_game(
+        "above-build-limit-out-of-reach",
+        &[([0.5, 100.0, 0.5], "minecraft:overworld")],
+        |game, receivers, pos, _stone| {
+            let above = [pos[0], game.world.shape.max_y(), pos[2]];
+            let action = |action, at| {
+                S::PlayerAction(play::PlayerAction {
+                    action,
+                    pos: at,
+                    direction: 1,
+                    sequence: 0,
+                })
+            };
+            set_game_ticks(game, 100);
+            // Out of reach above the limit: no correction, no dig.
+            game.lan_guest_packet(1, action(0, above));
+            let corrections = block_updates(&receivers[0]);
+            assert!(
+                corrections.is_empty(),
+                "an out-of-reach START above the build limit is not corrected"
+            );
+            let heights: Vec<i32> = corrections.iter().map(|at| at[1]).collect();
+            let (dig_y, dig_start) = dig_trace(game);
+            append_above_limit_trace(format!(
+                "out start corrections={heights:?} digY={dig_y} digStart={dig_start}"
+            ));
+            // A dig in reach, then an ABORT above the limit from out of it:
+            // the dig ends and no correction is sent.
+            game.lan_guest_packet(1, action(0, pos));
+            let _ = block_updates(&receivers[0]);
+            assert!(
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .play
+                    .get(&1)
+                    .is_some_and(|p| p.digging.is_some()),
+                "the in-reach START began a dig"
+            );
+            game.lan_guest_packet(1, action(2, above));
+            let corrections = block_updates(&receivers[0]);
+            assert!(
+                corrections.is_empty(),
+                "an out-of-reach ABORT is not corrected"
+            );
+            assert!(
+                game.lan
+                    .as_ref()
+                    .unwrap()
+                    .play
+                    .get(&1)
+                    .is_none_or(|p| p.digging.is_none()),
+                "the out-of-reach ABORT ended the dig"
+            );
+            let heights: Vec<i32> = corrections.iter().map(|at| at[1]).collect();
+            let (dig_y, dig_start) = dig_trace(game);
+            append_above_limit_trace(format!(
+                "out abort corrections={heights:?} digY={dig_y} digStart={dig_start}"
+            ));
         },
     );
 }
@@ -754,4 +950,130 @@ fn a_guest_turning_creative_mid_dig_keeps_started_dig_until_stop() {
             );
         },
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn substituted_snow_bricks_break_on_start_alone() {
+    #[derive(Clone, Default)]
+    struct Snow(std::sync::Arc<std::sync::Mutex<Events>>);
+    #[derive(Default)]
+    struct Events {
+        harvest: Vec<u32>,
+        speed: Vec<u32>,
+        vanilla: Vec<f32>,
+        slow: bool,
+    }
+    #[mod_api::horizon_part]
+    impl mod_api::BlockPart for Snow {
+        fn destroy_progress(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::DestroyProgressEvent,
+        ) -> Option<f32> {
+            self.0.lock().unwrap().vanilla.push(event.vanilla);
+            None
+        }
+    }
+    struct SnowMod(Snow);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for SnowMod {
+        fn player_harvest_check(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::PlayerHarvestCheckEvent,
+        ) {
+            self.0.0.lock().unwrap().harvest.push(event.state);
+        }
+        fn player_break_speed(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::PlayerBreakSpeedEvent,
+        ) -> mod_api::Flow {
+            let mut events = self.0.0.lock().unwrap();
+            events.speed.push(event.state);
+            if events.slow {
+                event.new_speed = 2.0;
+            }
+            mod_api::Flow::Continue
+        }
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            let key = r.block_key("minecraft:snow_bricks");
+            r.block_part(key, self.0.clone());
+        }
+    }
+    let snow_part = Snow::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "snow-progress",
+        Box::new(SnowMod(snow_part.clone())),
+    )]
+    .into();
+    crate::entry::install_client_hooks();
+    crate::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        with_dig_game(
+            "snow-bricks",
+            &[([0.5, 101.0, 0.5], "minecraft:overworld")],
+            |game, _, pos, _| {
+                crate::game::native_entity_refs::tests::resolve_parts(game).unwrap();
+                // The fixture inserted guest 1 directly. Reserve its id before loot spawns.
+                game.next_entity = game.next_entity.max(2);
+                let snow = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_bricks")
+                    .unwrap();
+                let wall = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_brick_wall")
+                    .unwrap();
+                game.world.set(0, 100, 0, snow).unwrap();
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.inventory[g.selected] = Some(horizon_client::items::ItemStack::new(
+                        "minecraft:diamond_shovel",
+                        1,
+                    ));
+                });
+                game.tick_guests();
+                // The same shovel cannot instantly mine real snow bricks or the
+                // diorite wall shown in place of a snow brick wall.
+                let real = game.as_guest(1, |g| g.destroy_progress(pos)).unwrap();
+                assert!(real < 1.0);
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.sender.older_client = Some(horizon_protocol::adapter::ServerVersion::V26_3);
+                });
+                game.world.set(0, 100, 0, wall).unwrap();
+                assert!(game.as_guest(1, |g| g.destroy_progress(pos)).unwrap() < 1.0);
+                game.world.set(0, 100, 0, snow).unwrap();
+                *snow_part.0.lock().unwrap() = Events {
+                    slow: true,
+                    ..Default::default()
+                };
+                let slowed = game.as_guest(1, |g| g.destroy_progress(pos)).unwrap();
+                {
+                    let mut events = snow_part.0.lock().unwrap();
+                    assert_eq!(events.harvest, [snow.0]);
+                    assert_eq!(events.speed, [snow.0]);
+                    assert_eq!(events.vanilla, [2.0 / 0.6 / 30.0]);
+                    assert_eq!(slowed, 2.0 / 0.2 / 30.0);
+                    *events = Events::default();
+                }
+                game.lan_guest_packet(
+                    1,
+                    S::PlayerAction(play::PlayerAction {
+                        action: 0,
+                        pos,
+                        direction: 1,
+                        sequence: 1,
+                    }),
+                );
+                game.tick_guests();
+                assert_eq!(snow_part.0.lock().unwrap().vanilla.last(), Some(&real));
+                assert!(game.res.facts().is_air(game.world.block(0, 100, 0)));
+            },
+        );
+    });
 }

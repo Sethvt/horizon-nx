@@ -1,5 +1,7 @@
 //! Cargo builds the mod dylibs and their shared dependencies without relinking the SDK.
-use super::{api, dependencies, internals, prebuilt, registry_plan, registry_rustc};
+use super::{
+    api, dependencies, internals, prebuilt, registry_plan, registry_rustc, stopped::Stopped,
+};
 use crate::{
     i18n::{tr, trf},
     rust_toolchain::Toolchain,
@@ -186,6 +188,46 @@ fn stage_shared_libraries(
 pub(super) struct Options<'a> {
     pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
     pub adapter: &'a Path,
+    pub diagnostics: super::Diagnostics,
+    pub on_timings: &'a dyn Fn(Option<PathBuf>),
+    /// Told cargo's units done and in all, as its progress bar counts them.
+    pub on_units: &'a dyn Fn(usize, usize),
+    /// Told the steps of copying and patching the game's functions.
+    pub on_step: &'a dyn Fn(super::Step),
+    /// Gets the mods that take the game's versions of crates they locked at others.
+    pub moved: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
+}
+
+fn configure_cargo_timings(command: &mut std::process::Command, timings: bool) {
+    // Cargo's per-crate timings (`target/cargo-timings/`), enabled by `--timings` or the
+    // environment variable; a default player build doesn't collect them.
+    if timings || std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
+        command.arg("--timings");
+    }
+}
+
+fn timing_report_file(target_dir: &Path) -> PathBuf {
+    target_dir.join("cargo-timings").join("cargo-timing.html")
+}
+
+fn timing_report_path(target_dir: &Path) -> Option<PathBuf> {
+    let report = timing_report_file(target_dir);
+    report.is_file().then_some(report)
+}
+
+/// The retained target folder keeps a previous build's report, and a `--timings` run that
+/// fails before Cargo writes a fresh one must not report the stale file as this build's.
+fn clear_stale_timing_report(target_dir: &Path) {
+    let _ = fs::remove_file(timing_report_file(target_dir));
+}
+
+/// A streamed-message failure stays the headline, but a failed Cargo run keeps its own
+/// error alongside it instead of being replaced by the stream error.
+fn streamed_failure(error: String, result: &Result<(), super::Ran>) -> String {
+    match result {
+        Err(failure) => format!("{error}\n{}", failure.error),
+        Ok(()) => error,
+    }
 }
 
 fn compiler_plan(
@@ -217,7 +259,7 @@ pub(super) fn compile(
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
     options: Options<'_>,
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), Stopped> {
     let sdk = prebuilt::identity(game)?;
     let lock = sdk.registry_lock.as_ref().ok_or_else(|| tr("The prebuilt SDK does not declare a locked registry graph; install an SDK that supports registry-bearing native mods").to_string())?;
     let mut patches = sdk.registry_patches.clone().ok_or_else(|| {
@@ -264,7 +306,8 @@ pub(super) fn compile(
     if out.exists() {
         fs::rename(out, &previous).map_err(|e| e.to_string())?;
     }
-    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    // The mods' folder is there without any mod too ([`super::culprit`] builds that).
+    fs::create_dir_all(out.join("native-api")).map_err(|e| e.to_string())?;
     let template = api::template(&game.join(super::api_route::TEMPLATE))?;
     let mut bindings = BTreeMap::new();
     let mut members = Vec::new();
@@ -284,9 +327,10 @@ pub(super) fn compile(
         let project = &projects[index];
         let bundle = project.bundle;
         let id = &bundle.manifest.id;
+        let its_own = |error: String| Stopped::from(error).while_on(id);
         // Validate the whole local manifest closure without copying or executing its code.
         let inert = out.join("validation").join(id);
-        super::registry_generate::stage(bundle, &inert)?;
+        super::registry_generate::stage(bundle, &inert, false)?;
         let relative = format!("native-api/{id}");
         let dest = out.join(&relative);
         super::copy_bundle(bundle, &dest)?;
@@ -301,6 +345,7 @@ pub(super) fn compile(
                 .map_err(|e| e.to_string())?
                 .parse()
                 .map_err(|e| format!("Cargo.toml: {e}"))?;
+            prebuilt::leave_out_unused(&mut manifest);
             let mut named = super::registry_generate::rewrite_dependencies(
                 bundle,
                 &local,
@@ -338,7 +383,7 @@ pub(super) fn compile(
                     })
                     .collect();
                 let enabled = dependencies::rewrite(id, &mut manifest, &targets)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| its_own(e.to_string()))?;
                 let dependency = wrapper_edge(
                     &relative,
                     &project.package,
@@ -350,7 +395,7 @@ pub(super) fn compile(
                     .entry("lib")
                     .or_insert_with(|| toml::Table::new().into())
                     .as_table_mut()
-                    .ok_or(tr("Invalid lib table"))?;
+                    .ok_or_else(|| its_own(tr("Invalid lib table").into()))?;
                 lib.insert(
                     "crate-type".into(),
                     vec![toml::Value::String("dylib".into())].into(),
@@ -376,8 +421,8 @@ pub(super) fn compile(
                     ),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut source = fs::read_to_string(&root).map_err(|e| e.to_string())?;
-                prebuilt::check_entry_root(&source, id)?;
+                let mut source = fs::read_to_string(&root).map_err(|e| its_own(e.to_string()))?;
+                prebuilt::check_entry_root(&source, id).map_err(its_own)?;
                 source.push_str("\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n");
                 fs::write(root, source).map_err(|e| e.to_string())?;
             }
@@ -453,7 +498,15 @@ pub(super) fn compile(
     }
     // `[[native.mixin]]` rows: the patched crates join the workspace beside the mods, whose
     // crates their helpers call, and compile against the SDK like a mod.
-    let patch = super::patch::prepare(rust, game, &out.join("fnr"), projects, &sdk)?;
+    let patch = super::patch::prepare(
+        rust,
+        game,
+        &out.join("fnr"),
+        projects,
+        &sdk,
+        options.diagnostics.verbose,
+        options.on_step,
+    )?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -552,6 +605,10 @@ pub(super) fn compile(
         .collect();
     let wanted = super::crates::wanted(out, &declared_paths)?;
     let mut plan = registry_plan::Plan::read(lock, projects, &wanted)?;
+    options.moved.replace(plan.moved.clone());
+    for note in &plan.notes {
+        super::append_log(note)?;
+    }
     plan.authorize_game_patches(&patches);
     registry_plan::apply_patches(out, &patches)?;
     fs::write(
@@ -559,7 +616,7 @@ pub(super) fn compile(
         plan.mods.seed("version=4\npackage=[]\n")?,
     )
     .map_err(|e| e.to_string())?;
-    plan.fetch_with_patches(rust, out, &patches)?;
+    plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
     let lock = super::read_lock(out)?;
@@ -572,13 +629,16 @@ pub(super) fn compile(
         }
     }
     super::crates::check_game_graph_names(out, &lock, &game_names)?;
-    let (inventory, providers) = metadata.inventory(
+    let (mut inventory, providers) = metadata.inventory(
         &super::registry_lock::RegistryLock::default(),
         links,
         &plan.game,
     )?;
-    if inventory.added_crates > 0 && !options.consent.is_some_and(|ask| ask(&inventory)) {
-        return Err(crate::i18n::tr("Registry dependency compilation was not approved").into());
+    let local_macros = metadata.local_macros(&out.join("native-api"))?;
+    let asks = inventory.added_crates > 0 || !local_macros.is_empty();
+    inventory.proc_macros.extend(local_macros);
+    if asks && !options.consent.is_some_and(|ask| ask(&inventory)) {
+        return Err(inventory.refusal().into());
     }
     let shared = stage_shared_libraries(
         out,
@@ -642,21 +702,52 @@ pub(super) fn compile(
         .arg("--target-dir")
         .arg(target_dir)
         .arg("--message-format=json-render-diagnostics");
-    // Cargo's per-crate timings (`target/cargo-timings/`), for the check that measures where a
-    // registry build's time goes; a player's kept build folder doesn't collect them.
-    if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
-        command.arg("--timings");
+    configure_cargo_timings(&mut command, options.diagnostics.timings);
+    if options.diagnostics.timings {
+        clear_stale_timing_report(target_dir);
     }
+    // Cargo draws its bar only on a terminal unless told to; into a pipe it needs a width too.
+    command
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "80");
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
-    let result = super::run_checked(
+    let mut messages_file = fs::File::create(&messages).map_err(|e| e.to_string())?;
+    let verbose = options.diagnostics.verbose;
+    let mut streamed: Option<Result<super::registry_runtime::Outputs, String>> = None;
+    let result = super::run_checked_streaming(
         command,
         tr("Compiling registry mod libraries"),
-        |_| {},
-        Some(fs::File::create(&messages).map_err(|e| e.to_string())?),
+        verbose,
+        |line| {
+            for event in super::parse_cargo(line) {
+                if let super::Cargo::Progress(done, total) = event {
+                    (options.on_units)(done, total);
+                }
+            }
+        },
+        |stdout| {
+            streamed = Some(super::registry_runtime::Outputs::stream(
+                std::io::BufReader::new(stdout),
+                &mut messages_file,
+                |rendered| {
+                    if verbose {
+                        super::write_verbose_block(rendered);
+                    }
+                },
+            ));
+        },
     );
-    let outputs = super::registry_runtime::Outputs::read(&messages)?;
+    if options.diagnostics.timings {
+        (options.on_timings)(timing_report_path(target_dir));
+    }
+    let outputs = match (streamed.transpose(), &result) {
+        (Ok(Some(outputs)), _) => outputs,
+        (Ok(None), Err(failure)) => return Err(failure.error.clone().into()),
+        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".into()),
+        (Err(error), _) => return Err(streamed_failure(error, &result).into()),
+    };
     if let Some(patch) = &patch {
         patch.log()?;
     }
@@ -666,7 +757,7 @@ pub(super) fn compile(
         if error.contains("E0277") || error.contains("E0308") {
             error.push_str(&format!("\n\n{}", crate::i18n::tr("SDK values keep the SDK's Rust crate identities. A registry-built copy of a trait or type is not interchangeable, even at the same version. Type mismatches are refused; SDK libraries are never substituted.")));
         }
-        return Err(error);
+        return Err(error.into());
     }
     let binary = game.join("bin").join(if cfg!(windows) {
         "horizon-client.exe"
@@ -743,7 +834,8 @@ pub(super) fn compile(
                 return Err(format!(
                     "Native runtime output {} conflicts with an immutable SDK library",
                     library.display()
-                ));
+                )
+                .into());
             }
         } else {
             runtime.push(library);
@@ -1211,6 +1303,11 @@ mod tests {
                     approve
                 }),
                 adapter: &adapter,
+                diagnostics: super::super::Diagnostics::default(),
+                on_timings: &|_| {},
+                on_units: &|_, _| {},
+                on_step: &|_| {},
+                moved: &Default::default(),
             },
         );
         if approve {
@@ -1225,5 +1322,51 @@ mod tests {
                 "detailed consent declined before target compilation or Cargo build messages"
             );
         }
+    }
+
+    #[test]
+    fn timings_flag_adds_cargo_timings_arg_and_finds_retained_report() {
+        let mut without = std::process::Command::new("cargo");
+        without.arg("build");
+        configure_cargo_timings(&mut without, false);
+        let without_args: Vec<_> = without.get_args().collect();
+        if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_none() {
+            assert!(!without_args.iter().any(|arg| *arg == "--timings"));
+        }
+
+        let mut with = std::process::Command::new("cargo");
+        with.arg("build");
+        configure_cargo_timings(&mut with, true);
+        let with_args: Vec<_> = with.get_args().collect();
+        assert!(with_args.iter().any(|arg| *arg == "--timings"));
+
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(timing_report_path(temp.path()), None);
+        let timings_dir = temp.path().join("cargo-timings");
+        fs::create_dir_all(&timings_dir).unwrap();
+        let report = timings_dir.join("cargo-timing.html");
+        fs::write(&report, "<html></html>").unwrap();
+        assert_eq!(timing_report_path(temp.path()), Some(report.clone()));
+
+        // A retained report from a previous build is cleared before the next `--timings`
+        // run, so a run that fails before Cargo writes one reports nothing stale.
+        clear_stale_timing_report(temp.path());
+        assert_eq!(timing_report_path(temp.path()), None);
+        assert!(!report.exists());
+    }
+
+    #[test]
+    fn streamed_failure_keeps_the_cargo_error_when_both_fail() {
+        let failure = Err(crate::native_mods::Ran {
+            error: "cargo exited 101".to_string(),
+        });
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &failure),
+            "messages file is full\ncargo exited 101"
+        );
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &Ok(())),
+            "messages file is full"
+        );
     }
 }

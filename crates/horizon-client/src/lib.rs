@@ -3,6 +3,10 @@
 // launcher's horizon-mixins then rejects every native mod targeting this crate (#8169).
 #![forbid(unsafe_code)]
 extern crate self as horizon_client;
+// The `#[test]` of this whole crate: a build may leave the daily tests out.
+#[cfg(test)]
+#[macro_use(test)]
+extern crate horizon_test_macros;
 pub use horizon_client_lib::carrier_store;
 pub use horizon_client_lib::*;
 #[doc(hidden)]
@@ -24,6 +28,21 @@ pub mod android_pads;
 #[global_allocator]
 static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;
 pub mod game;
+/// The deterministic commands microbenchmark harness, for its example only:
+/// not part of the shipped game or the mod surface.
+#[cfg(feature = "commands-bench")]
+#[doc(hidden)]
+pub use game::commands_bench;
+/// The deterministic mob-tick microbenchmark harness, for its example only:
+/// not part of the shipped game or the mod surface.
+#[cfg(feature = "mob-tick-bench")]
+#[doc(hidden)]
+pub use game::mob_tick_bench;
+/// The deterministic structure-reach microbenchmark harness, for its
+/// example only: not part of the shipped game or the mod surface.
+#[cfg(feature = "structures-reach-bench")]
+#[doc(hidden)]
+pub use game::structures_bench;
 pub mod orb_limits;
 pub mod server_impulse;
 

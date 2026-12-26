@@ -73,6 +73,66 @@ pub(crate) struct NativeProject {
     pub(crate) route: NativeRoute,
 }
 
+/// The first crate of the mod, reached by path from the one in `dir` with the manifest `cargo`,
+/// that would run a build script: it runs on the builder's computer like the root's.
+fn local_build_script(dir: &Path, cargo: &toml::Table) -> Option<PathBuf> {
+    // The SDK's crates: the only folder the staged copy of the mod leaves to the SDK.
+    let sdk = dir.join(".horizon").canonicalize().ok();
+    // `dependency = { workspace = true }` takes its path from here, relative to the root.
+    let inherited = cargo
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|deps| deps.values())
+        .filter_map(|dependency| Some(dir.join(dependency.get("path")?.as_str()?)));
+    let mut inherited: Vec<PathBuf> = inherited.collect();
+    let mut todo = vec![(dir.to_owned(), cargo.clone())];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((from, manifest)) = todo.pop() {
+        let mut paths = std::mem::take(&mut inherited);
+        let targets = manifest
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|targets| targets.values())
+            .filter_map(toml::Value::as_table);
+        for table in std::iter::once(&manifest).chain(targets) {
+            let deps = ["dependencies", "dev-dependencies", "build-dependencies"]
+                .iter()
+                .filter_map(|kind| table.get(*kind).and_then(toml::Value::as_table));
+            paths.extend(
+                deps.flat_map(|deps| deps.values())
+                    .filter_map(|dependency| Some(from.join(dependency.get("path")?.as_str()?))),
+            );
+        }
+        for local in paths {
+            // A folder outside the mod is refused where the dependencies are staged.
+            let Ok(real) = local.canonicalize() else {
+                continue;
+            };
+            if sdk.as_ref().is_some_and(|sdk| real.starts_with(sdk)) || !seen.insert(real) {
+                continue;
+            }
+            let Some(manifest) = fs::read_to_string(local.join("Cargo.toml"))
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+            else {
+                continue;
+            };
+            let build = manifest.get("package").and_then(|p| p.get("build"));
+            if build.is_some_and(|v| v.as_bool() != Some(false))
+                || (build.and_then(toml::Value::as_bool) != Some(false)
+                    && local.join("build.rs").is_file())
+            {
+                return Some(local);
+            }
+            todo.push((local, manifest));
+        }
+    }
+    None
+}
+
 impl NativeProject {
     pub(crate) fn read(dir: &Path) -> Result<Self, String> {
         let package = Package::read(dir)?;
@@ -117,6 +177,13 @@ impl NativeProject {
         if has_script {
             return Err(format!(
                 "E_NATIVE_BUILD_SCRIPT: {mod_id} has a build script; remove it and ship generated source in the mod"
+            ));
+        }
+
+        if let Some(local) = local_build_script(dir, &cargo) {
+            return Err(format!(
+                "E_NATIVE_BUILD_SCRIPT: {mod_id}'s crate {} has a build script; remove it and ship generated source in the mod",
+                local.display()
             ));
         }
 
@@ -347,6 +414,7 @@ struct PrebuiltIdentity {
     slices: Option<PrebuiltSlices>,
     #[serde(default)]
     registry_patches: Option<toml::Table>,
+    registry_lock: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -705,6 +773,9 @@ fn compile_registry(
         .engine
         .as_ref()
         .ok_or("registry native mod requires the SDK engine slice")?;
+    // Cargo and its rustc wrapper run from the stage, not the project where the CLI started.
+    let out_dir =
+        dunce::canonicalize(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let whole = out_dir.join("sdk-whole");
     merge_slices(&[&slices.runtime, &slices.api, engine], &whole)?;
 
@@ -759,12 +830,24 @@ fn compile_registry(
     fs::write(stage.join("Cargo.toml"), staged_cargo.to_string())
         .map_err(|e| format!("staged Cargo.toml: {e}"))?;
 
-    // Copy existing Cargo.lock into stage if present.
     let project_lock = project.root.join("Cargo.lock");
-    if project_lock.is_file() {
-        fs::copy(&project_lock, stage.join("Cargo.lock"))
-            .map_err(|e| format!("Cargo.lock: {e}"))?;
-    }
+    let pins = crate::game_pins::GamePins::parse(
+        identity
+            .registry_lock
+            .as_deref()
+            .ok_or("prebuilt SDK has no registry_lock for registry dependencies")?,
+    )?;
+    fs::write(stage.join("Cargo.lock"), pins.seed(&project_lock)?)
+        .map_err(|e| format!("staged Cargo.lock: {e}"))?;
+    let mut cargo = Command::new(&toolchain.cargo);
+    cargo
+        .arg("metadata")
+        .current_dir(&stage)
+        .env("RUSTC", &toolchain.rustc);
+    let package = project.cargo["package"]["name"]
+        .as_str()
+        .expect("checked package name");
+    pins.resolve(cargo, &toolchain.host, &[(package, &project.manifest.id)])?;
 
     let whole_deps = whole.join("deps");
     let externs = sdk_externs(&whole_deps, project)?;
@@ -786,7 +869,13 @@ fn compile_registry(
     let target_dir = out_dir.join("cargo-target");
     let mut cmd = Command::new(&toolchain.cargo);
     cmd.current_dir(&stage)
-        .args(["build", "--release", "--target", &toolchain.host])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            &toolchain.host,
+        ])
         .arg("--target-dir")
         .arg(&target_dir)
         .env("RUSTC", &toolchain.rustc);
@@ -932,10 +1021,15 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if src.is_dir() {
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        if kind.is_dir() {
             copy_dir_all(&src, &dst)?;
-        } else if src.is_file() {
+        } else if kind.is_file() {
             fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+        } else {
+            return Err(format!("{}: unsupported package path", src.display()));
         }
     }
     Ok(())
@@ -1117,11 +1211,18 @@ pub(crate) fn assemble_run_plan(
     fs::write(run_dir.join("native-mods.json"), record_bytes)
         .map_err(|e| format!("native-mods.json: {e}"))?;
 
-    // Stage the mod's manifest, assets, and data where horizon-client discovers native mod content.
+    // The client reads an adjacent native package even when the library is prebuilt.
+    // Stage its declared source, not the SDK or target/ (which contains this run).
     let content_dest = run_dir.join(NATIVE_DIR).join(&built.id);
-    fs::create_dir_all(&content_dest).map_err(|e| format!("{}: {e}", content_dest.display()))?;
-    fs::copy(project_dir.join(MANIFEST), content_dest.join(MANIFEST))
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    copy_dir_all(&project_dir.join("src"), &content_dest.join("src"))?;
+    for name in [MANIFEST, "Cargo.toml"] {
+        fs::copy(project_dir.join(name), content_dest.join(name))
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    let icon = project_dir.join("icon.png");
+    if icon.is_file() {
+        fs::copy(&icon, content_dest.join("icon.png")).map_err(|e| format!("icon.png: {e}"))?;
+    }
     for sub in ["assets", "data"] {
         let src = project_dir.join(sub);
         if src.is_dir() {

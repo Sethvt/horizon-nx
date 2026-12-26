@@ -34,6 +34,7 @@ impl MobLevel for Game<'_> {
             stations: world_stations!(self),
             facts: self.res.facts(),
             world: &mut self.world,
+            item_areas: &mut self.creatures.item_areas,
         }
     }
     fn mobs(&self) -> &[Mob] {
@@ -106,6 +107,9 @@ impl MobLevel for Game<'_> {
             item.thrower = thrower;
         }
         Some(id)
+    }
+    fn rekey_copied_stack(&mut self, stack: &mut ItemStack) {
+        Game::provenance_rekey_copy(self, stack);
     }
     fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity> {
         Game::dropped_item_mut(self, id)

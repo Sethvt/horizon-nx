@@ -353,7 +353,7 @@ fn per_save_overlays_apply_after_a_hit() {
         .iter()
         .find(|t| number(t.get("x")) == Some(5) && number(t.get("y")) == Some(64))
         .unwrap();
-    assert!(entry.get("LootTable").is_some());
+    assert!(crate::chunk::PendingContainerLoot::from_tag(entry).is_some());
 }
 
 #[test]
@@ -433,6 +433,10 @@ fn an_entry_over_64_kib_is_not_kept() {
 
 #[test]
 fn cached_saves_write_byte_identical_region_files() {
+    // compress_records reads the process-wide selected codec per call; hold
+    // it so a concurrent test switching codecs cannot change the framing
+    // between the cached and uncached writes compared below.
+    let _codec = super::compression_pool::holding_selected_codec();
     let mut w = world();
     let write_region =
         |path: &std::path::Path, chunks: &[Arc<Chunk>], cache: Option<Arc<BlockEntityCache>>| {

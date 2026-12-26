@@ -25,6 +25,7 @@ import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -70,6 +71,8 @@ NATIVE_MODS_TEMPLATE = "native_mod_entry.rs.template"
 API_MAIN = ROOT / "crates/horizon-client/src/native_main.rs.template"
 # The fixed executable folder in the runtime slice.
 RUNTIME = "bin"
+# Windows' task bar shows the icon inside the executable, whatever icon its window has (#24932).
+ICON = ROOT / "packaging/icons/horizon.ico"
 # The required inputs (`horizon_mod_package::sdk::Inputs`): `members` lists what each slice must hold.
 INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 # The crates an API-only mod may name; their closure is the `api` archive. `horizon-mod-points` is empty since the
@@ -77,9 +80,12 @@ INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 API_ROOTS = ("horizon-mod-api", "horizon-mod-points")
 # The game libraries outside the API closure, in the runtime archive.
 GAME_LIBRARIES = ("horizon_mod_host", "horizon_mod_wasm")
+# The names a mod made for an earlier build has to use in this one, which the launcher writes into its copy.
+MOD_RENAMES = "mod-renames.toml"
 # Source files the folder carries besides compiler outputs.
 CARRIED = {"Cargo.toml": None, IDENTITY: None, LOCK: ROOT / LOCK, TEMPLATE: ROOT / "crates/horizon-client/src" / TEMPLATE,
-           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE}
+           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE,
+           MOD_RENAMES: ROOT / "crates/horizon-mod-vocab" / MOD_RENAMES}
 # What the game's build script asks the `horizon-client` executable's link for (Windows' 8 MB main stack).
 LINK_ARG = "cargo:horizon-executable-link-arg="
 # Native libraries the build scripts point the final link at (the `windows` crates' MinGW import libraries):
@@ -167,7 +173,7 @@ def prebuilt_target() -> Path:
 
 
 # `horizon-stage`, built and run by cargo in the prebuilt target's `tools` folder.
-STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--"]
+STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-stage", "--bin", "horizon-stage", "--"]
 
 
 def staged_tool() -> Path:
@@ -274,7 +280,7 @@ def sync_unchanged(source: Path, destination: Path) -> tuple[int, int, int]:
 
 
 def cargo_features(server: bool, platform: str) -> list[str]:
-    """The game crate's features for this archive. The archive's std is a shared library with its own
+    """Package-qualified features for both the build and its metadata. The archive's std is a shared library with its own
     default-allocator `__rust_alloc`, and the wasm runtime's library, below the game, binds to it. Only ELF's
     dynamic linker (Linux) resolves every library's `__rust_alloc` to the first definition, the game's mimalloc.
     Windows (arismoko/horizon#2394) and macOS (arismoko/horizon#3877) bind each import to the library it was linked against, so a game allocator
@@ -283,7 +289,10 @@ def cargo_features(server: bool, platform: str) -> list[str]:
     library shares std's (the system heap)."""
     features = ["--no-default-features"] if server else []
     if platform != "linux":
-        features += ["--features", "system-allocator"]
+        features += ["--features", f"{GAME}/system-allocator"]
+    if platform == "win32":
+        # Share the host's rendering dependencies through the existing wasm DLL (#25039).
+        features += ["--features", "horizon-mod-wasm/sdk-render"]
     return features
 
 
@@ -355,7 +364,7 @@ def slices(metadata: dict, copied: dict[str, list[str]], api_route: list[str]) -
                 if package_id in closure or names.get(package_id) in libraries
                 for file in files if dynamic(file) and not file.startswith("host/")]
     api = [file for package_id in closure for file in copied.get(package_id, [])
-           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE]
+           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE, MOD_RENAMES]
 
     return {"runtime": sorted(set(runtime)), "api": sorted(set(api))}
 
@@ -375,15 +384,37 @@ def api_route(out: Path, link_args: list[str], official: Path | None = None) -> 
         if len(rlibs) != 1:
             sys.exit(f"expected exactly one horizon-official rlib in {official}: {rlibs}")
         parts = ["--cfg", "horizon_official", "-L", f"dependency={official}", "--extern", f"horizon_official={rlibs[0]}"]
-    run(["rustc", *common, "--crate-type", "bin", "--crate-name", "horizon_native_game",
-         *(flag for arg in origin + link_args for flag in ("-C", f"link-arg={arg}")),
-         *extern_args(deps, "horizon_client"), *extern_args(deps, "mod_api"), *extern_args(deps, "horizon_mod_package"),
-         "--extern", f"{GAME_LIBRARIES[0]}={dylib(deps, GAME_LIBRARIES[0])}", *parts,
- "-o", str(folder / EXECUTABLE), str(API_MAIN)])
+    with tempfile.TemporaryDirectory() as scratch:
+        icon = [str(icon_object(Path(scratch)))] if sys.platform == "win32" else []
+        run(["rustc", *common, "--crate-type", "bin", "--crate-name", "horizon_native_game",
+             *(flag for arg in origin + link_args + icon for flag in ("-C", f"link-arg={arg}")),
+             *extern_args(deps, "horizon_client"), *extern_args(deps, "mod_api"),
+             *extern_args(deps, "horizon_mod_package"),
+             "--extern", f"{GAME_LIBRARIES[0]}={dylib(deps, GAME_LIBRARIES[0])}", *parts,
+             "-o", str(folder / EXECUTABLE), str(API_MAIN)])
+    if sys.platform == "win32" and not icon_count(folder / EXECUTABLE):
+        sys.exit(f"{EXECUTABLE} was linked without Horizon's icon")
     built = sorted(path.relative_to(out).as_posix() for path in folder.iterdir())
     if not {path.name for path in folder.iterdir()} <= api_route_files():
         sys.exit(f"the API route's build left {built}, not only {sorted(api_route_files())}")
     return built
+
+
+def icon_object(scratch: Path) -> Path:
+    """Horizon's icon as icon resource 1, compiled in `scratch` for the Windows SDK's MinGW link: what
+    `packaging/windows/exe.rs` gives the executables Cargo builds, and a plain rustc link has no build script for."""
+    shutil.copyfile(ICON, scratch / "horizon.ico")
+    (scratch / "icon.rc").write_text('1 ICON "horizon.ico"\n')
+    # Names relative to the folder: windres passes its paths on unquoted, so a space in one would split it.
+    run([os.environ.get("WINDRES", "windres"), "icon.rc", "-O", "coff", "-o", "icon.o"], cwd=scratch)
+    return scratch / "icon.o"
+
+
+def icon_count(executable: Path) -> int:
+    """How many icons Windows finds in `executable` (Windows only)."""
+    import ctypes
+
+    return ctypes.windll.shell32.ExtractIconExW(str(executable), -1, None, None, 0)
 
 
 def api_route_files() -> set[str]:
@@ -561,9 +592,7 @@ def build(out: Path, server: bool) -> None:
     else:
         # The client's executable registers Horizon's official parts, as the release's does. They build in the game
         # library's own build, so features resolve once and every crate they share with it compiles once.
-        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common,
-                   *(f"{GAME}/{flag}" if previous == "--features" else flag
-                     for previous, flag in zip([None, *features], features))]
+        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common, *features]
         # The release profile's thin LTO never reaches the dylib build: a dylib root builds every crate as plain
         # objects. horizon-official, an rlib root, would make the crates only it uses bitcode only, which rustc
         # refuses with prefer-dynamic on Windows and the executable's plain link can't use anywhere.
@@ -1088,9 +1117,10 @@ def authorize(commit: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or head() != commit:
         sys.exit("SDK publication requires the checkout's full lowercase commit SHA")
     run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"], cwd=ROOT)
-    for workflow in ("checks", "parity-main"):
-        if not train.passed_on(workflow, commit):
-            sys.exit(f"SDK publication refused: {workflow} has not passed on main at {commit}")
+    if not train.passed_on("checks", commit):
+        sys.exit(f"SDK publication refused: checks has not passed on main at {commit}")
+    if not train.parity_gate().passed(commit):
+        sys.exit(f"SDK publication refused: the vanilla harnesses have not passed on main at {commit}")
     if os.environ.get("RELEASES_PAUSED") == "1":
         sys.exit("SDK publication refused: RELEASES_PAUSED is set")
     if blockers := train.open_blockers():
@@ -1188,16 +1218,27 @@ def export_count(library: Path) -> int:
     data = library.read_bytes()
     pe = int.from_bytes(data[0x3C:0x40], "little")
     optional = pe + 24
-    directories = optional + (112 if int.from_bytes(data[optional:optional + 2], "little") == 0x20B else 96)
-    export_rva = int.from_bytes(data[directories:directories + 4], "little")
-    sections = optional + int.from_bytes(data[pe + 20:pe + 22], "little")
-    for i in range(int.from_bytes(data[pe + 6:pe + 8], "little")):
-        at = sections + 40 * i
-        address, raw_size, raw = (int.from_bytes(data[at + o:at + o + 4], "little") for o in (12, 16, 20))
+    magic = int.from_bytes(data[optional:optional + 2], "little")
+    if data[:2] != b"MZ" or pe < 0x40 or data[pe:pe + 4] != b"PE\0\0" or magic not in (0x10B, 0x20B):
+        sys.exit(f"{library.name} has an invalid PE header")
+    directories = optional + (112 if magic == 0x20B else 96)
+    section_count, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    sections = optional + optional_size
+    header_end = sections + 40 * section_count
+    if directories + 8 > sections or header_end > len(data):
+        sys.exit(f"{library.name} has truncated PE headers")
+    directory_count, export_rva, export_size = struct.unpack_from("<III", data, directories - 4)
+    if not directory_count or not export_rva:
+        sys.exit(f"{library.name} has no export directory")
+    for at in range(sections, header_end, 40):
+        address, raw_size, raw = struct.unpack_from("<III", data, at + 12)
         if address <= export_rva < address + raw_size:
             directory = raw + export_rva - address
-            names = int.from_bytes(data[directory + 24:directory + 28], "little")
-            return names
+            # NumberOfNames is at +24 in the 40-byte export directory. A short slice
+            # passed to int.from_bytes would silently report a smaller count, even zero.
+            if export_size < 40 or raw < header_end or directory + 40 > min(raw + raw_size, len(data)):
+                sys.exit(f"{library.name} has a truncated export directory")
+            return struct.unpack_from("<I", data, directory + 24)[0]
     sys.exit(f"{library.name} has no export directory")
 
 

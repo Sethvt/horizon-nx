@@ -9,8 +9,8 @@
 //! survive abort: the journal restores storage, not observer calls or scheduled comparator
 //! ticks that already happened.
 //!
-//! Covered here: block entities (slots, saved compound, custom name, lock, loot roll, attachments), a hopper's cooldown and
-//! cauldron and composter block states. The attachment map of every other holder (an entity, a player, a
+//! Covered here: block entities (slots, saved compound, custom name, lock, loot roll, attachments), a hopper's cooldown,
+//! a decorated pot's saved tag, and cauldron and composter block states. The attachment map of every other holder (an entity, a player, a
 //! chunk, the level) is kept on the first access to it through `attachment_map`. A block's tentative state is stored only (`World::set_stored`): the
 //! one real write, with its remesh, relight and logs, is at the root commit. A jukebox is
 //! told at the root commit from its record before and after, so a disc swapped in one
@@ -52,7 +52,9 @@ type ComposterRandoms =
 #[derive(Default)]
 pub(super) struct OpenTransactions {
     levels: Vec<Level>,
-    closing: Option<TransactionLifecycle>,
+    /// The closes in progress, innermost last, each tagged with its level's dimension: a
+    /// close in one level must not gate another level's retirement or closing phase.
+    closing: Vec<(Option<super::Dim>, TransactionLifecycle)>,
     /// The root commits telling their joins and leaves, outermost first: a listener's command in
     /// another level can commit a transaction there while this level's commit is told.
     committing: Vec<entities::Committing>,
@@ -76,15 +78,20 @@ impl std::ops::DerefMut for OpenTransactions {
     }
 }
 
-/// Puts the closing phase back when a close ends, however it ends.
+/// Puts the closing phases back when a close ends, however it ends.
 struct ClosingPhase<'a, 'g> {
     game: &'a mut Game<'g>,
-    outer: Option<TransactionLifecycle>,
+    /// The closing stack's length before this close was pushed: its place.
+    frame: usize,
+    back: Option<super::Dim>,
 }
 
 impl Drop for ClosingPhase<'_, '_> {
     fn drop(&mut self) {
-        self.game.transactions.closing = self.outer;
+        self.game.transactions.closing.truncate(self.frame);
+        if let Some(back) = self.back {
+            let _ = self.game.enter_level(back);
+        }
     }
 }
 
@@ -107,10 +114,23 @@ pub(super) struct Level {
     /// (`LevelRef::set_block` stores at once): an abort leaves the block and a block entity that
     /// write made there.
     unjournaled_blocks: std::collections::HashSet<Pos>,
+    /// Chunks an unjournaled block write in this transaction dirtied
+    /// (`note_unjournaled_block`): the write survives an abort, so a chunk mark kept
+    /// here must not be put back over the dirty mark the write made.
+    surviving_chunks: std::collections::HashSet<(i32, i32)>,
     /// Each item slot (block entity, slot) a slot-only write changed, as it was before this
     /// transaction first wrote it, for a block entity not kept whole in `block_entities`: a
     /// move through a container keeps the slot it touches, not the entity's whole saved data.
     slots: HashMap<(Pos, usize), KeptSlot>,
+    /// Each decorated pot's saved tag before this transaction first wrote it. None where
+    /// the pot had no saved entity yet. An abort puts the tag back exactly, including
+    /// provenance identity and quarantine holds stored on the item. The snapshot belongs
+    /// to the pot that was at that position when it was taken: an unjournaled block write
+    /// that replaces the pot (`note_unjournaled_block`, `same_block` false) drops the
+    /// snapshot from every open transaction of this dimension, because it belongs to the
+    /// dead pot. A later `journal_saved_pot` captures the replacement pot fresh, and an
+    /// ordinary abort with no replacement still restores.
+    saved_pots: HashMap<Pos, Option<horizon_core::nbt::Tag>>,
     /// Each block's state before this transaction first wrote it.
     blocks: HashMap<Pos, BlockStateId>,
     /// Composter-local random streams before this depth first evaluated their layers.
@@ -142,9 +162,8 @@ pub(super) struct Level {
     /// admission gate (`passes_settled`) refuses a save while a map may hold tentative
     /// values, which only the root commit makes saveable.
     save_gate: Option<horizon_client::join_seq::visibility::PassLease>,
-    /// Each chunk's unsaved mark and save queue entry before this transaction first reached an
-    /// attachment map in it: an abort puts them back, so a chunk only a tentative write marked
-    /// is clean again.
+    /// Each chunk's unsaved mark and save queue entry before this transaction first marked it:
+    /// an abort puts them back, so a chunk only a tentative write marked is clean again.
     chunk_marks: HashMap<(i32, i32), horizon_client::world::ChunkMark>,
     /// What the root commit does, in order.
     pub(super) after: Vec<After>,
@@ -215,8 +234,8 @@ impl Kept {
             entity: world.block_entities.get(&pos).cloned(),
             generation: world.block_entities.generation(&pos),
             attachments: world.block_entities.attachments(pos).cloned(),
-            hopper: hoppers.get(&pos).copied(),
-            name: world.block_names.get(&pos).cloned(),
+            hopper: hoppers.get(&world.block_entities.stored(pos)).copied(),
+            name: world.block_name(pos).cloned(),
             extras: world.block_entity_extras(pos),
             stack_id: world.block_stack_id(pos),
             gateway: gateways.get(&[pos.0, pos.1, pos.2]).copied(),
@@ -314,6 +333,10 @@ pub(super) enum After {
     ),
     ProvenanceMint(Box<horizon_core::provenance::Minted>),
     ProvenanceModWrite(u128),
+    ModPlaceWrite {
+        provider: &'static str,
+        key: u64,
+    },
     PlayerEquip(u128, String, Option<ItemStack>),
     /// An item split off an item entity, dropped where it is (`Block.popResource`'s delay).
     Spawn([f64; 3], ItemStack),
@@ -365,6 +388,38 @@ fn frame_token() -> u64 {
         .hash_one(COUNT.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Routes a committed child's block-entity journal to the nearest enclosing transaction of the
+/// same dimension, returning any kept block entities (and the removals among them) to commit
+/// now when none is open there.
+fn merge_block_entity_journal(
+    transactions: &mut [Level],
+    dimension: Option<super::Dim>,
+    slots: HashMap<(Pos, usize), KeptSlot>,
+    block_entities: HashMap<Pos, Kept>,
+    removed_block_entities: std::collections::HashSet<Pos>,
+    unjournaled_blocks: std::collections::HashSet<Pos>,
+) -> Option<(HashMap<Pos, Kept>, std::collections::HashSet<Pos>)> {
+    let Some(enclosing) = dimension.and_then(|dim| entities::open_in(transactions, dim)) else {
+        return Some((block_entities, removed_block_entities));
+    };
+    // Slots before whole entities: a slot the enclosing transaction already kept the whole
+    // entity of is older there, but one kept whole only by this child is not, so the child's
+    // slot entries go up beside its capture.
+    for ((pos, slot), kept) in slots {
+        if !enclosing.block_entities.contains_key(&pos) {
+            enclosing.slots.entry((pos, slot)).or_insert(kept);
+        }
+    }
+    for (pos, kept) in block_entities {
+        enclosing.block_entities.entry(pos).or_insert(kept);
+    }
+    enclosing
+        .removed_block_entities
+        .extend(removed_block_entities);
+    enclosing.unjournaled_blocks.extend(unjournaled_blocks);
+    None
+}
+
 impl Level {
     /// Merges what shared hosts staged into `after` on a commit; an abort drops it with the rest.
     fn settle_staged(&mut self, commit: bool) {
@@ -399,8 +454,10 @@ impl Game<'_> {
         if let Some(scope) = &mut self.block_entity_tick_items {
             scope.open_transaction();
         }
+        self.tick_shapes_open_transaction();
         let (token, close_token) = (frame_token(), frame_token());
-        if self.transactions.is_empty() {
+        let dim = self.dim;
+        if entities::open_in(&mut self.transactions, dim).is_none() {
             self.world.block_entities.defer_retirement();
         }
         let lifetimes = self.entity_journal_open();
@@ -438,6 +495,8 @@ impl Game<'_> {
         while self.transactions.len() > at + 1 {
             self.close_storage_transaction(false);
         }
+        // Listener writes must join the outer journal before it becomes irreversible.
+        let commit = commit && (at != 0 || self.validate_menu_changes(seal.transaction()));
         self.close_storage_transaction(commit);
     }
     /// Whether `tx` names an open transaction: a write given any other changes nothing, so none
@@ -448,11 +507,19 @@ impl Game<'_> {
     }
     /// `transaction_lifecycle`: the close running, else whether one is open.
     pub(in crate::game) fn transaction_lifecycle(&self) -> TransactionLifecycle {
-        match self.transactions.closing {
-            Some(closing) => closing,
+        match self.transactions.closing.last() {
+            Some((_, closing)) => *closing,
             None if self.transactions.is_empty() => TransactionLifecycle::None,
             None => TransactionLifecycle::Open,
         }
+    }
+    /// Whether a transaction of the level in place is open, so a write here is captured by
+    /// one (a foreign level's open transaction cannot journal this level's storage).
+    pub(in crate::game) fn transaction_open_here(&self) -> bool {
+        let dim = self.dim;
+        self.transactions
+            .iter()
+            .any(|level| level.dimension == Some(dim))
     }
     /// `transaction_current`: the innermost open transaction's write token, never its seal.
     pub(in crate::game) fn transaction_current(&self) -> Option<Transaction> {
@@ -475,25 +542,43 @@ impl Game<'_> {
         let Some(level) = self.transactions.pop() else {
             return;
         };
+        let level_dim = level.dimension;
         let closing = if self.transactions.is_empty() {
             TransactionLifecycle::RootClosing
         } else {
             TransactionLifecycle::Closing
         };
-        // Kept and put back, so a transaction a root-commit listener opens and closes doesn't
-        // end the root's phase early. The guard puts it back on a panic too, so a listener
-        // that panics leaves the phase as it was.
-        let outer = self.transactions.closing.replace(closing);
-        // The root's own close, not one a root-commit listener opened: what the transactions
-        // removed is final now, so it retires (`defer_retirement`).
-        let root = self.transactions.is_empty() && outer.is_none();
-        let guard = ClosingPhase { game: self, outer };
+        // Kept per dimension and put back, so a transaction a root-commit listener opens
+        // and closes doesn't end the root's phase early, while a listener's close in
+        // another level still publishes that level's retirement. The guard puts the stack
+        // back on a panic too, so a listener that panics leaves the phases as they were.
+        let closing_in_dim = self
+            .transactions
+            .closing
+            .iter()
+            .any(|(dim, _)| *dim == level_dim);
+        let frame = self.transactions.closing.len();
+        self.transactions.closing.push((level_dim, closing));
+        // The root's own close, not one a root-commit listener opened in this level: what
+        // the transactions removed is final now, so it retires (`defer_retirement`).
+        let root = self.transactions.is_empty() && !closing_in_dim;
+        let back = level_dim
+            .filter(|&dim| dim != self.dim)
+            .and_then(|dim| self.enter_command_level(dim));
+        let guard = ClosingPhase {
+            game: self,
+            frame,
+            back,
+        };
         #[cfg(test)]
         guard
             .game
             .trace_storage_attempt(if commit { "commit" } else { "abort" }.into());
         guard.game.close_level(level, commit);
-        if root {
+        let last_in_dim = level_dim.is_some_and(|dim| {
+            dim == guard.game.dim && entities::open_in(&mut guard.game.transactions, dim).is_none()
+        });
+        if (root || last_in_dim) && !closing_in_dim {
             guard.game.world.block_entities.publish_retirement();
         }
     }
@@ -504,101 +589,225 @@ impl Game<'_> {
         if let Some(scope) = &mut self.block_entity_tick_items {
             scope.close_transaction(commit);
         }
+        self.tick_shapes_close_transaction(commit);
         if let Some(key) = &mut self.block_entity_tick_key {
             key.unbalanced = self.transactions.len() != key.transaction_depth;
         }
-        debug_assert_eq!(
-            level.dimension,
-            Some(self.dim),
-            "transaction closed in a different level"
-        );
         let lifetimes = std::mem::take(&mut level.lifetimes);
-        match (commit, self.transactions.last_mut()) {
-            (true, Some(outer)) => {
-                outer.actions.merge(level.actions);
-                // Slots before whole entities: a slot the outer transaction already kept the
-                // whole entity of is older there, but one kept whole only by this child is not,
-                // so the child's slot entries go up beside its capture.
-                for ((pos, slot), kept) in level.slots {
-                    if !outer.block_entities.contains_key(&pos) {
-                        outer.slots.entry((pos, slot)).or_insert(kept);
-                    }
-                }
-                for (pos, kept) in level.block_entities {
-                    outer.block_entities.entry(pos).or_insert(kept);
-                }
-                outer
-                    .removed_block_entities
-                    .extend(level.removed_block_entities);
-                outer.unjournaled_blocks.extend(level.unjournaled_blocks);
-                for (pos, state) in level.blocks {
-                    outer.blocks.entry(pos).or_insert(state);
-                }
-                for (chunk, randoms) in level.composter_randoms {
-                    let kept = outer.composter_randoms.entry(chunk).or_default();
-                    for (pos, random) in randoms {
-                        kept.entry(pos).or_insert(random);
-                    }
-                }
-                for (pos, biome) in level.biomes {
-                    outer.biomes.entry(pos).or_insert(biome);
-                }
-                for (uuid, kept) in level.players {
-                    outer.players.entry(uuid).or_insert(kept);
-                }
-                for (uuid, kept) in level.player_health {
-                    outer.player_health.entry(uuid).or_insert(kept);
-                }
-                for (id, kept) in level.mob_health {
-                    outer.mob_health.entry(id).or_insert(kept);
-                }
-                for (id, kept) in level.entities {
-                    outer.entities.entry(id).or_insert(kept);
-                }
-                for (id, kept) in level.equipment {
-                    outer.equipment.entry(id).or_insert(kept);
-                }
-                for (id, kept) in level.item_entities {
-                    outer.item_entities.entry(id).or_insert(kept);
-                }
-                for (id, len) in level.mob_lengths {
-                    outer.mob_lengths.entry(id).or_insert(len);
-                }
-                for (conn, kept) in level.menus {
-                    outer.menus.entry(conn).or_insert(kept);
-                }
-                for (holder, kept) in level.attachments {
-                    outer.attachments.entry(holder).or_insert(kept);
-                }
-                for (id, kept) in level.travelled {
-                    outer.travelled.entry(id).or_insert(kept);
-                }
-                for (id, slot) in level.in_flight {
-                    outer.in_flight.entry(id).or_insert(slot);
-                }
-                for (id, kept) in level.scratch_kept {
-                    outer.scratch_kept.entry(id).or_insert(kept);
-                }
-                outer.save_gate = outer.save_gate.take().or(level.save_gate);
-                for (chunk, mark) in level.chunk_marks {
-                    outer.chunk_marks.entry(chunk).or_insert(mark);
-                }
-                outer.after.extend(level.after);
-                // The nearest enclosing transaction of this level takes its entities back; a
-                // parent in another level can't, and with none in this level they are told now.
-                match (level.dimension)
-                    .and_then(|dim| entities::open_in(&mut self.transactions, dim))
-                {
-                    Some(enclosing) => enclosing.lifetimes.merge(lifetimes),
-                    None => self.commit_entity_journal(lifetimes, |_| {}),
-                }
-            }
-            (true, None) => {
+        match (commit, self.transactions.len()) {
+            (true, 0) => {
                 // The commit is in place before the effects run: a join one causes (a placed
                 // item's leftover spawning) never announces what the transaction added and removed.
                 self.commit_entity_journal(lifetimes, |game| game.root_commit(level));
             }
+            (true, _) => {
+                let outer_idx = self.transactions.len() - 1;
+                let level_dim = level.dimension;
+                let same_dim_outer =
+                    level_dim.is_none() || self.transactions[outer_idx].dimension == level_dim;
+                // The nearest enclosing transaction of this level: the immediate parent when
+                // it is in this level, else a same-level ancestor behind a foreign parent.
+                let ancestor = if same_dim_outer {
+                    Some(outer_idx)
+                } else {
+                    level_dim.and_then(|dim| {
+                        self.transactions
+                            .iter()
+                            .rposition(|open| open.dimension == Some(dim))
+                    })
+                };
+                let slots = std::mem::take(&mut level.slots);
+                let saved_pots = std::mem::take(&mut level.saved_pots);
+                let block_entities = std::mem::take(&mut level.block_entities);
+                let removed_block_entities = std::mem::take(&mut level.removed_block_entities);
+                let unjournaled_blocks = std::mem::take(&mut level.unjournaled_blocks);
+                let surviving_chunks = std::mem::take(&mut level.surviving_chunks);
+                self.transactions[outer_idx].actions.merge(level.actions);
+                for (chunk, randoms) in level.composter_randoms {
+                    let kept = self.transactions[outer_idx]
+                        .composter_randoms
+                        .entry(chunk)
+                        .or_default();
+                    for (pos, random) in randoms {
+                        kept.entry(pos).or_insert(random);
+                    }
+                }
+                for (uuid, kept) in level.players {
+                    self.transactions[outer_idx]
+                        .players
+                        .entry(uuid)
+                        .or_insert(kept);
+                }
+                for (uuid, kept) in level.player_health {
+                    self.transactions[outer_idx]
+                        .player_health
+                        .entry(uuid)
+                        .or_insert(kept);
+                }
+                for (id, kept) in level.mob_health {
+                    self.transactions[outer_idx]
+                        .mob_health
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                for (id, kept) in level.entities {
+                    self.transactions[outer_idx]
+                        .entities
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                for (id, kept) in level.equipment {
+                    self.transactions[outer_idx]
+                        .equipment
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                for (id, kept) in level.item_entities {
+                    self.transactions[outer_idx]
+                        .item_entities
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                for (id, len) in level.mob_lengths {
+                    self.transactions[outer_idx]
+                        .mob_lengths
+                        .entry(id)
+                        .or_insert(len);
+                }
+                for (conn, kept) in level.menus {
+                    self.transactions[outer_idx]
+                        .menus
+                        .entry(conn)
+                        .or_insert(kept);
+                }
+                for (id, kept) in level.travelled {
+                    self.transactions[outer_idx]
+                        .travelled
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                for (id, slot) in level.in_flight {
+                    self.transactions[outer_idx]
+                        .in_flight
+                        .entry(id)
+                        .or_insert(slot);
+                }
+                for (id, kept) in level.scratch_kept {
+                    self.transactions[outer_idx]
+                        .scratch_kept
+                        .entry(id)
+                        .or_insert(kept);
+                }
+                // Dimension-bound snapshots follow the block-entity journal to the
+                // same-dimension ancestor, with the save gate their tentative maps need:
+                // a foreign parent's abort must never restore them. With none open they
+                // are dropped here (the committed state stands, its chunk marks with it),
+                // except the block snapshots the independent replay below still needs.
+                let mut independent_blocks: HashMap<Pos, BlockStateId> = HashMap::new();
+                if let Some(idx) = ancestor {
+                    for (pos, state) in level.blocks {
+                        self.transactions[idx].blocks.entry(pos).or_insert(state);
+                    }
+                    for (pos, biome) in level.biomes {
+                        self.transactions[idx].biomes.entry(pos).or_insert(biome);
+                    }
+                    for (holder, kept) in level.attachments {
+                        self.transactions[idx]
+                            .attachments
+                            .entry(holder)
+                            .or_insert(kept);
+                    }
+                    for (chunk, mark) in level.chunk_marks {
+                        self.transactions[idx]
+                            .chunk_marks
+                            .entry(chunk)
+                            .or_insert(mark);
+                    }
+                    // The surviving-write chunks ride with the chunk marks they keep dirty.
+                    self.transactions[idx]
+                        .surviving_chunks
+                        .extend(surviving_chunks);
+                    let gate = level.save_gate.take();
+                    let target = &mut self.transactions[idx];
+                    target.save_gate = target.save_gate.take().or(gate);
+                } else {
+                    independent_blocks = std::mem::take(&mut level.blocks);
+                }
+                // The same split for what the commit tells the world: a block write or a
+                // container notice belongs to the dimension it happened in, so it goes to
+                // the same-dimension ancestor, or is told now when none is open there.
+                let mut independent_after: Vec<After> = Vec::new();
+                if same_dim_outer {
+                    self.transactions[outer_idx].after.extend(level.after);
+                } else {
+                    for after in level.after {
+                        match after {
+                            bound @ (After::Block(..)
+                            | After::Changed(_)
+                            | After::CauldronData(_)
+                            | After::Capabilities(_)
+                            | After::Biome(_)) => match ancestor {
+                                Some(idx) => self.transactions[idx].after.push(bound),
+                                None => independent_after.push(bound),
+                            },
+                            other => self.transactions[outer_idx].after.push(other),
+                        }
+                    }
+                }
+                if let Some(idx) = ancestor {
+                    for (pos, kept) in saved_pots {
+                        self.transactions[idx].saved_pots.entry(pos).or_insert(kept);
+                    }
+                }
+                // The nearest enclosing transaction of this level takes its entities and
+                // block-entity journal back; a parent in another level can't, and with none
+                // in this level they commit now in their own dimension.
+                match merge_block_entity_journal(
+                    &mut self.transactions,
+                    level.dimension,
+                    slots,
+                    block_entities,
+                    removed_block_entities,
+                    unjournaled_blocks,
+                ) {
+                    None => {
+                        if let Some(enclosing) = level
+                            .dimension
+                            .and_then(|dim| entities::open_in(&mut self.transactions, dim))
+                        {
+                            enclosing.lifetimes.merge(lifetimes);
+                        }
+                    }
+                    Some((block_entities, removed_block_entities)) => {
+                        let dimension = level.dimension;
+                        self.commit_entity_journal(lifetimes, |game| {
+                            game.commit_independent_blocks(
+                                dimension,
+                                independent_blocks,
+                                removed_block_entities,
+                                independent_after,
+                                block_entities,
+                            );
+                        });
+                    }
+                }
+            }
             (false, _) => {
+                // An unjournaled block write survives this abort just as it survives a
+                // commit: hand its chunk (and replaced position) to the enclosing
+                // transaction, so that one's later abort does not restore a clean
+                // mark over the surviving write (mirrors the commit merge above).
+                if let Some(outer) = level
+                    .dimension
+                    .and_then(|dim| entities::open_in(&mut self.transactions, dim))
+                {
+                    outer
+                        .surviving_chunks
+                        .extend(level.surviving_chunks.iter().copied());
+                    outer
+                        .unjournaled_blocks
+                        .extend(level.unjournaled_blocks.iter().copied());
+                }
                 // The entities it added go first, so nothing is put back into one.
                 let arrivals = self.roll_back_entity_journal(lifetimes);
                 let dimension = level.dimension;
@@ -686,9 +895,10 @@ impl Game<'_> {
         }
     }
     /// Keeps the block entity at `pos` as it is, with its attachments and a hopper's
-    /// cooldown, if a transaction is open and hasn't yet.
+    /// cooldown, if a transaction is open in this level and hasn't yet.
     pub(super) fn journal_block_entity(&mut self, pos: Pos) {
-        let Some(level) = self.transactions.last_mut() else {
+        let dim = self.dim;
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
             return;
         };
         level.block_entities.entry(pos).or_insert_with(|| {
@@ -732,19 +942,35 @@ impl Game<'_> {
         before: BlockStateId,
         after: BlockStateId,
     ) {
-        if self.same_block(before, after) {
-            return;
+        let replaced = !self.same_block(before, after);
+        let dim = self.dim;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
+            // The block write itself survives an abort either way, so its chunk keeps the
+            // dirty mark the write made; only a replaced block's block entity stays gone.
+            level.surviving_chunks.insert((pos[0] >> 4, pos[2] >> 4));
+            if replaced {
+                level.unjournaled_blocks.insert((pos[0], pos[1], pos[2]));
+            }
         }
-        if let Some(level) = self.transactions.last_mut() {
-            level.unjournaled_blocks.insert((pos[0], pos[1], pos[2]));
+        // A snapshot taken before this replacement belongs to the dead pot. Drop it from
+        // every open transaction of this dimension so abort cannot restore it into a
+        // replacement pot. A later journal_saved_pot captures the replacement fresh.
+        if replaced {
+            let key = (pos[0], pos[1], pos[2]);
+            for level in self.transactions.iter_mut() {
+                if level.dimension == Some(dim) {
+                    level.saved_pots.remove(&key);
+                }
+            }
         }
     }
-    /// Removes the block entity at `pos`, kept whole by the open transaction, which puts it back
-    /// if it aborts: a block write in the transaction that drops it, so later reads in it see
-    /// none. Outside a transaction, it just goes.
+    /// Removes the block entity at `pos`, kept whole by the open transaction in this level,
+    /// which puts it back if it aborts: a block write in the transaction that drops it, so later
+    /// reads in it see none. Outside a transaction, it just goes.
     pub(super) fn journal_remove_block_entity(&mut self, pos: Pos) {
         self.journal_block_entity(pos);
-        if let Some(level) = self.transactions.last_mut() {
+        let dim = self.dim;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
             level.removed_block_entities.insert(pos);
         }
         self.world.block_entities.remove(&pos);
@@ -778,7 +1004,8 @@ impl Game<'_> {
         if !exists {
             return self.journal_block_entity(pos);
         }
-        let Some(level) = self.transactions.last_mut() else {
+        let dim = self.dim;
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
             return;
         };
         if level.block_entities.contains_key(&pos) {
@@ -793,10 +1020,46 @@ impl Game<'_> {
             generation: self.world.block_entities.generation(&pos),
         });
     }
+    /// Keeps a decorated pot's saved tag as it is, if a transaction is open in this level
+    /// and hasn't yet. Capability writes to the pot journal this tag so an abort restores
+    /// the held stack, including provenance identity and quarantine holds. The snapshot
+    /// is tied to the pot that is there now: if an unjournaled block write later replaces
+    /// that pot, `note_unjournaled_block` drops this snapshot, and a later call here
+    /// captures the replacement pot. An abort with no replacement still restores.
+    pub(super) fn journal_saved_pot(&mut self, pos: Pos) {
+        let dim = self.dim;
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
+            return;
+        };
+        level.saved_pots.entry(pos).or_insert_with(|| {
+            crate::game::spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])
+        });
+    }
+    /// Records `chunk`'s prior unsaved mark in the open transaction and marks it unsaved, so
+    /// root commit keeps it dirty (through nested commits too) and abort restores the prior mark.
+    pub(super) fn journal_chunk_mark(&mut self, chunk: (i32, i32)) {
+        let dim = self.dim;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
+            level
+                .save_gate
+                .get_or_insert_with(horizon_client::join_seq::visibility::PassLease::enter);
+            let modified = &self.world.modified;
+            level
+                .chunk_marks
+                .entry(chunk)
+                .or_insert_with(|| modified.mark(chunk));
+        }
+        self.world.modified.insert(chunk);
+    }
     /// Keeps `holder`'s attachment map as it is, if a transaction is open and hasn't yet: a
     /// block entity's with the rest of it, any other's alone.
     pub(super) fn journal_attachments(&mut self, holder: Holder) {
-        if let Some(level) = self.transactions.last_mut() {
+        // The gate, the chunk's prior unsaved mark and the map snapshot share one owner:
+        // the nearest open transaction of the level in place, the same one a block
+        // entity's own journal (below) is kept by. A foreign frame on top of the stack
+        // must not take the mark its abort would restore into its own level.
+        let dim = self.dim;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
             level
                 .save_gate
                 .get_or_insert_with(horizon_client::join_seq::visibility::PassLease::enter);
@@ -817,7 +1080,7 @@ impl Game<'_> {
         if let Holder::BlockEntity([x, y, z]) = holder {
             return self.journal_block_entity((x, y, z));
         }
-        let Some(level) = self.transactions.last() else {
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
             return;
         };
         if level.attachments.contains_key(&holder) {
@@ -842,7 +1105,7 @@ impl Game<'_> {
         else {
             return;
         };
-        if let Some(level) = self.transactions.last_mut() {
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
             level.attachments.insert(holder, kept);
         }
     }
@@ -982,7 +1245,11 @@ impl Game<'_> {
         state: BlockStateId,
         flags: i32,
     ) -> bool {
-        let Some(level) = self.transactions.last_mut() else {
+        // Kept by the nearest open transaction of the level in place, so its snapshot and
+        // notice are replayed (or rolled back) there, never in a foreign frame. With no
+        // transaction open in this level, write immediately.
+        let dim = self.dim;
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
             return self.level_set_with_flags(pos, state, flags).is_ok();
         };
         let key = (pos[0], pos[1], pos[2]);
@@ -1004,7 +1271,7 @@ impl Game<'_> {
                 }
             } else if was == WATER_CAULDRON && now != WATER_CAULDRON {
                 self.journal_remove_block_entity(key);
-                self.world.block_names.remove(&key);
+                self.world.set_block_name(key, None);
                 self.world.forget_block_entity_source(key);
             }
         }
@@ -1012,7 +1279,8 @@ impl Game<'_> {
     }
     /// Keep the original cell without publishing the tentative write.
     pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3], old: u16) {
-        if let Some(level) = self.transactions.last_mut() {
+        let dim = self.dim;
+        if let Some(level) = entities::open_in(&mut self.transactions, dim) {
             level
                 .biomes
                 .entry((pos[0] >> 2, pos[1] >> 2, pos[2] >> 2))
@@ -1042,6 +1310,16 @@ impl Game<'_> {
             None => self.run_after(after),
         }
     }
+    /// `after_commit` for a notice about the level in place: it waits with the nearest
+    /// open transaction of that level, so a foreign frame on top of the stack neither
+    /// holds nor discards it; with no transaction open in this level, it runs at once.
+    pub(in crate::game) fn after_commit_here(&mut self, after: After) {
+        let dim = self.dim;
+        match entities::open_in(&mut self.transactions, dim) {
+            Some(level) => level.after.push(after),
+            None => self.run_after(after),
+        }
+    }
     fn run_after(&mut self, after: After) {
         match after {
             After::Payload(payload) => payload.publish(),
@@ -1052,7 +1330,11 @@ impl Game<'_> {
             After::FluidEffects(effects) => self.commit_fluid_effects(*effects),
             After::CauldronData(pos) => self.mark_block_entity_updated(pos),
             After::Changed(pos) => self.container_changed(pos),
-            After::Capabilities(pos) => self.world.capability_generations.invalidate(pos),
+            After::Capabilities(pos) => {
+                self.world.capability_generations.invalidate(pos);
+                // A sleeping hopper below looks the provider up again.
+                self.world.block_entities.wake_below(&pos);
+            }
             After::BreakProgress(breaker, pos, progress) => {
                 self.server_destroy_block_progress(breaker, pos, progress);
             }
@@ -1107,9 +1389,12 @@ impl Game<'_> {
                     host.hub.mark_provenance_mod_write(uuid);
                 }
             }
+            After::ModPlaceWrite { provider, key } => {
+                self.notice_menu_place_write(&mod_api::ItemPlace::Mod { provider, key });
+            }
             After::ProvenanceMint(event) => {
-                if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
-                    sink.minted(&event);
+                if let Some(ledger) = (self.lan.as_ref()).and_then(|h| h.hub.provenance_host()) {
+                    ledger.report_mint(&event);
                 }
             }
             After::PlayerEquip(uuid, slot, stack) => {
@@ -1152,58 +1437,20 @@ impl Game<'_> {
             }
         }
     }
-    fn root_commit(&mut self, level: Level) {
-        let mut told = std::collections::HashSet::new();
-        let mut biome_columns = std::collections::HashSet::new();
-        let mut cauldron_data = std::collections::HashSet::new();
-        let mut block_flags: std::collections::HashMap<Pos, i32> = std::collections::HashMap::new();
-        for after in &level.after {
-            if let After::Block(pos, flags) = *after {
-                *block_flags.entry(pos).or_insert(0) |= flags;
-            }
+    fn commit_block_entities(
+        &mut self,
+        dimension: Option<super::Dim>,
+        block_entities: HashMap<Pos, Kept>,
+    ) {
+        if dimension != Some(self.dim) {
+            log::warn!(
+                "Horizon: refused to commit block-entity effects from {:?} in {:?}",
+                dimension,
+                self.dim
+            );
+            return;
         }
-        for after in level.after {
-            match after {
-                // Each storage tells the world once, after every write.
-                After::Changed(pos) if !told.insert(Ok(pos)) => {}
-                After::CauldronData(pos) if !cauldron_data.insert(pos) => {}
-                After::Block(pos, flags) => {
-                    if !told.insert(Err(pos)) {
-                        continue;
-                    }
-                    let flags = block_flags.get(&pos).copied().unwrap_or(flags);
-                    let now = self.world.block(pos.0, pos.1, pos.2);
-                    let was = level.blocks[&pos];
-                    // A block entity the transaction removed comes back where a later write
-                    // there put back a block of the kind that had it.
-                    let b = self.res.behaviours();
-                    if level.removed_block_entities.contains(&pos)
-                        && b.block(now) == b.block(was)
-                        && let Some(kept) = level.block_entities.get(&pos)
-                    {
-                        self.restore_removed_block_entity(pos, kept);
-                    }
-                    if now != was {
-                        // The stored state back, so the one real write sees the change.
-                        self.world.set_stored(pos.0, pos.1, pos.2, was);
-                        let _ = self.level_set_with_flags([pos.0, pos.1, pos.2], now, flags);
-                    }
-                }
-                After::Biome(key) if !biome_columns.insert(key) => {}
-                after => self.run_after(after),
-            }
-        }
-        // A crafting grid the transaction changed has its result made again, once for each
-        // player however many writes it took (`InventoryMenu.slotsChanged`).
-        for (conn, kept) in &level.menus {
-            let mut guests = self.lan.iter().flat_map(|host| host.hub.guests.iter());
-            let changed =
-                guests.any(|g| g.placed && g.conn == *conn && g.craft_grid != kept.craft_grid);
-            if changed {
-                self.guest_craft_result(*conn);
-            }
-        }
-        for (pos, kept) in level.block_entities {
+        for (pos, kept) in block_entities {
             let record = |entity: Option<&BlockEntity>| match entity {
                 Some(BlockEntity::Jukebox(j)) => j.record().cloned(),
                 _ => None,
@@ -1223,7 +1470,117 @@ impl Game<'_> {
             }
         }
     }
+    fn root_commit(&mut self, level: Level) {
+        if level.dimension != Some(self.dim) {
+            log::warn!(
+                "Horizon: refused to root-commit transaction from {:?} in {:?}",
+                level.dimension,
+                self.dim
+            );
+            return;
+        }
+        self.commit_block_effects(
+            &level.blocks,
+            &level.removed_block_entities,
+            &level.block_entities,
+            level.after,
+        );
+        // A crafting grid the transaction changed has its result made again, once for each
+        // player however many writes it took (`InventoryMenu.slotsChanged`).
+        for (conn, kept) in &level.menus {
+            let mut guests = self.lan.iter().flat_map(|host| host.hub.guests.iter());
+            let changed =
+                guests.any(|g| g.placed && g.conn == *conn && g.craft_grid != kept.craft_grid);
+            if changed {
+                self.guest_craft_result(*conn);
+            }
+        }
+        self.commit_block_entities(level.dimension, level.block_entities);
+    }
+    /// A committed child with no same-dimension ancestor: its block writes and notices are
+    /// final in its own level now, as a root commit would make them, and never enter a
+    /// foreign parent's journal for its abort to replay there.
+    fn commit_independent_blocks(
+        &mut self,
+        dimension: Option<super::Dim>,
+        blocks: HashMap<Pos, BlockStateId>,
+        removed_block_entities: std::collections::HashSet<Pos>,
+        after: Vec<After>,
+        block_entities: HashMap<Pos, Kept>,
+    ) {
+        if dimension != Some(self.dim) {
+            log::warn!(
+                "Horizon: refused to commit block effects from {:?} in {:?}",
+                dimension,
+                self.dim
+            );
+            return;
+        }
+        self.commit_block_effects(&blocks, &removed_block_entities, &block_entities, after);
+        self.commit_block_entities(dimension, block_entities);
+    }
+    /// What a commit tells the world for its block writes and notices, each storage once,
+    /// after every write: the root commit replaying its kept blocks, or an independent
+    /// child committing in its own level.
+    fn commit_block_effects(
+        &mut self,
+        blocks: &HashMap<Pos, BlockStateId>,
+        removed_block_entities: &std::collections::HashSet<Pos>,
+        block_entities: &HashMap<Pos, Kept>,
+        after: Vec<After>,
+    ) {
+        let mut told = std::collections::HashSet::new();
+        let mut biome_columns = std::collections::HashSet::new();
+        let mut cauldron_data = std::collections::HashSet::new();
+        let mut block_flags: std::collections::HashMap<Pos, i32> = std::collections::HashMap::new();
+        for after in &after {
+            if let After::Block(pos, flags) = *after {
+                *block_flags.entry(pos).or_insert(0) |= flags;
+            }
+        }
+        for after in after {
+            match after {
+                // Each storage tells the world once, after every write.
+                After::Changed(pos) if !told.insert(Ok(pos)) => {}
+                After::CauldronData(pos) if !cauldron_data.insert(pos) => {}
+                After::Block(pos, flags) => {
+                    if !told.insert(Err(pos)) {
+                        continue;
+                    }
+                    let flags = block_flags.get(&pos).copied().unwrap_or(flags);
+                    let now = self.world.block(pos.0, pos.1, pos.2);
+                    let Some(&was) = blocks.get(&pos) else {
+                        continue;
+                    };
+                    // A block entity the transaction removed comes back where a later write
+                    // there put back a block of the kind that had it.
+                    let b = self.res.behaviours();
+                    if removed_block_entities.contains(&pos)
+                        && b.block(now) == b.block(was)
+                        && let Some(kept) = block_entities.get(&pos)
+                    {
+                        self.restore_removed_block_entity(pos, kept);
+                    }
+                    if now != was {
+                        // The stored state back, so the one real write sees the change.
+                        self.world.set_stored(pos.0, pos.1, pos.2, was);
+                        let _ = self.level_set_with_flags([pos.0, pos.1, pos.2], now, flags);
+                    }
+                }
+                After::Biome(key) if !biome_columns.insert(key) => {}
+                after => self.run_after(after),
+            }
+        }
+    }
     fn roll_back(&mut self, mut level: Level) {
+        if level.dimension != Some(self.dim) {
+            log::warn!(
+                "Horizon: refused to roll back transaction from {:?} in {:?}",
+                level.dimension,
+                self.dim
+            );
+            return;
+        }
         self.roll_back_in_flight(&mut level);
         self.scratch_roll_back(std::mem::take(&mut level.scratch_kept));
         // Discard deferred effects before undoing tentative action storage.
@@ -1292,10 +1649,7 @@ impl Game<'_> {
             self.world
                 .block_entities
                 .put_back_attachments(pos, kept.generation, kept.attachments);
-            match kept.name {
-                Some(name) => self.world.block_names.insert(pos, name),
-                None => self.world.block_names.remove(&pos),
-            };
+            self.world.set_block_name(pos, kept.name);
             self.world.set_block_entity_extras(pos, kept.extras);
             if kept.stack_id.is_tracked() {
                 self.world.set_block_stack_id(pos, kept.stack_id);
@@ -1303,14 +1657,24 @@ impl Game<'_> {
                 self.world.clear_block_stack_id(pos);
             }
             match kept.hopper {
-                Some(hopper) => self.hoppers.insert(pos, hopper),
-                None => self.hoppers.remove(&pos),
+                Some(hopper) => self
+                    .hoppers
+                    .insert(self.world.block_entities.stored(pos), hopper),
+                None => self.hoppers.remove(&self.world.block_entities.stored(pos)),
             };
             let at = [pos.0, pos.1, pos.2];
             match kept.gateway {
                 Some(gateway) => self.be_anims.gateway_servers.insert(at, gateway),
                 None => self.be_anims.gateway_servers.remove(&at),
             };
+        }
+        for (pos, kept) in level.saved_pots {
+            // Only into a pot still standing: one that broke dropped its stack.
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            if &*self.res.facts().get(state).name == "minecraft:decorated_pot" {
+                let at = [pos.0, pos.1, pos.2];
+                crate::game::spill::restore_saved_entity(&mut self.world, at, kept);
+            }
         }
         // After the whole entities: a slot kept here was kept before any whole capture of its
         // entity at this depth, so its stack is the older one. Only into the block entity it
@@ -1399,9 +1763,14 @@ impl Game<'_> {
             }
         }
         self.restore_travelled(std::mem::take(&mut level.travelled));
-        // After the maps: putting a chunk's map back marks it again.
+        // After the maps: putting a chunk's map back marks it again. A chunk an unjournaled
+        // block write dirtied keeps that mark: the write survives the abort, so putting the
+        // kept clean mark back would drop the block change from the next save.
+        let surviving = std::mem::take(&mut level.surviving_chunks);
         for (chunk, mark) in level.chunk_marks {
-            self.world.modified.restore(chunk, mark);
+            if !surviving.contains(&chunk) {
+                self.world.modified.restore(chunk, mark);
+            }
         }
         for (id, kept) in level.mob_health {
             if let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -1425,7 +1794,7 @@ impl Game<'_> {
             } else {
                 self.lan
                     .as_ref()
-                    .and_then(|host| host.hub.holder_guest(uuid, self.dim.id()))
+                    .and_then(|host| host.hub.holder_guest_any_level(uuid, self.dim.id()))
                     .map(|guest| super::commands::Target::Guest(guest.conn))
             };
             if let Some(target) = target {
@@ -1450,7 +1819,7 @@ impl Game<'_> {
         }
         level.actions.rollback_in(self);
         for (uuid, kept) in level.players {
-            self.native_as_player(uuid, |g| {
+            self.native_as_player_allowing_dead(uuid, |g| {
                 g.ender_items = kept.ender_items;
                 g.level.player_extra = kept.player_extra;
                 g.inventory = kept.inventory;
@@ -1470,1365 +1839,13 @@ include!("transactions/item_entity.rs");
 mod player_tests;
 
 #[cfg(test)]
-mod staged_tests {
-    use super::{After, Level};
-
-    fn changed(level: &Level) -> Vec<(i32, i32, i32)> {
-        level
-            .after
-            .iter()
-            .map(|after| match after {
-                After::Changed(pos) => *pos,
-                _ => unreachable!("only `Changed` is staged here"),
-            })
-            .collect()
-    }
-
-    fn with_staged() -> Level {
-        let mut level = Level::default();
-        level.after.push(After::Changed((0, 0, 0)));
-        level.staged.borrow_mut().push(After::Changed((1, 0, 0)));
-        level.staged.borrow_mut().push(After::Changed((2, 0, 0)));
-        level
-    }
-
-    #[test]
-    fn what_a_shared_host_staged_follows_the_commit_in_order() {
-        let mut level = with_staged();
-        level.settle_staged(true);
-        assert_eq!(changed(&level), [(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
-    }
-
-    #[test]
-    fn what_a_shared_host_staged_is_dropped_by_an_abort() {
-        let mut level = with_staged();
-        level.settle_staged(false);
-        assert_eq!(changed(&level), [(0, 0, 0)]);
-        // Nothing is left to run at a later close either.
-        level.settle_staged(true);
-        assert_eq!(changed(&level), [(0, 0, 0)]);
-    }
-}
+#[path = "transactions/staged_tests.rs"]
+mod staged_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::super::api_values::TryIntoApi;
-    use super::super::{Audio, BlockEntity, Game, Options, Progress, Settings, load_resources};
-    use horizon_client::{chunk::Chunk, items::ItemStack};
-    use mod_api::HostTransaction;
-    use mod_api::ServerHost;
-    use mod_api::{
-        Authority, BlockSide, BlockUpdateFlags, FLUIDS, FluidStack, ITEMS, ItemResource,
-        Transaction,
-    };
-    use std::{sync::Arc, time::Instant};
-
-    #[test]
-    #[ignore = "daily"]
-    fn cauldron_stat_listener_observes_committed_state_and_can_cancel() {
-        use super::super::native_entity_refs::tests::run_fresh_cases;
-        use crate::game::api_values::TryIntoApi;
-        use mod_api::{
-            Flow, Hooks, ItemSpawnEvent, ItemTossEvent, ModEntry, Mods, PlayerStatAwardEvent,
-        };
-        use std::sync::Mutex;
-        if run_fresh_cases(
-            "game::transactions::tests::cauldron_stat_listener_observes_committed_state_and_can_cancel",
-            "HORIZON_CAULDRON_STAT_CHILD",
-            &["run"],
-        ) {
-            return;
-        }
-        struct Listener {
-            seen: Arc<Mutex<Vec<(Option<mod_api::BlockState>, Option<String>)>>>,
-            drops: Arc<Mutex<Vec<(&'static str, Option<mod_api::BlockState>)>>>,
-        }
-        #[mod_api::__subscriptions]
-        impl Hooks for Listener {
-            fn player_stat_award(
-                &self,
-                host: &mut dyn ServerHost,
-                event: &mut PlayerStatAwardEvent<'_>,
-            ) -> Flow {
-                if event.stat.as_str() != "minecraft:fill_cauldron" {
-                    return Flow::Continue;
-                }
-                let level = host.level("minecraft:overworld").unwrap();
-                let hand = mod_api::ItemPlace::PlayerHand {
-                    player: event.player,
-                    hand: mod_api::client::first_person::Hand::Main,
-                };
-                self.seen.lock().unwrap().push((
-                    level.block_state(host, [2, 64, 2]),
-                    hand.stack(host).map(|s| {
-                        mod_api::__private::item_key_id(s.item())
-                            .unwrap()
-                            .to_string()
-                    }),
-                ));
-                Flow::Cancel
-            }
-            fn item_toss(&self, host: &mut dyn ServerHost, event: &mut ItemTossEvent) -> Flow {
-                let potion = event.item.stack(host).is_some_and(|stack| {
-                    mod_api::__private::item_key_id(stack.item())
-                        .is_some_and(|id| id == "minecraft:potion")
-                });
-                if potion {
-                    let level = host.level("minecraft:overworld").unwrap();
-                    self.drops
-                        .lock()
-                        .unwrap()
-                        .push(("toss", level.block_state(host, [2, 64, 2])));
-                }
-                Flow::Continue
-            }
-            fn item_spawn(&self, host: &mut dyn ServerHost, event: &mut ItemSpawnEvent<'_>) {
-                if event.item == "minecraft:potion" {
-                    let level = host.level("minecraft:overworld").unwrap();
-                    self.drops
-                        .lock()
-                        .unwrap()
-                        .push(("spawn", level.block_state(host, [2, 64, 2])));
-                }
-            }
-        }
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let drops = Arc::new(Mutex::new(Vec::new()));
-        let mods: Mods = vec![ModEntry::new(
-            "observer",
-            Box::new(Listener {
-                seen: seen.clone(),
-                drops: drops.clone(),
-            }),
-        )]
-        .into();
-        mod_platform::__private::install(mods);
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            let pos = [2, 64, 2];
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let empty = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:cauldron")
-                .unwrap();
-            let full = game
-                .pack
-                .assets
-                .registry
-                .resolve(&horizon_world::chunk::BlockState {
-                    name: "minecraft:water_cauldron".into(),
-                    properties: [("level".into(), "3".into())].into_iter().collect(),
-                })
-                .unwrap();
-            game.world.set(pos[0], pos[1], pos[2], empty).unwrap();
-            game.as_guest(12, |game| {
-                game.selected = 0;
-                game.creative = false;
-                game.inventory[0] = Some(ItemStack::new("minecraft:water_bucket", 1));
-                game.open_storage_transaction();
-                assert!(game.use_on_cauldron(pos).unwrap());
-                assert!(seen.lock().unwrap().is_empty());
-                game.close_storage_transaction(false);
-                assert!(seen.lock().unwrap().is_empty());
-                assert!(game.use_on_cauldron(pos).unwrap());
-                assert_eq!(
-                    seen.lock().unwrap().as_slice(),
-                    &[(
-                        Some(empty.try_into_api().unwrap()),
-                        Some("minecraft:bucket".into())
-                    )]
-                );
-                game.world.set(pos[0], pos[1], pos[2], empty).unwrap();
-                game.inventory[0] = Some(ItemStack::new("minecraft:water_bucket", 1));
-                game.open_storage_transaction();
-                assert!(game.use_on_cauldron(pos).unwrap());
-                assert_eq!(seen.lock().unwrap().len(), 1);
-                game.close_storage_transaction(true);
-            })
-            .unwrap();
-            assert_eq!(
-                *seen.lock().unwrap(),
-                vec![
-                    (
-                        Some(empty.try_into_api().unwrap()),
-                        Some("minecraft:bucket".into())
-                    ),
-                    (
-                        Some(full.try_into_api().unwrap()),
-                        Some("minecraft:bucket".into())
-                    )
-                ]
-            );
-            let level2 = game
-                .pack
-                .assets
-                .registry
-                .resolve(&horizon_world::chunk::BlockState {
-                    name: "minecraft:water_cauldron".into(),
-                    properties: [("level".into(), "2".into())].into_iter().collect(),
-                })
-                .unwrap();
-            game.as_guest(12, |game| {
-                let setup = |game: &mut Game<'_>| {
-                    game.world.set(pos[0], pos[1], pos[2], full).unwrap();
-                    game.inventory
-                        .iter_mut()
-                        .for_each(|s| *s = Some(ItemStack::new("minecraft:stone", 64)));
-                    game.offhand = Some(ItemStack::new("minecraft:stone", 64));
-                    game.inventory[0] = Some(ItemStack::new("minecraft:glass_bottle", 2));
-                };
-                setup(game);
-                assert!(game.use_on_cauldron(pos).unwrap());
-                assert_eq!(
-                    drops.lock().unwrap().as_slice(),
-                    &[
-                        ("toss", Some(full.try_into_api().unwrap())),
-                        ("spawn", Some(full.try_into_api().unwrap()))
-                    ]
-                );
-                drops.lock().unwrap().clear();
-                setup(game);
-                game.open_storage_transaction();
-                assert!(game.use_on_cauldron(pos).unwrap());
-                assert!(drops.lock().unwrap().is_empty());
-                game.close_storage_transaction(false);
-                assert!(drops.lock().unwrap().is_empty());
-                game.open_storage_transaction();
-                assert!(game.use_on_cauldron(pos).unwrap());
-                game.close_storage_transaction(true);
-                assert_eq!(
-                    drops.lock().unwrap().as_slice(),
-                    &[
-                        ("toss", Some(level2.try_into_api().unwrap())),
-                        ("spawn", Some(level2.try_into_api().unwrap()))
-                    ]
-                );
-            })
-            .unwrap();
-            assert_eq!(
-                game.lan.as_ref().unwrap().play[&12]
-                    .stats
-                    .get("custom", "minecraft:fill_cauldron"),
-                0
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn cauldron_effects_wait_for_root_and_abort_with_inventory() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            let pos = [2, 64, 2];
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let empty = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:cauldron")
-                .unwrap();
-            game.world.set(pos[0], pos[1], pos[2], empty).unwrap();
-            game.player = Some(
-                super::super::PlayerMotion::new(
-                    game.motion,
-                    horizon_core::geometry::Vec3::new(0.5, 65.0, 3.5),
-                )
-                .unwrap(),
-            );
-            game.selected = 0;
-            game.creative = false;
-            game.inventory[0] = Some(ItemStack::new("minecraft:water_bucket", 1));
-            let before = game.stats.get("custom", "minecraft:fill_cauldron");
-            game.audio.capture = Some(Vec::new());
-            game.open_storage_transaction();
-            assert!(game.use_on_cauldron(pos).unwrap());
-            assert_eq!(game.stats.get("custom", "minecraft:fill_cauldron"), before);
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
-            game.close_storage_transaction(false);
-            assert_eq!(game.world.block(pos[0], pos[1], pos[2]), empty);
-            assert_eq!(
-                &*game.inventory[0].as_ref().unwrap().item,
-                "minecraft:water_bucket"
-            );
-            assert_eq!(game.stats.get("custom", "minecraft:fill_cauldron"), before);
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
-            game.open_storage_transaction();
-            game.open_storage_transaction();
-            assert!(game.use_on_cauldron(pos).unwrap());
-            game.close_storage_transaction(false);
-            assert_eq!(game.world.block(pos[0], pos[1], pos[2]), empty);
-            assert_eq!(
-                &*game.inventory[0].as_ref().unwrap().item,
-                "minecraft:water_bucket"
-            );
-            game.close_storage_transaction(true);
-            assert_eq!(game.stats.get("custom", "minecraft:fill_cauldron"), before);
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
-            assert!(game.use_on_cauldron(pos).unwrap());
-            assert_ne!(game.world.block(pos[0], pos[1], pos[2]), empty);
-            assert_eq!(
-                &*game.inventory[0].as_ref().unwrap().item,
-                "minecraft:bucket"
-            );
-            assert_eq!(
-                game.stats.get("custom", "minecraft:fill_cauldron"),
-                before + 1
-            );
-            assert_eq!(
-                game.audio
-                    .capture
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .map(|s| s.event.as_str())
-                    .collect::<Vec<_>>(),
-                ["minecraft:item.bucket.empty"]
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_menu_write_outside_a_transaction_keeps_no_journal() {
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            let player = game.player(12).unwrap();
-            let menu = game.player_container_menu(player).unwrap();
-            let stone = ItemStack::new("minecraft:stone", 4);
-            game.journal_menus(player);
-            *game.native_menu_storage(menu, 1).unwrap() = Some(stone.clone());
-            assert!(game.transactions.is_empty());
-            assert_eq!(
-                menu.slot(game, 1),
-                Some(Some(stone.try_into_api().unwrap()))
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn menu_journals_keep_only_the_first_write_inside_a_transaction() {
-        super::super::native_guest_turn_tests::with_guests(|game| {
-            let player = game.player(12).unwrap();
-            let menu = game.player_container_menu(player).unwrap();
-            let stone = ItemStack::new("minecraft:stone", 4);
-            *game.native_menu_storage(menu, 1).unwrap() = Some(stone.clone());
-            let place = mod_api::ItemPlace::MenuSlot { menu, slot: 1 };
-            let resource = ItemResource::of(&stone.try_into_api().unwrap());
-            let aborted: Result<(), ()> = game.transaction(|game, tx| {
-                assert_eq!(place.insert(game, tx, &resource, 2), 2);
-                assert_eq!(place.insert(game, tx, &resource, 3), 3);
-                let journal = &game.transactions.last().unwrap().menus;
-                assert_eq!(journal.len(), 1);
-                assert_eq!(journal[&12].craft_grid[0], Some(stone.clone()));
-                assert_eq!(menu.slot(game, 1).unwrap().unwrap().count(), 9);
-                Err(())
-            });
-            assert_eq!(aborted, Err(()));
-            assert!(game.transactions.is_empty());
-            assert_eq!(
-                menu.slot(game, 1),
-                Some(Some(stone.try_into_api().unwrap()))
-            );
-        });
-    }
-
-    fn insert(
-        host: &mut dyn ServerHost,
-        at: BlockSide,
-        slot: usize,
-        stack: ItemStack,
-        tx: &Transaction,
-    ) -> Option<ItemStack> {
-        let handler = at
-            .level
-            .capability(host, &ITEMS, at.pos, at.side)
-            .expect("item capability");
-        let inserted = handler.insert(
-            host,
-            tx,
-            slot,
-            &ItemResource::of(&stack.try_into_api().unwrap()),
-            stack.count,
-        );
-        (inserted < stack.count).then(|| ItemStack {
-            count: stack.count - inserted,
-            ..stack
-        })
-    }
-
-    fn extract(
-        host: &mut dyn ServerHost,
-        at: BlockSide,
-        slot: usize,
-        amount: u32,
-        tx: &Transaction,
-    ) -> Option<mod_api::ItemStack> {
-        let handler = at
-            .level
-            .capability(host, &ITEMS, at.pos, at.side)
-            .expect("item capability");
-        let resource = handler.resource(host, slot)?;
-        let taken = handler.extract(host, tx, slot, &resource, amount);
-        resource.to_stack(taken)
-    }
-
-    fn extract_fluid(
-        host: &mut dyn ServerHost,
-        at: BlockSide,
-        tank: usize,
-        amount: u32,
-        tx: &Transaction,
-    ) -> Option<FluidStack> {
-        let handler = at
-            .level
-            .capability(host, &FLUIDS, at.pos, at.side)
-            .expect("fluid capability");
-        let resource = handler.resource(host, tank)?;
-        let taken = handler.extract(host, tx, tank, &resource, amount);
-        (taken > 0).then(|| resource.to_stack(taken))
-    }
-
-    fn chest_items(game: &Game<'_>) -> Vec<(usize, u32)> {
-        let Some(BlockEntity::Chest(items)) = game.world.block_entities.get(&(0, 64, 0)) else {
-            panic!("chest block entity missing")
-        };
-        let held = items.iter().enumerate();
-        held.filter_map(|(i, s)| Some((i, s.as_ref()?.count)))
-            .collect()
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn container_limits_preserve_capacity_and_transaction_rollback() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let level = game.level("minecraft:overworld").unwrap();
-            for (pos, id) in [
-                ([0, 64, 0], "minecraft:chest"),
-                ([4, 64, 0], "minecraft:jukebox"),
-            ] {
-                let state = game.pack.assets.registry.default_state(id).unwrap();
-                game.level_set_block(level, pos, state, BlockUpdateFlags::NEIGHBORS)
-                    .unwrap();
-            }
-            let mut large = ItemStack::new("minecraft:stick", 1);
-            large.data_mut().set_other(
-                "minecraft:max_stack_size",
-                Some(horizon_core::nbt::Tag::Int(99)),
-            );
-            let large = ItemResource::of(&large.try_into_api().unwrap());
-            let handler = level.capability(game, &ITEMS, [0, 64, 0], None).unwrap();
-            assert_eq!(handler.capacity(game, 0, &large), 99);
-            assert_eq!(game.world.container_stack_limit((0, 64, 0)), None);
-            let stick =
-                ItemResource::of(&ItemStack::new("minecraft:stick", 1).try_into_api().unwrap());
-            let host: &mut dyn ServerHost = game;
-            let handler = level
-                .capability(host, &mod_api::ITEMS, [0, 64, 0], None)
-                .unwrap();
-            let aborted = host.transaction(|host, tx| {
-                assert!(handler.set_max_stack_size(host, tx, 10));
-                assert_eq!(handler.insert(host, tx, 0, &stick, 64), 10);
-                host.transaction(|host, tx| {
-                    assert!(handler.set_max_stack_size(host, tx, 4));
-                    Ok::<_, ()>(())
-                })?;
-                assert_eq!(handler.capacity(host, 0, &stick), 4);
-                Err::<(), ()>(())
-            });
-            assert_eq!(aborted, Err(()));
-            assert_eq!(handler.capacity(host, 0, &stick), 64);
-            assert_eq!(handler.capacity(host, 0, &large), 99);
-            assert_eq!(handler.amount(host, 0), 0);
-            host.transaction(|host, tx| {
-                assert!(handler.set_max_stack_size(host, tx, 10));
-                let _ = host.transaction(|host, tx| {
-                    assert!(handler.set_max_stack_size(host, tx, 4));
-                    Err::<(), ()>(())
-                });
-                assert_eq!(handler.capacity(host, 0, &stick), 10);
-                for invalid in [0, 100, u32::MAX] {
-                    assert!(!handler.set_max_stack_size(host, tx, invalid));
-                    assert_eq!(handler.capacity(host, 0, &stick), 10);
-                }
-                assert!(handler.set_max_stack_size(host, tx, 64));
-                assert_eq!(handler.insert(host, tx, 0, &stick, 20), 20);
-                assert!(handler.set_max_stack_size(host, tx, 10));
-                assert_eq!(handler.amount(host, 0), 20);
-                assert_eq!(handler.insert(host, tx, 0, &stick, 1), 0);
-                assert_eq!(handler.extract(host, tx, 0, &stick, 15), 15);
-                assert_eq!(handler.amount(host, 0), 5);
-                assert_eq!(handler.insert(host, tx, 0, &stick, 64), 5);
-                Err::<(), ()>(())
-            })
-            .unwrap_err();
-
-            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _: Result<(), ()> = host.transaction(|host, tx| {
-                    assert!(handler.set_max_stack_size(host, tx, 10));
-                    assert_eq!(handler.insert(host, tx, 0, &stick, 64), 10);
-                    panic!("abort container writes");
-                });
-            }));
-            assert!(panic.is_err());
-            assert_eq!(handler.capacity(host, 0, &stick), 64);
-            assert_eq!(handler.capacity(host, 0, &large), 99);
-            assert_eq!(handler.amount(host, 0), 0);
-            host.transaction(|host, tx| {
-                let pearl = ItemResource::of(
-                    &ItemStack::new("minecraft:ender_pearl", 1)
-                        .try_into_api()
-                        .unwrap(),
-                );
-                assert!(handler.set_max_stack_size(host, tx, 32));
-                assert_eq!(handler.insert(host, tx, 0, &pearl, 64), 16);
-                let disc = level.capability(host, &ITEMS, [4, 64, 0], None).unwrap();
-                assert!(disc.set_max_stack_size(host, tx, 10));
-                let record = ItemResource::of(
-                    &ItemStack::new("minecraft:music_disc_13", 1)
-                        .try_into_api()
-                        .unwrap(),
-                );
-                assert_eq!(disc.insert(host, tx, 0, &record, 64), 1);
-                Err::<(), ()>(())
-            })
-            .unwrap_err();
-            // Player clicks and shift-clicks use the menu's separate slot rules.
-            let env = game.menu_env();
-            let mut menu = horizon_client::menu::Menu::new(horizon_client::menu::Kind::Chest(1));
-            menu.set_container_limits(vec![Some(10); 9]);
-            menu.carried = Some(ItemStack::new("minecraft:stick", 20));
-            menu.click(&env, 0, 0, horizon_client::menu::Input::Pickup)
-                .unwrap();
-            assert_eq!(menu.slot(0).unwrap().count, 10);
-            assert_eq!(menu.carried.as_ref().unwrap().count, 10);
-            menu.carried = None;
-            menu.set_slot(&env, 9, Some(ItemStack::new("minecraft:stick", 20)));
-            menu.click(&env, 9, 0, horizon_client::menu::Input::QuickMove)
-                .unwrap();
-            assert_eq!(menu.slot(1).unwrap().count, 10);
-            assert_eq!(menu.slot(2).unwrap().count, 10);
-            let hopper = horizon_world::chunk::BlockState {
-                name: "minecraft:hopper".into(),
-                properties: [("facing".into(), "east".into())].into_iter().collect(),
-            };
-            let hopper = game.pack.assets.registry.resolve(&hopper).unwrap();
-            let chest = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:chest")
-                .unwrap();
-            let flags = BlockUpdateFlags::NEIGHBORS;
-            game.level_set_block(level, [0, 64, 4], hopper, flags)
-                .unwrap();
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(0, 64, 4))
-            {
-                items[0] = Some(ItemStack::new("minecraft:stick", 2));
-            }
-            let sticks = |count| ItemStack::new("minecraft:stick", count);
-            let slots = |game: &Game<'_>, pos| match game.world.block_entities.get(&pos) {
-                Some(BlockEntity::Chest(items)) => {
-                    items.iter().flatten().map(|s| s.count).sum::<u32>()
-                }
-                _ => panic!("missing chest"),
-            };
-            assert_eq!(
-                game.level_set_block(level, [1, 64, 4], chest, flags),
-                Ok(true)
-            );
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(1, 64, 4))
-            {
-                items.fill(Some(sticks(10)));
-                items[0] = Some(sticks(9));
-            }
-            let target = level.capability(game, &ITEMS, [1, 64, 4], None).unwrap();
-            game.transaction(|host, tx| {
-                assert!(target.set_max_stack_size(host, tx, 10));
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-            game.hoppers.remove(&(0, 64, 4));
-            game.hopper_try_move_items((0, 64, 4));
-            assert_eq!(slots(game, (1, 64, 4)), 270);
-            let _ = game.transaction(|host, tx| {
-                assert!(target.set_max_stack_size(host, tx, 64));
-                Err::<(), ()>(())
-            });
-            game.hoppers.remove(&(0, 64, 4));
-            game.hopper_try_move_items((0, 64, 4));
-            assert_eq!(slots(game, (1, 64, 4)), 270);
-            assert_eq!(slots(game, (0, 64, 4)), 1);
-            // Dropper uses add_item, dispenser ejects into the world instead.
-            let dropper = horizon_world::chunk::BlockState {
-                name: "minecraft:dropper".into(),
-                properties: [("facing".into(), "east".into())].into_iter().collect(),
-            };
-            let dropper = game.pack.assets.registry.resolve(&dropper).unwrap();
-            game.level_set_block(level, [0, 64, 4], dropper, flags)
-                .unwrap();
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(0, 64, 4))
-            {
-                items[0] = Some(sticks(2));
-            }
-            game.dispense_from(horizon_core::position::BlockPos::new(0, 64, 4), dropper)
-                .unwrap();
-            assert_eq!(slots(game, (1, 64, 4)), 270);
-            assert_eq!(slots(game, (0, 64, 4)), 2);
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn an_aborted_transaction_puts_back_what_it_and_its_committed_children_changed() {
-        let Some(root) = super::super::native_entity_refs::tests::declared_part_root(
-            "game::transactions::tests::an_aborted_transaction_puts_back_what_it_and_its_committed_children_changed",
-        ) else {
-            return;
-        };
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            super::super::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = super::super::execution_role::ExecutionRole::IntegratedServer;
-        options.dedicated = Some(Vec::new());
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.native_lifecycle
-            .begin_open(Authority::IntegratedServer);
-        super::super::native_entity_refs::tests::resolve_parts(&game).unwrap();
-        // Pins the opaque backend: a real game always hands one out, so a None
-        // from Host::backend is a bug, never a fallback.
-        assert!(mod_api::Host::backend(&game).is_some());
-        assert!(ServerHost::backend_mut(&mut game).is_some());
-        let level = game.level("minecraft:overworld").unwrap();
-        let registry = &game.pack.assets.registry;
-        let chest = registry.default_state("minecraft:chest").unwrap();
-        let full = horizon_world::chunk::BlockState {
-            name: "minecraft:water_cauldron".to_owned(),
-            properties: [("level".to_owned(), "3".to_owned())].into_iter().collect(),
-        };
-        let full = registry.resolve(&full).unwrap();
-        let empty = registry.default_state("minecraft:cauldron").unwrap();
-        let jukebox = registry.default_state("minecraft:jukebox").unwrap();
-        let flags = BlockUpdateFlags::NEIGHBORS;
-        assert_eq!(
-            game.level_set_block(level, [0, 64, 0], chest, flags),
-            Ok(true)
-        );
-        assert_eq!(
-            game.level_set_block(level, [2, 64, 0], full, flags),
-            Ok(true)
-        );
-        assert_eq!(
-            game.level_set_block(level, [4, 64, 0], jukebox, flags),
-            Ok(true)
-        );
-        let sticks = |count| ItemStack::new("minecraft:stick", count);
-        let stick = ItemResource::of(&sticks(1).try_into_api().unwrap());
-        let rod = ItemResource::of(
-            &ItemStack::new("minecraft:blaze_rod", 1)
-                .try_into_api()
-                .unwrap(),
-        );
-        let on = |pos, side| BlockSide { level, pos, side };
-        let host: &mut dyn ServerHost = &mut game;
-
-        // Five in, then a committed child takes two and an aborted one adds three: the
-        // outer abort puts all of it back, the cauldron's water too.
-        let refused: Result<(), ()> = host.transaction(|host, tx| {
-            assert!(insert(host, on([0, 64, 0], None), 0, sticks(5), tx).is_none());
-            let taken = host
-                .transaction(|host, tx| Ok::<_, ()>(extract(host, on([0, 64, 0], None), 0, 2, tx)));
-            assert_eq!(taken, Ok(Some(sticks(2).try_into_api().unwrap())));
-            let _ = host.transaction(|host, tx| {
-                insert(host, on([0, 64, 0], None), 1, sticks(3), tx);
-                Err::<(), ()>(())
-            });
-            let water = extract_fluid(host, on([2, 64, 0], None), 0, 1000, tx);
-            assert_eq!(water.map(|w| w.amount), Some(1000));
-            Err(())
-        });
-        assert_eq!(refused, Err(()));
-        assert_eq!(chest_items(&game), []);
-        assert_eq!(game.world.block(2, 64, 0), full);
-        assert!(game.transactions.is_empty());
-
-        // The same, committed: what the children left stands, the cauldron is set for good.
-        let host: &mut dyn ServerHost = &mut game;
-        let done: Result<(), ()> = host.transaction(|host, tx| {
-            insert(host, on([0, 64, 0], None), 0, sticks(5), tx);
-            let _ = host.transaction(|host, tx| {
-                extract(host, on([0, 64, 0], None), 0, 2, tx);
-                Ok::<_, ()>(())
-            });
-            let _ = host.transaction(|host, tx| {
-                insert(host, on([0, 64, 0], None), 1, sticks(3), tx);
-                Err::<(), ()>(())
-            });
-            extract_fluid(host, on([2, 64, 0], None), 0, 1000, tx);
-            Ok(())
-        });
-        assert_eq!(done, Ok(()));
-        assert_eq!(chest_items(&game), [(0, 3)]);
-        assert_eq!(game.world.block(2, 64, 0), empty);
-
-        // A transaction a mod opened through the helpers and never closed is aborted before
-        // the next tick.
-        game.open_storage_transaction();
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            Ok::<_, ()>(insert(host, on([0, 64, 0], None), 0, sticks(1), tx))
-        });
-        game.abort_open_transactions();
-        assert_eq!(chest_items(&game), [(0, 3)]);
-
-        // A panic caught outside the root: what it changed is gone before the catch returns,
-        // and the transaction is closed.
-        let host: &mut dyn ServerHost = &mut game;
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            host.transaction(|host, tx| -> Result<(), ()> {
-                insert(host, on([0, 64, 0], None), 0, sticks(1), tx);
-                panic!("a broken handler")
-            })
-        }));
-        assert!(caught.is_err());
-        assert_eq!(chest_items(&game), [(0, 3)]);
-        assert!(game.transactions.is_empty());
-
-        // A transaction decoded from bytes, which the game never handed out, names no open
-        // transaction (arismoko/horizon#2424): a write given it changes nothing, and a close given it ends
-        // nothing, so the game's own transaction still puts back everything at its abort.
-        let forged: mod_api::Transaction =
-            mod_api::wire::Reader::decode(&0u64.to_le_bytes()).unwrap();
-        let host: &mut dyn ServerHost = &mut game;
-        assert!(insert(host, on([0, 64, 0], None), 0, sticks(1), &forged).is_some());
-        assert_eq!(chest_items(&game), [(0, 3)]);
-        assert_eq!(chest_items(&game), [(0, 3)]);
-
-        // A capability handler is lent the game's own transaction (a hopper's move,
-        // `put_into_part`): it writes in it and tries every seal it can build from what it
-        // knows, the write token and guesses, then the move fails after it. Its writes all go
-        // back with the game's abort, which no close of the handler's got ahead of.
-        let handler = |host: &mut dyn ServerHost, tx: &Transaction| {
-            assert!(insert(host, on([0, 64, 0], None), 0, sticks(1), tx).is_none());
-            let token = mod_api::__private::transaction_token(tx);
-            for close in [0, 1, token, !token, u64::MAX] {
-                let mut bytes = token.to_le_bytes().to_vec();
-                bytes.extend(close.to_le_bytes());
-                let seal: mod_api::TransactionSeal = mod_api::wire::Reader::decode(&bytes).unwrap();
-                host.transaction_close(&seal, true);
-            }
-            assert!(insert(host, on([0, 64, 0], None), 0, sticks(1), tx).is_none());
-        };
-        let host: &mut dyn ServerHost = &mut game;
-        let failed: Result<(), ()> = mod_api::run_transaction(host, |host, tx| {
-            handler(host, tx);
-            Err(())
-        });
-        assert_eq!(failed, Err(()));
-        assert_eq!(chest_items(&game), [(0, 3)]);
-        assert!(game.transactions.is_empty());
-
-        // A handler that opens a transaction of its own, writes in it and leaves it open does
-        // not strand the game's: the failed move aborts both at once, not at the next tick.
-        let host: &mut dyn ServerHost = &mut game;
-        let failed: Result<(), ()> = mod_api::run_transaction(host, |host, _| {
-            let left_open = host.transaction_open();
-            let inner = left_open.transaction();
-            assert!(insert(host, on([0, 64, 0], None), 0, sticks(1), inner).is_none());
-            Err(())
-        });
-        assert_eq!(failed, Err(()));
-        assert_eq!(chest_items(&game), [(0, 3)]);
-        assert!(
-            game.transactions.is_empty(),
-            "both closed before the next tick"
-        );
-
-        // An attachment map a write made inside an aborted transaction is gone with it.
-        let chest_holder = mod_api::Holder::BlockEntity([0, 64, 0]);
-        // So is the unsaved mark it put on a clean chunk, through a committed child too.
-        assert!(game.world.block_entities.attachments((0, 64, 0)).is_none());
-        game.world.modified.clear();
-        game.open_storage_transaction();
-        game.open_storage_transaction();
-        assert!(
-            game.attachment_map_quiet(chest_holder, mod_api::AttachmentAccess::Existing)
-                .is_ok()
-        );
-        assert!(game.world.modified.contains(&(0, 0)));
-        game.close_storage_transaction(true);
-        assert!(game.world.block_entities.attachments((0, 64, 0)).is_some());
-        game.close_storage_transaction(false);
-        assert!(game.world.block_entities.attachments((0, 64, 0)).is_none());
-        assert!(!game.world.modified.contains(&(0, 0)), "clean again");
-        // A committed one keeps it.
-        game.open_storage_transaction();
-        assert!(
-            game.attachment_map_quiet(chest_holder, mod_api::AttachmentAccess::Existing)
-                .is_ok()
-        );
-        game.close_storage_transaction(true);
-        assert!(game.world.modified.contains(&(0, 0)));
-        game.world.block_entities.set_attachments((0, 64, 0), None);
-
-        // An aborted cauldron change leaves no write behind in the world's queues.
-        assert_eq!(
-            game.level_set_block(level, [2, 64, 0], full, flags),
-            Ok(true)
-        );
-        game.world.block_log = Some(Vec::new());
-        game.world.path_writes = Some(Vec::new());
-        let queues = |game: &Game<'_>| {
-            let world = &game.world;
-            (
-                world.block_log.as_ref().map(Vec::len),
-                world.path_writes.as_ref().map(Vec::len),
-                world.light_edits.len(),
-                world.dirty_light.len(),
-                world.watched_writes.len(),
-            )
-        };
-        let before = queues(&game);
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            extract_fluid(host, on([2, 64, 0], None), 0, 1000, tx);
-            Err::<(), ()>(())
-        });
-        assert_eq!(game.world.block(2, 64, 0), full);
-        assert_eq!(queues(&game), before);
-
-        // A disc swapped for another in one transaction changes the song: the old one's
-        // stops and the new one's starts.
-        let disc = |item: &str| ItemStack::new(item, 1);
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            let cat = disc("minecraft:music_disc_cat");
-            Ok::<_, ()>(insert(host, on([4, 64, 0], None), 0, cat, tx))
-        });
-        let Some(BlockEntity::Jukebox(j)) = game.world.block_entities.get_mut(&(4, 64, 0)) else {
-            panic!("jukebox block entity missing")
-        };
-        assert!(j.playing, "a disc put in through a transfer plays");
-        j.ticks = 500;
-        let host: &mut dyn ServerHost = &mut game;
-        let swapped = host.transaction(|host, tx| {
-            extract(host, on([4, 64, 0], None), 0, 1, tx);
-            Ok::<_, ()>(insert(
-                host,
-                on([4, 64, 0], None),
-                0,
-                disc("minecraft:music_disc_13"),
-                tx,
-            ))
-        });
-        assert_eq!(swapped, Ok(None));
-        let Some(BlockEntity::Jukebox(j)) = game.world.block_entities.get(&(4, 64, 0)) else {
-            panic!("jukebox block entity missing")
-        };
-        assert_eq!(
-            j.record().map(|r| &*r.item),
-            Some("minecraft:music_disc_13")
-        );
-        assert!(j.playing);
-        assert_eq!(j.ticks, 0, "the new disc's song starts from its beginning");
-
-        // A player's place: one of three buckets in the hand is exchanged for a filled one; the
-        // hand keeps two and the filled one goes to the inventory, and what doesn't fit would be
-        // thrown. Aborted, the hand and the inventory are as they were, and nothing was thrown.
-        game.player = Some(
-            super::super::PlayerMotion::new(
-                game.motion,
-                horizon_core::geometry::Vec3::new(0.5, 65.0, 3.5),
-            )
-            .unwrap(),
-        );
-        let bucket = |item: &str, count| ItemStack::new(item, count);
-        game.inventory
-            .iter_mut()
-            .for_each(|slot| *slot = Some(bucket("minecraft:stone", 64)));
-        game.selected = 0;
-        game.inventory[0] = Some(bucket("minecraft:bucket", 3));
-        game.carried = None;
-        let before = (
-            game.inventory.clone(),
-            game.offhand.clone(),
-            game.carried.clone(),
-        );
-        let dropped = game.dropped.len();
-        let me = game.native_acting_id();
-        let hand = mod_api::ItemPlace::PlayerHand {
-            player: me,
-            hand: mod_api::client::first_person::Hand::Main,
-        };
-        let water = ItemResource::of(&bucket("minecraft:water_bucket", 1).try_into_api().unwrap());
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            assert_eq!(hand.exchange(host, tx, &water, 1), 1);
-            Err::<(), ()>(())
-        });
-        assert_eq!(
-            (
-                game.inventory.clone(),
-                game.offhand.clone(),
-                game.carried.clone()
-            ),
-            before
-        );
-        assert_eq!(
-            game.dropped.len(),
-            dropped,
-            "a thrown bucket waits for the root commit"
-        );
-
-        // Committed, the split stands and the full inventory throws the filled bucket.
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| Ok::<_, ()>(hand.exchange(host, tx, &water, 1)));
-        assert_eq!(game.inventory[0], Some(bucket("minecraft:bucket", 2)));
-        assert_eq!(game.dropped.len(), dropped + 1);
-        let thrown = &game.dropped[game.dropped.len() - 1].stack;
-        assert_eq!(&*thrown.item, "minecraft:water_bucket");
-
-        // A chest minecart's, a chest boat's and a chested donkey's slots: an abort puts back
-        // what an insert changed; a commit keeps an exchange, whose new item goes into the next
-        // free slot.
-        let mut chested = horizon_core::nbt::Compound::new();
-        chested.insert("ChestedHorse".into(), horizon_core::nbt::Tag::Byte(1));
-        let vehicles = [
-            (
-                "minecraft:chest_minecart",
-                horizon_core::nbt::Compound::new(),
-            ),
-            (
-                "minecraft:oak_chest_boat",
-                horizon_core::nbt::Compound::new(),
-            ),
-            ("minecraft:donkey", chested),
-        ];
-        // An aborted write leaves a chested donkey's item list as long as it was.
-        let id = game
-            .summon(
-                "minecraft:overworld",
-                "minecraft:donkey",
-                [8.5, 70.0, 8.5],
-                {
-                    let mut chested = horizon_core::nbt::Compound::new();
-                    chested.insert("ChestedHorse".into(), horizon_core::nbt::Tag::Byte(1));
-                    chested
-                },
-            )
-            .unwrap();
-        let len = |game: &Game<'_>| {
-            game.mobs
-                .iter()
-                .find(|m| m.id == id)
-                .unwrap()
-                .extra
-                .items
-                .len()
-        };
-        // Its list is short (none kept yet): reading it as slots grows it, and the abort puts
-        // that back too.
-        let mob = game.mobs.iter_mut().find(|m| m.id == id).unwrap();
-        mob.extra.items.clear();
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            let place = mod_api::ItemPlace::EntitySlot {
-                entity: id,
-                slot: 0,
-            };
-            assert!(place.stack(host).is_none());
-            assert_eq!(place.insert(host, tx, &stick, 1), 1);
-            Err::<(), ()>(())
-        });
-        assert_eq!(len(&game), 0);
-        // Grown three transactions deep, the middle one committing: the root's abort still
-        // truncates it.
-        let place = mod_api::ItemPlace::EntitySlot {
-            entity: id,
-            slot: 0,
-        };
-        let host: &mut dyn ServerHost = &mut game;
-        let result = host.transaction(|host, _| {
-            host.transaction(|host, _| {
-                host.transaction(|host, tx| {
-                    assert!(place.stack(host).is_none());
-                    assert_eq!(place.insert(host, tx, &stick, 1), 1);
-                    Ok::<_, ()>(())
-                })?;
-                Ok::<_, ()>(())
-            })?;
-            Err::<(), ()>(())
-        });
-        assert!(result.is_err());
-        assert_eq!(len(&game), 0);
-
-        for (kind, nbt) in vehicles {
-            let id = game
-                .summon("minecraft:overworld", kind, [8.5, 70.0, 8.5], nbt)
-                .unwrap_or_else(|| panic!("{kind} not summoned"));
-            let place = |slot| mod_api::ItemPlace::EntitySlot { entity: id, slot };
-            let host: &mut dyn ServerHost = &mut game;
-            let went =
-                host.transaction(|host, tx| Ok::<_, ()>(place(0).insert(host, tx, &stick, 5)));
-            assert_eq!(went, Ok(5), "{kind}");
-            let _ = host.transaction(|host, tx| {
-                assert_eq!(place(0).insert(host, tx, &stick, 4), 4, "{kind}");
-                assert_eq!(place(1).insert(host, tx, &stick, 2), 2, "{kind}");
-                Err::<(), ()>(())
-            });
-            let host: &mut dyn ServerHost = &mut game;
-            assert_eq!(
-                place(0).stack(host),
-                Some(sticks(5).try_into_api().unwrap()),
-                "{kind}"
-            );
-            assert_eq!(place(1).stack(host), None, "{kind}");
-            let _ = host.transaction(|host, tx| Ok::<_, ()>(place(0).exchange(host, tx, &rod, 1)));
-            let host: &mut dyn ServerHost = &mut game;
-            assert_eq!(
-                place(0).stack(host),
-                Some(sticks(4).try_into_api().unwrap()),
-                "{kind}"
-            );
-            let rod = place(1)
-                .stack(host)
-                .map(|s| mod_api::__private::item_key_id(s.item()).unwrap());
-            assert_eq!(rod, Some("minecraft:blaze_rod"), "{kind}");
-        }
-
-        // An item entity: emptied in an aborted transaction, it's back whole; one of four
-        // exchanged in a committed one is dropped beside it at the commit; emptied in a
-        // committed one, it's gone.
-        let id = game
-            .spawn_item(sticks(4), [0.5, 70.0, 6.5], [0.0; 3], 10)
-            .expect("spawned sticks");
-
-        let entity = mod_api::ItemPlace::ItemEntity { id };
-        let count = |game: &Game<'_>| game.dropped.len();
-        let items = count(&game);
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| {
-            assert_eq!(entity.extract(host, tx, &stick, 4), 4);
-            assert!(entity.stack(host).is_none());
-            Err::<(), ()>(())
-        });
-        let host: &mut dyn ServerHost = &mut game;
-        assert_eq!(entity.stack(host), Some(sticks(4).try_into_api().unwrap()));
-        let _ = host.transaction(|host, tx| Ok::<_, ()>(entity.exchange(host, tx, &rod, 1)));
-        let host: &mut dyn ServerHost = &mut game;
-        assert_eq!(entity.stack(host), Some(sticks(3).try_into_api().unwrap()));
-        assert_eq!(count(&game), items + 1);
-        let host: &mut dyn ServerHost = &mut game;
-        let _ = host.transaction(|host, tx| Ok::<_, ()>(entity.extract(host, tx, &stick, 3)));
-        assert!(game.dropped.iter().all(|e| e.id != id));
-        assert_eq!(count(&game), items);
-
-        // A hopper moving into a mod's part: a truthful part (a pipe into the chest east of
-        // it) takes the item; a part answering more than it was offered has its move undone,
-        // so the item stays in the hopper and the chest it wrote is as it was.
-        let hopper = horizon_world::chunk::BlockState {
-            name: "minecraft:hopper".to_owned(),
-            properties: [("facing".to_owned(), "east".to_owned())]
-                .into_iter()
-                .collect(),
-        };
-        let hopper = game.pack.assets.registry.resolve(&hopper).unwrap();
-        let chest = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:chest")
-            .unwrap();
-        assert_eq!(
-            game.level_set_block(level, [0, 64, 4], hopper, flags),
-            Ok(true)
-        );
-        assert_eq!(
-            game.level_set_block(level, [2, 64, 4], chest, flags),
-            Ok(true)
-        );
-        let slots = |game: &Game<'_>, pos| match game.world.block_entities.get(&pos) {
-            Some(BlockEntity::Chest(items)) => items.iter().flatten().map(|s| s.count).sum::<u32>(),
-            _ => panic!("no container at {pos:?}"),
-        };
-        for (id, moved) in [("test:pipe", 1), ("test:greedy", 0)] {
-            let state = game.pack.assets.registry.default_state(id).unwrap();
-            assert_eq!(
-                game.level_set_block(level, [1, 64, 4], state, mod_api::BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(0, 64, 4))
-            {
-                items[0] = Some(sticks(2));
-            }
-            if let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&(2, 64, 4))
-            {
-                items.fill(None);
-            }
-            game.hoppers.remove(&(0, 64, 4));
-            game.hopper_try_move_items((0, 64, 4));
-            assert_eq!(slots(&game, (0, 64, 4)), 2 - moved, "{id}");
-            assert_eq!(slots(&game, (2, 64, 4)), moved, "{id}");
-            assert!(game.transactions.is_empty());
-        }
-    }
-}
+#[path = "transactions/tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod mod_capability_tests {
-    use super::super::native_entity_refs::tests::with_game;
-    use horizon_client::chunk::Chunk;
-    use horizon_client::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
-    use horizon_core::nbt::{Compound, Tag};
-    use mod_api::ServerHost;
-    use mod_api::{BlockSide, HostTransaction, ResourceHandler, move_resources};
-    use mod_platform::__private::part_tests::{CHEMICALS, ChemTank, Chemical};
-    use std::sync::Arc;
-
-    /// Two mods sharing a capability one of them defines, as Mekanism's chemicals are shared
-    /// through its API: the first's tank and the second's vat each answer `CHEMICALS`, and a
-    /// move between them in a committed transaction moves the chemical, kept in their saved
-    /// data; in an aborted one, both are put back.
-    #[test]
-    #[ignore = "daily"]
-    fn a_chemical_moves_between_two_mods_parts_and_an_abort_puts_it_back() {
-        use super::super::native_entity_refs::tests::{declared_part_root, with_game_at};
-        let Some(root) = declared_part_root(
-            "game::transactions::mod_capability_tests::a_chemical_moves_between_two_mods_parts_and_an_abort_puts_it_back",
-        ) else {
-            return;
-        };
-        with_game_at(root, |game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let level = game.level("minecraft:overworld").unwrap();
-            let hydrogen = Chemical("test:hydrogen".into());
-            let mut nbt = Compound::new();
-            nbt.insert("chemical".into(), Tag::String("test:hydrogen".into()));
-            nbt.insert("amount".into(), Tag::Int(600));
-            for (x, id, nbt) in [
-                (0, "test:chem_tank", nbt),
-                (1, "test:chem_vat", Compound::new()),
-            ] {
-                let state = game.pack.assets.registry.default_state(id).unwrap();
-                game.world.set(x, 64, 0, state).unwrap();
-                let fields = ModBlockEntityFields {
-                    nbt,
-                    ..Default::default()
-                };
-                let entity = BlockEntity::Mod(Box::new(ModBlockEntity::new(id.into(), fields)));
-                game.world.block_entities.insert((x, 64, 0), entity);
-            }
-            let host: &mut dyn ServerHost = game;
-            let tank = level
-                .capability(host, &CHEMICALS, [0, 64, 0], None)
-                .unwrap();
-            let vat = level
-                .capability(host, &CHEMICALS, [1, 64, 0], None)
-                .unwrap();
-            // Each answered by its own mod.
-            assert_ne!(tank.owner(), vat.owner());
-            assert!(![tank.owner(), vat.owner()].contains(&"the game".to_owned()));
-            let amounts = |host: &mut dyn ServerHost| {
-                let side = |x| BlockSide {
-                    level,
-                    pos: [x, 64, 0],
-                    side: None,
-                };
-                (
-                    ChemTank(side(0)).amount(host, 0),
-                    ChemTank(side(1)).amount(host, 0),
-                )
-            };
-
-            let moved = host.transaction(|host, tx| {
-                move_resources(host, &tank, &vat, |c| *c == hydrogen, 250, tx).map_err(drop)
-            });
-            assert_eq!(moved, Ok(250));
-            assert_eq!(amounts(host), (350, 250));
-            assert_eq!(vat.resource(host, 0), Some(hydrogen.clone()));
-
-            let aborted = host.transaction(|host, tx| {
-                let moved = move_resources(host, &tank, &vat, |_| true, 100, tx);
-                assert_eq!(moved.ok(), Some(100));
-                assert_eq!(amounts(host), (250, 350));
-                Err::<(), ()>(())
-            });
-            assert!(aborted.is_err());
-            assert_eq!(amounts(host), (350, 250));
-            assert!(game.transactions.is_empty());
-        });
-    }
-
-    /// A mod's attachments on an entity and on a player are kept by a transaction as a block
-    /// entity's are: a commit keeps what it wrote, an abort puts each map back as it was before
-    /// the transaction first reached it (none for an entity that had none), and a guest's is
-    /// put back wherever their state lives at the abort, swapped in for their turn or not.
-    #[test]
-    #[ignore = "daily"]
-    fn entity_and_player_attachments_stay_on_commit_and_go_back_on_abort() {
-        use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
-        use mod_api::{AttachmentType, Holder};
-        const ENERGY: AttachmentType<i32> = AttachmentType {
-            namespace: "robot",
-            name: "energy",
-            default: || 0,
-            codec: None,
-            copy_on_death: false,
-            sync: false,
-        };
-        with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.armor_stands.push(ArmorStand::new(13, Vec3::ZERO, 0.0));
-            game.armor_stands.push(ArmorStand::new(14, Vec3::ZERO, 0.0));
-            let guest = 0x5eed_u128;
-            let config = horizon_client::lan::hub::HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 10,
-                simulation_distance: 10,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 20,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            };
-            game.lan_host(
-                super::super::lan::LanSettings {
-                    port: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                },
-                horizon_client::lan::NetConfig {
-                    announce: false,
-                    ..horizon_client::lan::NetConfig::lan(0, "test".into(), 2)
-                },
-                config,
-            )
-            .unwrap();
-            let level = game.level(game.dim.id()).unwrap();
-            let player_ref = game.fake_player(level, guest, "test").unwrap();
-            let conn = game
-                .lan
-                .as_ref()
-                .unwrap()
-                .hub
-                .guests
-                .iter()
-                .find(|g| g.entity_id as u32 == player_ref.entity().id())
-                .unwrap()
-                .conn;
-            let (stand, fresh, player) = (
-                Holder::Entity(13),
-                Holder::Entity(14),
-                Holder::Player(guest),
-            );
-            let energy =
-                |host: &mut dyn ServerHost, holder| ENERGY.get_existing(host, holder).unwrap();
-
-            let host: &mut dyn ServerHost = game;
-            let done = host.transaction(|host, _| {
-                ENERGY.set(host, stand, 100)?;
-                ENERGY.set(host, player, 40)
-            });
-            assert_eq!(done, Ok(()));
-            assert_eq!(
-                (energy(host, stand), energy(host, player)),
-                (Some(100), Some(40))
-            );
-
-            // Aborted, with a committed child inside: both maps as they were, and the entity
-            // that had no value has none.
-            let aborted: Result<(), _> = host.transaction(|host, _| {
-                ENERGY.set(host, stand, 250)?;
-                ENERGY.set(host, player, 90)?;
-                ENERGY.set(host, fresh, 7)?;
-                host.transaction(|host, _| ENERGY.set(host, stand, 300))?;
-                assert_eq!(energy(host, stand), Some(300));
-                Err(mod_api::AttachmentError::MissingHolder)
-            });
-            assert!(aborted.is_err());
-            assert_eq!(
-                (energy(host, stand), energy(host, player)),
-                (Some(100), Some(40))
-            );
-            assert_eq!(energy(host, fresh), None);
-
-            // Written while the guest's state is swapped in for their turn, aborted after it
-            // is swapped back out: the guest's own map is put back.
-            game.open_storage_transaction();
-            game.lan_acting_uuid = Some(guest);
-            std::mem::swap(
-                &mut game.player_state.attachments,
-                game.lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .attachments_mut(conn)
-                    .unwrap(),
-            );
-            let host: &mut dyn ServerHost = game;
-            ENERGY.set(host, player, 70).unwrap();
-            std::mem::swap(
-                &mut game.player_state.attachments,
-                game.lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .attachments_mut(conn)
-                    .unwrap(),
-            );
-            game.lan_acting_uuid = None;
-            game.close_storage_transaction(false);
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(energy(host, player), Some(40));
-            assert!(game.transactions.is_empty());
-        });
-    }
-}
+#[path = "transactions/mod_capability_tests.rs"]
+mod mod_capability_tests;

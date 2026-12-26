@@ -5,30 +5,65 @@ use horizon_client::items::ItemStack;
 #[test]
 #[ignore = "daily"]
 fn bundle_handler_weight_front_order_and_refusal() {
+    let vanilla = mod_api::BundleConfig::vanilla();
     with_game(|game| {
         let empty = ItemStack::new("minecraft:bundle", 1);
         let pearls = ItemStack::new("minecraft:ender_pearl", 16);
-        let (moved, full) = game.item_bundle_insert_slot(&empty, 0, &pearls).unwrap();
+        let (moved, full) = game
+            .item_bundle_insert_slot_configured(&empty, &vanilla, 0, &pearls)
+            .unwrap()
+            .unwrap();
         assert_eq!(moved, 16);
         assert_eq!(
-            game.item_bundle_insert_slot(&full, 0, &ItemStack::new("minecraft:ender_pearl", 1))
-                .unwrap(),
+            game.item_bundle_insert_slot_configured(
+                &full,
+                &vanilla,
+                0,
+                &ItemStack::new("minecraft:ender_pearl", 1)
+            )
+            .unwrap()
+            .unwrap(),
             (0, full.clone())
         );
-        assert_eq!(game.item_bundle_capacity(&full, 0, &pearls), 0);
         assert_eq!(
-            game.item_bundle_insert_slot(&empty, 0, &ItemStack::new("minecraft:shulker_box", 1))
-                .unwrap()
-                .0,
+            game.item_bundle_capacity_configured(&full, &vanilla, 0, &pearls)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            game.item_bundle_insert_slot_configured(
+                &empty,
+                &vanilla,
+                0,
+                &ItemStack::new("minecraft:shulker_box", 1)
+            )
+            .unwrap()
+            .unwrap()
+            .0,
             0
         );
         let (_, arrows) = game
-            .item_bundle_insert_slot(&empty, 0, &ItemStack::new("minecraft:arrow", 2))
+            .item_bundle_insert_slot_configured(
+                &empty,
+                &vanilla,
+                0,
+                &ItemStack::new("minecraft:arrow", 2),
+            )
+            .unwrap()
             .unwrap();
         let (_, mixed) = game
-            .item_bundle_insert_slot(&arrows, 0, &ItemStack::new("minecraft:ender_pearl", 3))
+            .item_bundle_insert_slot_configured(
+                &arrows,
+                &vanilla,
+                0,
+                &ItemStack::new("minecraft:ender_pearl", 3),
+            )
+            .unwrap()
             .unwrap();
-        let slots = game.item_bundle_slots(&mixed).unwrap();
+        let slots = game
+            .item_bundle_slots_configured(&mixed, &vanilla)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             slots,
             vec![
@@ -36,17 +71,25 @@ fn bundle_handler_weight_front_order_and_refusal() {
                 Some(ItemStack::new("minecraft:arrow", 2))
             ]
         );
-        let (out, rest) = game.item_bundle_extract(&mixed, 0, 64).unwrap();
+        let (out, rest) = game
+            .item_bundle_extract_configured(&mixed, &vanilla, 0, 64)
+            .unwrap()
+            .unwrap();
         assert_eq!(out, Some(ItemStack::new("minecraft:ender_pearl", 3)));
         assert_eq!(
-            game.item_bundle_slots(&rest).unwrap(),
+            game.item_bundle_slots_configured(&rest, &vanilla)
+                .unwrap()
+                .unwrap(),
             vec![Some(ItemStack::new("minecraft:arrow", 2))]
         );
         // A UI selection must not redirect automation away from the front.
         let mut selected = mixed.clone();
         selected.data_mut().bundle_selected = horizon_items::item_data::BundleSelected(1);
         assert_eq!(
-            game.item_bundle_extract(&selected, 0, 1).unwrap().0,
+            game.item_bundle_extract_configured(&selected, &vanilla, 0, 1)
+                .unwrap()
+                .unwrap()
+                .0,
             Some(ItemStack::new("minecraft:ender_pearl", 1))
         );
         let mut overfull = empty.clone();
@@ -54,17 +97,23 @@ fn bundle_handler_weight_front_order_and_refusal() {
             ItemStack::new("minecraft:ender_pearl", 20),
             ItemStack::new("minecraft:arrow", 64),
         ];
-        let (out, rest) = game.item_bundle_extract(&overfull, 0, 1).unwrap();
+        let (out, rest) = game
+            .item_bundle_extract_configured(&overfull, &vanilla, 0, 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(out, Some(ItemStack::new("minecraft:ender_pearl", 1)));
         assert_eq!(
-            game.item_bundle_slots(&rest).unwrap(),
+            game.item_bundle_slots_configured(&rest, &vanilla)
+                .unwrap()
+                .unwrap(),
             vec![
                 Some(ItemStack::new("minecraft:ender_pearl", 19)),
                 Some(ItemStack::new("minecraft:arrow", 64))
             ]
         );
         assert!(
-            game.item_bundle_slots(&ItemStack::new("minecraft:stone", 1))
+            game.item_bundle_slots_configured(&ItemStack::new("minecraft:stone", 1), &vanilla)
+                .unwrap()
                 .is_none()
         );
     });
@@ -123,6 +172,7 @@ fn bundle_items_place_handler_reads_and_rolls_back() {
 #[test]
 #[ignore = "daily"]
 fn nested_bundle_weight_limits_arrow_capacity_and_insertion() {
+    let vanilla = mod_api::BundleConfig::vanilla();
     with_game(|game| {
         let empty = ItemStack::new("minecraft:bundle", 1);
         let arrows = ItemStack::new("minecraft:arrow", 64);
@@ -134,14 +184,27 @@ fn nested_bundle_weight_limits_arrow_capacity_and_insertion() {
             nested.data_mut().bundle_contents = contents;
             let mut outer = empty.clone();
             outer.data_mut().bundle_contents = vec![nested.clone()];
-            assert_eq!(game.item_bundle_capacity(&outer, 0, &arrows), room);
-            let (moved, filled) = game.item_bundle_insert_slot(&outer, 0, &arrows).unwrap();
+            assert_eq!(
+                game.item_bundle_capacity_configured(&outer, &vanilla, 0, &arrows)
+                    .unwrap(),
+                room
+            );
+            let (moved, filled) = game
+                .item_bundle_insert_slot_configured(&outer, &vanilla, 0, &arrows)
+                .unwrap()
+                .unwrap();
             assert_eq!(moved, room);
             assert_eq!(
-                game.item_bundle_slots(&filled).unwrap(),
+                game.item_bundle_slots_configured(&filled, &vanilla)
+                    .unwrap()
+                    .unwrap(),
                 vec![Some(ItemStack::new("minecraft:arrow", room)), Some(nested)]
             );
-            assert_eq!(game.item_bundle_capacity(&filled, 0, &arrows), 0);
+            assert_eq!(
+                game.item_bundle_capacity_configured(&filled, &vanilla, 0, &arrows)
+                    .unwrap(),
+                0
+            );
         }
     });
 }
@@ -259,5 +322,105 @@ fn mod_registered_bundle_items_uses_weight_and_front_extraction() {
             assert_eq!(handler.resource(game, 0), Some(arrow));
             assert_eq!(handler.amount(game, 0), 2);
         })
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn bundle_item_storage_transfers_by_kind_and_weight_refusal_is_partial() {
+    use crate::game::api_values::TryIntoApi;
+    use horizon_client::chunk::Chunk;
+    use mod_api::{
+        BlockUpdateFlags, HostTransaction, ITEM_STORAGE, ItemResource, STORAGE, transfer,
+    };
+    use std::sync::Arc;
+    with_game(|game| {
+        game.creative = false;
+        open_to_lan(game);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let level = game.level("minecraft:overworld").unwrap();
+        let chest = game.pack.assets.registry.default_state("minecraft:chest");
+        assert_eq!(
+            game.level_set_block(
+                level,
+                [0, 64, 0],
+                chest.unwrap(),
+                BlockUpdateFlags::NEIGHBORS
+            ),
+            Ok(true)
+        );
+        let mut bundle = ItemStack::new("minecraft:bundle", 1);
+        bundle.data_mut().bundle_contents = vec![ItemStack::new("minecraft:ender_pearl", 3)];
+        let mut player = guest(1);
+        player.inventory[0] = Some(bundle);
+        game.lan.as_mut().unwrap().hub.guests.push(player);
+        let place = mod_api::ItemPlace::PlayerHand {
+            player: 123,
+            hand: mod_api::Hand::Main,
+        };
+        let from = place.capability(game, &ITEM_STORAGE).unwrap();
+        let into = level.capability(game, &STORAGE, [0, 64, 0], None).unwrap();
+        let pearl = ItemResource::of(
+            &ItemStack::new("minecraft:ender_pearl", 1)
+                .try_into_api()
+                .unwrap(),
+        );
+        let moved = game.transaction(|host, tx| transfer(host, &from, &into, &pearl, 3, tx));
+        assert_eq!(moved, Ok(3));
+        assert_eq!(from.amount(game, &pearl), Ok(0));
+        assert_eq!(into.amount(game, &pearl), Ok(3));
+
+        let mut full = ItemStack::new("minecraft:bundle", 1);
+        full.data_mut().bundle_contents = vec![ItemStack::new("minecraft:ender_pearl", 16)];
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| guest.inventory[0] = Some(full));
+        let chest_storage = level.capability(game, &STORAGE, [0, 64, 0], None).unwrap();
+        let bundle_storage = place.capability(game, &ITEM_STORAGE).unwrap();
+        let moved = game
+            .transaction(|host, tx| transfer(host, &chest_storage, &bundle_storage, &pearl, 3, tx));
+        assert_eq!(moved, Ok(0), "a full bundle refuses by weight");
+        assert_eq!(bundle_storage.amount(game, &pearl), Ok(16));
+        assert_eq!(chest_storage.amount(game, &pearl), Ok(3));
+
+        let mut almost = ItemStack::new("minecraft:bundle", 1);
+        almost.data_mut().bundle_contents = vec![ItemStack::new("minecraft:ender_pearl", 15)];
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| guest.inventory[0] = Some(almost));
+        let bundle_storage = place.capability(game, &ITEM_STORAGE).unwrap();
+        let moved = game
+            .transaction(|host, tx| transfer(host, &chest_storage, &bundle_storage, &pearl, 3, tx));
+        assert_eq!(moved, Ok(1), "weight refusal lands as a partial move");
+        assert_eq!(bundle_storage.amount(game, &pearl), Ok(16));
+        assert_eq!(chest_storage.amount(game, &pearl), Ok(2));
+
+        // A different kind goes in through the shared slot-0 port too: 2 arrows
+        // in front do not refuse the chest's 2 pearls.
+        let mut mixed = ItemStack::new("minecraft:bundle", 1);
+        mixed.data_mut().bundle_contents = vec![ItemStack::new("minecraft:arrow", 2)];
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| guest.inventory[0] = Some(mixed));
+        let bundle_storage = place.capability(game, &ITEM_STORAGE).unwrap();
+        let arrow = ItemResource::of(&ItemStack::new("minecraft:arrow", 1).try_into_api().unwrap());
+        assert_eq!(bundle_storage.space_for(game, &pearl), Ok(15));
+        let moved = game
+            .transaction(|host, tx| transfer(host, &chest_storage, &bundle_storage, &pearl, 3, tx));
+        assert_eq!(moved, Ok(2), "mixed-kind insertion through the port");
+        assert_eq!(bundle_storage.amount(game, &pearl), Ok(2));
+        assert_eq!(bundle_storage.amount(game, &arrow), Ok(2));
+        assert_eq!(chest_storage.amount(game, &pearl), Ok(0));
     });
 }

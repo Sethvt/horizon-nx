@@ -40,9 +40,11 @@ impl Game<'_> {
             let enchantments = &self.stations().enchantments;
             let mut wearers = Vec::new();
             let mut world = None;
-            for m in self.mobs.iter().filter(|m| {
-                !m.removed && !round.canceled(m.id) && !lazy_passengers.contains(&m.id)
-            }) {
+            for m in self
+                .mobs
+                .iter()
+                .filter(|m| !m.removed && !round.canceled(m.id) && !lazy_passengers.contains(&m.id))
+            {
                 let (x, z) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
                 if !(m.extra.location_effects.is_some() || wears_location_effects(enchantments, m))
                     || !self.world.loaded(x, z)
@@ -146,7 +148,7 @@ impl Game<'_> {
             .zip(SLOT_NAMES)
             .enumerate()
             .filter(|(i, _)| run[*i])
-            .map(|(_, piece)| piece);
+            .map(|(_, (stack, slot))| (stack.as_ref(), slot));
         let disks = location_disks(enchantments, worn, on_ground, riding);
         let level = soul_speed_level(enchantments, wearer, run);
         for (effect, level) in disks {

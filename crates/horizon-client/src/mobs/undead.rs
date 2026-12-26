@@ -16,7 +16,10 @@ use super::{
 };
 use crate::health::DamageLevel;
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    random::RandomSource,
+};
 use horizon_world::move_gate::MoveGate;
 
 /// `ZombifiedPiglin.alertOthers` keeps the source's player identity.
@@ -34,6 +37,31 @@ pub fn after_hurt(m: &mut Mob, source: &Damage) {
     if let Some(target) = m.ai.target.or(source.attacker) {
         m.outbox
             .push(MobEvent::Reinforcements { mob: m.id, target });
+    }
+}
+
+/// A zombie conversion's level event (`ConversionTracker`, `Zombie.freezingTracker`): 1040,
+/// 1041 and 1058 draw the pitch `(a - b) * 0.2 + 1`, 1056 and 1057 `a * 0.1 + 0.9`, all at
+/// volume 2. The client draws it from its own random (`LevelEventHandler.levelEvent`), so
+/// nothing comes from the mob's.
+fn conversion_sound(m: &Mob, sound: &'static str, one_draw: bool) -> MobEvent {
+    let p = m.position;
+    let at = [p.x.floor() + 0.5, p.y.floor() + 0.5, p.z.floor() + 0.5];
+    if one_draw {
+        MobEvent::LevelEventSoundUniform {
+            sound,
+            at,
+            volume: 2.0,
+            scale: 0.1,
+            base: 0.9,
+        }
+    } else {
+        MobEvent::LevelEventSound {
+            sound,
+            at,
+            volume: 2.0,
+            spread: 0.2,
+        }
     }
 }
 
@@ -147,6 +175,47 @@ pub fn register(m: &mut Mob) {
             m.ai.nav.can_float = false;
             m.set_malus(super::path::PathType::Water, 0.0);
         }
+        S::Frostbite => {
+            // Frostbite.addBehaviourGoals: a ranged ice ball first, a slow
+            // melee second, no spear, no door breaking, no MoveThroughVillage.
+            let g = &mut m.ai.goals;
+            g.add(4, AttackTurtleEgg::default());
+            g.add(8, LookAtPlayer::new(8.0));
+            g.add(8, RandomLookAround::default());
+            g.add(
+                1,
+                FrostbiteRangedAttack {
+                    // `RangedZombieRangedAttackGoal(..., false, false)`: it keeps
+                    // walking in while it throws.
+                    base: super::witch::RangedAttack::new(1.0, 20, 40, 16.0, frostbite_throw)
+                        .stop_when_in_range(false),
+                    ranged: false,
+                },
+            );
+            g.add(2, MeleeAttack::new(1.0, false).zombie().interval(30));
+            g.add(3, Stroll::new(1.0));
+            let t = &mut m.ai.targets;
+            let mut hurt = HurtByTarget::new().alert();
+            hurt.alert_except = vec![S::ZombifiedPiglin];
+            t.add(1, hurt);
+            t.add(2, NearestTarget::player(true));
+            t.add(
+                3,
+                NearestTarget::species(&[S::Villager, S::WanderingTrader], false),
+            );
+            t.add(3, NearestTarget::species(&[S::IronGolem], true));
+            t.add(
+                5,
+                NearestTarget::new(
+                    super::goals::Prey::Filter(super::tame::baby_turtle_on_land),
+                    true,
+                )
+                .interval(10),
+            );
+            // Frostbite sets the powder-snow malus to zero in its constructor.
+            m.set_malus(super::path::PathType::PowderSnow, 0.0);
+            m.set_malus(super::path::PathType::OnTopOfPowderSnow, 0.0);
+        }
         S::Skeleton | S::Stray | S::Bogged | S::Parched | S::WitherSkeleton => {
             let species = m.species();
             let g = &mut m.ai.goals;
@@ -193,33 +262,44 @@ pub fn register(m: &mut Mob) {
         _ => {}
     }
 }
+/// `Level.isBrightOutside`: daylight, and never in a fixed-time dimension
+/// (the End is always dark to it).
+fn bright_outside(w: &super::MobWorld) -> bool {
+    w.daylight && !w.dimension_type.has_fixed_time
+}
+/// The target's `isInWater` (`wasTouchingWater`) via the same fluid
+/// interaction scan its own tick uses: `Entity.getFluidInteractionBox`
+/// deflated by 0.001, scanned `floor(..)..ceil(..)-1` with each fluid's
+/// top gated on the deflated box bottom (`MobWorld::fluids`). A
+/// shore-edge neighbour block's water counts only where the deflated
+/// box truly reaches it.
+fn target_in_water(w: &super::MobWorld, bounds: Aabb) -> bool {
+    w.fluids(bounds, bounds.max_position().y).in_water
+}
 /// Drowned.okTarget: at night, or when the target is in water.
 fn drowned_can_attack(_m: &Mob, w: &super::MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
     };
-    !w.daylight || in_water_at(w, p.position)
-}
-/// The target's isInWater, from the water at its feet.
-fn in_water_at(w: &super::MobWorld, p: Vec3) -> bool {
-    let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
-    w.fluid(x, y, z) == crate::blocks::Fluid::Water
+    !bright_outside(w) || target_in_water(w, p.bounds)
 }
 /// Drowned.okTarget for the current target.
 fn drowned_ok_target(m: &Mob, w: &super::MobWorld) -> bool {
     m.target_info(w)
-        .is_some_and(|t| !w.daylight || in_water_at(w, t.position))
+        .is_some_and(|t| !bright_outside(w) || target_in_water(w, t.bounds))
 }
 // Drowned state: `flag` wantsToSwim (target in water), `flag2` searchingForLand.
 /// Drowned.wantsToSwim
 pub fn drowned_wants_to_swim(m: &Mob, w: &super::MobWorld) -> bool {
-    m.extra.flag2 || m.target_info(w).is_some_and(|t| in_water_at(w, t.position))
+    m.extra.flag2
+        || m.target_info(w)
+            .is_some_and(|t| target_in_water(w, t.bounds))
 }
 /// `Drowned.updateSwimming`: swimming under water while it wants to. `flag`
 /// holds `isSwimming`, which clients take from the entity's shared flags.
 pub fn drowned_update_swimming(m: &mut Mob, w: &super::MobWorld) {
     m.extra.flag =
-        !m.no_ai && m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
+        !m.no_ai && m.fluids.eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
@@ -269,8 +349,9 @@ pub fn drowned_travel(
     input: Vec3,
     events: &mut Vec<MobEvent>,
 ) -> bool {
-    // isUnderWater: wasEyeInWater && isInWater.
-    if !(m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w)) {
+    // isUnderWater: the eye is in water (26.4 reads the fluid state this
+    // tick updated, where 26.3 lagged a tick in `wasEyeInWater`).
+    if !(m.fluids.eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w)) {
         return false;
     }
     m.move_relative(0.01, input);
@@ -298,14 +379,11 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let yd = t.position.y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0 - start.y;
     let zd = t.position.z - m.position.z;
     let dist = (xd * xd + zd * zd).sqrt();
-    let mut trident = crate::items::ItemStack::new("minecraft:trident", 1);
-    if m.extra.main_hand_id() == Some("minecraft:trident")
-        && let Some(g) = super::gear::gear(m)
-    {
-        for (e, l) in &g.slots[super::gear::MAIN] {
-            trident.enchant(e, *l);
-        }
-    }
+    // `Drowned.performRangedAttack`: the held trident's own stack (damage
+    // and every other component carried), a plain trident when it holds none.
+    let trident = super::finalize::item_stack(m, horizon_items::equipment::MAINHAND)
+        .filter(|stack| stack.item.as_ref() == "minecraft:trident")
+        .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:trident", 1));
     let mut p = Projectile::new(
         ProjectileKind::Trident { critical: false },
         start,
@@ -314,6 +392,9 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     if let Some(a) = p.arrow.as_mut() {
         a.set_item(&trident);
     }
+    // ThrownTrident's AbstractArrow constructor: the trident stack's
+    // CAN_BREAK component becomes the break predicate.
+    p.apply_can_break_from_stack(&trident);
     p.shoot_own(
         [xd, yd + dist * f64::from(0.2_f32), zd],
         1.6,
@@ -323,6 +404,143 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
     cx.events
         .extend(m.play_sound("entity.drowned.shoot", 1.0, pitch));
+}
+/// `Frostbite.getRangedAttackIntervalMin` / `Max`: Peaceful and normal 20..40,
+/// easy 60..60, hard 15..30.
+fn interval_ticks(difficulty: u8) -> (i32, i32) {
+    match difficulty {
+        1 => (60, 60),
+        3 => (15, 30),
+        _ => (20, 40),
+    }
+}
+/// `RangedZombie.shouldDoRangedAttack`: the ranged weapon in hand, a living
+/// target inside the weapon's range, and either far enough for the mode's
+/// threshold or a path that ends at the target and cannot reach it. `ranged` is
+/// `RangedZombie.isRanged`, which only the ranged goal sets.
+fn frostbite_should_ranged(m: &mut Mob, ranged: bool, cx: &mut Cx) -> bool {
+    if !m
+        .extra
+        .main_hand_stack()
+        .is_some_and(|stack| stack.is("minecraft:ice_ball"))
+    {
+        return false;
+    }
+    let Some(who) = m.ai.target else {
+        return false;
+    };
+    let Some(t) = cx.w.target_info(who) else {
+        return false;
+    };
+    if !t.alive {
+        return false;
+    }
+    // Frostbite.getMaxRangedAttackDistance: 16.
+    let d2 = m.distance_sqr(t.position);
+    if d2 > 16.0 * 16.0 {
+        return false;
+    }
+    let threshold = if ranged { 9.0 } else { 25.0 };
+    if d2 >= threshold {
+        return true;
+    }
+    if m.within_melee_range(cx.w, &t) {
+        return false;
+    }
+    // The current path, else one made now: the target's block, unreachable.
+    let target = [
+        t.position.x.floor() as i32,
+        t.position.y.floor() as i32,
+        t.position.z.floor() as i32,
+    ];
+    let path =
+        m.ai.nav.path.clone().or_else(|| {
+            m.create_path_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0)
+        });
+    path.is_some_and(|p| p.target == target && !p.reached)
+}
+/// Frostbite.performRangedAttack: an `IceBall` shot from the eyes at a third of
+/// the target's height, 1.6 speed, `RangedAttackMob.rangedAttackUncertainty`,
+/// then the mob's throw sound.
+fn frostbite_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
+    let Some(t) = cx.w.target_info(who) else {
+        return;
+    };
+    let start = Vec3::new(m.position.x, m.eye_y() - f64::from(0.1_f32), m.position.z);
+    let xd = t.position.x - m.position.x;
+    let zd = t.position.z - m.position.z;
+    // target.getY(0.3333333333333333).
+    let aim_y = t.position.y
+        + (t.bounds.max_position().y - t.bounds.min_position().y) * 0.333_333_333_333_333_3;
+    // Projectile.getTrajectoryCorrectionFactor: 0.03 gravity * 4.
+    let yd = aim_y - start.y + (xd * xd + zd * zd).sqrt() * 0.12;
+    let mut ball = crate::items::ItemStack::new("minecraft:ice_ball", 1);
+    if m.extra.main_hand_id() == Some("minecraft:ice_ball")
+        && let Some(g) = super::gear::gear(m)
+    {
+        for (e, l) in &g.slots[super::gear::MAIN] {
+            ball.enchant(e, *l);
+        }
+    }
+    let mut p = Projectile::new(ProjectileKind::IceBall, start, Some(Who::Mob(m.id)));
+    p.set_thrown_item(&ball);
+    p.shoot_own(
+        [xd, yd, zd],
+        1.6,
+        ranged_attack_uncertainty(cx.w.difficulty.id),
+    );
+    cx.events.push(MobEvent::Projectile(p));
+    // RangedZombie.performRangedAttack: the pitch is drawn even for a silent mob; Entity.playSound
+    // plays at its feet.
+    let pitch = 0.4 / (m.random.next_float() * 0.4 + 0.8);
+    cx.events
+        .extend(m.play_sound("entity.frostbite.throw", 1.0, pitch));
+    m.swing_for_attack(false);
+}
+/// `RangedZombie.RangedZombieRangedAttackGoal`: the base goal, gated on
+/// `shouldDoRangedAttack`, with the difficulty's interval suppliers. `ranged`
+/// is `RangedZombie.isRanged`: set while this goal runs, unlike `aggressive`,
+/// which the melee goal sets too.
+#[derive(Clone, Debug)]
+struct FrostbiteRangedAttack {
+    base: super::witch::RangedAttack,
+    ranged: bool,
+}
+impl Goal for FrostbiteRangedAttack {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        self.base.flags()
+    }
+    fn name(&self) -> &'static str {
+        "FrostbiteRangedAttackGoal"
+    }
+    /// `RangedZombie.RangedZombieRangedAttackGoal.canUse`: the base goal,
+    /// gated on `shouldDoRangedAttack`.
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        self.base.can_use(m, cx) && frostbite_should_ranged(m, self.ranged, cx)
+    }
+    /// `RangedZombie.RangedZombieRangedAttackGoal.canContinueToUse`.
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        self.base.can_continue(m, cx) && frostbite_should_ranged(m, self.ranged, cx)
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        self.base.start(m, cx);
+        m.ai.aggressive = true;
+        self.ranged = true;
+    }
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        self.base.stop(m, cx);
+        m.ai.aggressive = false;
+        self.ranged = false;
+    }
+    fn every_tick(&self) -> bool {
+        self.base.every_tick()
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let (min, max) = interval_ticks(cx.w.level_difficulty());
+        self.base.set_intervals(min, max);
+        self.base.tick(m, cx);
+    }
 }
 /// Drowned.DrownedTridentAttackGoal: the ranged goal while holding a trident.
 #[derive(Clone, Debug)]
@@ -485,6 +703,23 @@ fn drowned_close_to_next_pos(m: &Mob) -> bool {
     })
 }
 /// Zombie drowning conversion (Zombie.DrowningTracker) and husk -> zombie.
+/// An alert can set a target before a target goal owns it. A disconnected
+/// player or a removed mob must not refresh anger forever. Run before target
+/// selection so an expired memory cannot restart pursuit after a chunk pause.
+pub(super) fn validate_piglin_anger(m: &mut Mob, w: &super::MobWorld) {
+    if let Some(Who::Mob(id)) = m.ai.target
+        && w.target_info(Who::Mob(id)).is_none_or(|t| !t.alive)
+    {
+        m.set_ai_target(w, None);
+    }
+    if m.ai.target.is_none()
+        && m.extra.anger == 0
+        && (m.extra.angry_at.is_some() || m.extra.angry_at_ref.is_some())
+    {
+        super::neutral_anger::stop(m);
+    }
+}
+
 /// `ZombifiedPiglin.customServerAiStep`: faster and loud while angry,
 /// forgetting the player when the anger runs out, rallying the others.
 fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
@@ -510,9 +745,7 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
         }
         if m.extra.anger == 0 && m.ai.target.is_none() {
             m.set_ai_target(cx.w, None);
-            m.extra.angry_at = None;
-            m.extra.angry_at_ref = None;
-            m.extra.anger_end = -1;
+            super::neutral_anger::stop(m);
             m.extra.flag2 = false;
         }
     } else if has_speed {
@@ -562,29 +795,13 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
         }
     }
 }
-/// `Entity.isInPowderSnow`: the mob's box, shrunk by `1.0E-5` as in
-/// `checkInsideBlocks`, touches powder snow.
-fn in_powder_snow(m: &Mob, w: &super::MobWorld) -> bool {
-    let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-    let (min, max) = (b.min_position(), b.max_position());
-    for x in min.x.floor() as i32..=max.x.floor() as i32 {
-        for y in min.y.floor() as i32..=max.y.floor() as i32 {
-            for z in min.z.floor() as i32..=max.z.floor() as i32 {
-                if &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:powder_snow" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
 /// `Skeleton.freezingTracker` (`ConversionTracker.tick`): 140 ticks in
 /// powder snow start a conversion into a stray that takes 300 more; leaving
 /// the snow stops it. `counter` is the affliction time (-1 outside the snow)
 /// and `counter2` the conversion time plus one while converting, so that
 /// reaching 0 is vanilla's `conversionTime < 0`.
 fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
-    if !in_powder_snow(m, cx.w) {
+    if !super::ai::in_powder_snow(m, cx.w) {
         m.extra.counter = -1;
         m.extra.counter2 = 0;
     } else if m.extra.counter2 > 0 {
@@ -612,6 +829,46 @@ fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
         }
     }
 }
+/// `Zombie.freezingTracker` (`ConversionTracker.tick`): 140 ticks in powder
+/// snow start a conversion that takes 300 more. `Zombie` becomes a Frostbite;
+/// the husk and drowned, which override `convertsToWhenFreezing`, become plain
+/// zombies. Leaving the snow or wearing leather armour stops it.
+fn zombie_freezing(m: &mut Mob, cx: &mut Cx) {
+    let target = match m.species() {
+        Species::Zombie => "minecraft:frostbite",
+        Species::Husk | Species::Drowned => "minecraft:zombie",
+        _ => return,
+    };
+    // LivingEntity.isWearingFreezeImmuneWearables: leather armour is only the
+    // default `#freeze_immune_wearables`; the tag decides (a data pack may add
+    // to it).
+    if !super::ai::in_powder_snow(m, cx.w) || super::ai::wears_freeze_immune(m, cx.w) {
+        m.extra.frostbite_time = -1;
+        m.extra.frostbite_conversion = 0;
+    } else if m.extra.frostbite_conversion > 0 {
+        m.extra.frostbite_conversion -= 1;
+        if m.extra.frostbite_conversion == 0 {
+            let species = m.species();
+            convert(m, target, cx);
+            // `Zombie.getFreezingConversionSound` per variant: level event
+            // 1056 for the zombie, 1041 for the husk and 1058 for the drowned.
+            if !m.silent {
+                let (sound, one_draw) = match species {
+                    Species::Husk => ("entity.husk.converted_to_zombie", false),
+                    Species::Drowned => ("entity.drowned.converted_to_zombie", false),
+                    _ => ("entity.zombie.converted_to_frostbite", true),
+                };
+                cx.events.push(conversion_sound(m, sound, one_draw));
+            }
+        }
+    } else {
+        m.extra.frostbite_time += 1;
+        if m.extra.frostbite_time >= 140 {
+            m.extra.frostbite_conversion = 301;
+        }
+    }
+}
+
 /// `Mob.convertTo(kind, ConversionParams.single(this, true, true))`: the
 /// mob is discarded and a new one of `kind` takes its place with its
 /// equipment, name, effects and flags (`MobEvent::Convert`).
@@ -631,7 +888,11 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     if m.species() == Species::ZombifiedPiglin {
         return zombified_piglin_step(m, cx);
     }
-    if matches!(m.species(), Species::Zombie | Species::Husk) && m.alive() {
+    if matches!(
+        m.species(),
+        Species::Zombie | Species::Husk | Species::Frostbite
+    ) && m.alive()
+    {
         if m.extra.counter2 > 0 && !m.fluids.eye_in_water {
             // ConversionTracker.tick: leaving the water ends a started
             // conversion too.
@@ -640,17 +901,26 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         } else if m.extra.counter2 > 0 {
             m.extra.counter2 -= 1;
             if m.extra.counter2 == 0 {
-                let (kind, sound) = if m.species() == Species::Husk {
-                    ("minecraft:zombie", "entity.husk.converted_to_zombie")
-                } else {
-                    ("minecraft:drowned", "entity.zombie.converted_to_drowned")
+                let (kind, sound, one_draw) = match m.species() {
+                    Species::Husk => ("minecraft:zombie", "entity.husk.converted_to_zombie", false),
+                    // Frostbite.convertsToWhenDrowning: a Zombie, level event 1057.
+                    Species::Frostbite => (
+                        "minecraft:zombie",
+                        "entity.frostbite.converted_to_zombie",
+                        true,
+                    ),
+                    _ => (
+                        "minecraft:drowned",
+                        "entity.zombie.converted_to_drowned",
+                        false,
+                    ),
                 };
                 // ConversionTracker.doConversion: convertTo(type,
                 // ConversionParams.single(this, true, true)); levelEvent
-                // 1040 or 1041 unless the new mob is silent.
+                // 1040, 1041 or 1057 unless the new mob is silent.
                 convert(m, kind, cx);
                 if !m.silent {
-                    cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+                    cx.events.push(conversion_sound(m, sound, one_draw));
                 }
             }
         } else if m.fluids.eye_in_water {
@@ -661,6 +931,16 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         } else {
             m.extra.counter = -1;
         }
+    }
+    // Zombie.freezingTracker: the husk and drowned only freeze, the zombie
+    // freezes into a Frostbite. A zombie converted by drowning is gone.
+    if !m.removed
+        && matches!(
+            m.species(),
+            Species::Zombie | Species::Husk | Species::Drowned
+        )
+    {
+        zombie_freezing(m, cx);
     }
 }
 /// `AbstractSkeleton.reassessWeaponGoal`'s goal: the bow goal while holding a
@@ -891,41 +1171,11 @@ impl Goal for BowAttack {
     }
 }
 #[cfg(test)]
-mod use_overflow_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_test_world};
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
+#[path = "frostbite_ranged_tests.rs"]
+mod frostbite_ranged_tests;
 
-    #[test]
-    #[ignore = "daily"]
-    fn bow_use_counter_saturates_when_target_hidden() {
-        assert!(
-            with_test_world(&[], |w, types| {
-                let kind = Arc::new(types.types["minecraft:skeleton"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
-                m.extra.using_item = i32::MAX;
-                let mut world = w.clone();
-                world.player = Some(test_player(Vec3::new(2.5, 80.0, 0.5)));
-                m.ai.target = Some(Who::Player);
-                m.ai.seen_cache.push((Who::Player, false));
-                let mut goal = BowAttack::new(1.0, 20, 15.0);
-                let mut fixture = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                goal.tick(
-                    &mut m,
-                    &mut Cx {
-                        w: &world,
-                        level: &mut fixture.level(),
-                        events: &mut events,
-                    },
-                );
-                assert_eq!(m.extra.using_item, i32::MAX);
-            }),
-            "prepared mob resources required"
-        );
-    }
-}
+#[cfg(test)]
+mod use_overflow_tests;
 
 /// BowItem.getPowerForTime
 pub fn bow_power(ticks: i32) -> f32 {
@@ -1014,7 +1264,8 @@ impl Goal for DrownedGoToWater {
     }
     /// `Drowned.DrownedGoToWaterGoal.canUse`.
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !cx.w.daylight || m.fluids.in_water {
+        // `DrownedGoToWaterGoal.canUse`: only in bright daylight, out of water.
+        if !bright_outside(cx.w) || m.fluids.in_water {
             return false;
         }
         let (bx, by, bz) = (
@@ -1226,8 +1477,7 @@ impl Goal for AttackTurtleEgg {
         if !cx.w.can_grief(m.id) {
             return false;
         }
-        if self.base.next_start > 0 {
-            self.base.next_start -= 1;
+        if self.base.cooling_down(m) {
             return false;
         }
         // Most of the level holds no turtle egg: its sections' palettes say
@@ -1359,735 +1609,34 @@ impl Goal for AttackTurtleEgg {
 }
 
 #[cfg(test)]
-mod conversion_tests {
-    use super::*;
-    use crate::{items::ItemStack, mobs::world::with_test_world};
-    use std::sync::Arc;
-
-    /// The mob the game makes of a conversion event (`Game::convert_to` or,
-    /// for a plain spawn, `spawn_mob` plus `apply_setup` without the spawn
-    /// finalization's random gear).
-    fn resolve(event: &MobEvent, types: &crate::mobs::MobTypes) -> Option<Mob> {
-        let new = |kind: &str, at: Vec3, yaw: f32| {
-            Mob::new(2, Arc::new(types.types[kind].clone()), at, yaw)
-        };
-        match event {
-            MobEvent::Convert {
-                from, kind, params, ..
-            } => {
-                let mut m = new(kind, from.position, from.yaw);
-                crate::mobs::conversion::single(from, &mut m, *params);
-                Some(m)
-            }
-            MobEvent::SpawnKind { kind, at, setup } => {
-                let mut m = new(kind, Vec3::new(at[0], at[1], at[2]), setup.yaw);
-                m.persistent = setup.persistent;
-                if setup.baby {
-                    m.extra.age = -24000;
-                }
-                Some(m)
-            }
-            _ => None,
-        }
-    }
-
-    /// `Zombie.drowningTracker` / `Husk`: the last tick of the conversion
-    /// under water turns the mob into `into`; what comes out (None only
-    /// without the extracted vanilla data).
-    fn drown(kind: &str, dress: impl FnOnce(&mut Mob)) -> Option<Mob> {
-        let mut out = None;
-        with_test_world(&[], |w, types| {
-            let mut m = Mob::new(
-                1,
-                Arc::new(types.types[kind].clone()),
-                Vec3::new(0.5, 64.0, 0.5),
-                30.0,
-            );
-            dress(&mut m);
-            m.fluids.eye_in_water = true;
-            m.extra.counter2 = 1;
-            let mut test_level = crate::health::TestLevel::new(0);
-            let level = &mut test_level.level();
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level,
-                events: &mut events,
-            };
-            custom_server_ai_step(&mut m, &mut cx);
-            assert!(m.removed, "the {kind} is discarded");
-            let new = events.iter().find_map(|e| resolve(e, types));
-            out = Some(new.expect("the conversion makes a new mob"));
-        });
-        out
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_drowning_zombie_keeps_its_gear_and_name_tag() {
-        let Some(d) = drown("minecraft:zombie", |m| {
-            m.custom_name = Some("Bob".into());
-            m.name_visible = true;
-            m.persistent = true;
-            m.extra.set_slot_stack(
-                horizon_items::equipment::HEAD,
-                Some(ItemStack::new("minecraft:iron_helmet", 1)),
-            );
-            m.extra
-                .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
-            m.extra.drop_chances = Some(Box::new([2.0; 8]));
-            m.extra.pick_up_loot = true;
-            m.add_effect("minecraft:speed", 600, 1);
-        }) else {
-            return;
-        };
-        assert_eq!(d.species(), Species::Drowned);
-        assert_eq!(d.custom_name.as_deref(), Some("Bob"));
-        assert!(d.name_visible && d.persistent);
-        assert_eq!(d.extra.head_id(), Some("minecraft:iron_helmet"));
-        assert_eq!(
-            d.extra.slot_id(horizon_items::equipment::HEAD),
-            Some("minecraft:iron_helmet")
-        );
-        assert_eq!(
-            d.extra.main_hand_stack().map(|s| &*s.item),
-            Some("minecraft:iron_sword")
-        );
-        assert_eq!(d.extra.drop_chances.as_deref(), Some(&[2.0; 8]));
-        assert!(d.extra.pick_up_loot);
-        assert!(d.has_effect("minecraft:speed"));
-        assert_eq!(d.position, Vec3::new(0.5, 64.0, 0.5));
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_husk_turns_into_a_zombie_with_its_flags() {
-        let Some(z) = drown("minecraft:husk", |m| {
-            m.custom_name = Some("Dusty".into());
-            m.no_ai = false;
-            m.silent = true;
-            m.extra.age = i32::MIN / 2;
-            m.extra.set_slot_stack(
-                horizon_items::equipment::FEET,
-                Some(ItemStack::new("minecraft:golden_boots", 1)),
-            );
-            m.extra.left_handed = true;
-        }) else {
-            return;
-        };
-        assert_eq!(z.species(), Species::Zombie);
-        assert_eq!(z.custom_name.as_deref(), Some("Dusty"));
-        assert!(z.silent && z.is_baby() && z.extra.left_handed);
-        assert_eq!(
-            z.extra.slot_id(horizon_items::equipment::FEET),
-            Some("minecraft:golden_boots")
-        );
-    }
-}
+mod conversion_tests;
 
 #[cfg(test)]
-mod trident_tests {
-    use super::ranged_attack_uncertainty;
-
-    /// `RangedAttackMob.rangedAttackUncertainty` is 14 minus four per
-    /// difficulty step, so a drowned's trident spread shrinks from 14 on
-    /// peaceful to 2 on hard. Horizon used to hard-code the normal value.
-    #[test]
-    fn the_trident_spread_follows_the_difficulty() {
-        assert_eq!(ranged_attack_uncertainty(0), 14.0, "peaceful");
-        assert_eq!(ranged_attack_uncertainty(1), 10.0, "easy");
-        assert_eq!(ranged_attack_uncertainty(2), 6.0, "normal");
-        assert_eq!(ranged_attack_uncertainty(3), 2.0, "hard");
-    }
-}
+mod trident_tests;
 
 #[cfg(test)]
-mod creative_target_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_test_world};
-    use std::sync::Arc;
-
-    /// #6790: an angry zombified piglin lets go of a player in creative mode
-    /// (`TargetGoal.canContinueToUse` / `TargetingConditions` skip invulnerable
-    /// players).
-    #[test]
-    #[ignore = "daily"]
-    fn an_angry_zombified_piglin_drops_a_creative_player() {
-        assert!(
-            with_test_world(&[], |w, types| {
-                let mut w = w.clone();
-                let mut player = test_player(Vec3::new(3.5, 64.0, 0.5));
-                player.creative = true;
-                w.player = Some(player);
-                let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ai.target = Some(Who::Player);
-                m.extra.anger = 300;
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                for _ in 0..40 {
-                    let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
-                }
-                assert_eq!(m.ai.target, None, "anger {}", m.extra.anger);
-            }),
-            "vanilla data is missing"
-        );
-    }
-}
+mod creative_target_tests;
 
 #[cfg(test)]
-mod go_to_water_tests {
-    use super::*;
-    use crate::mobs::world::with_built_test_world;
-    use std::sync::Arc;
-
-    /// `DrownedGoToWaterGoal.getWaterPos` takes only `Blocks.WATER` blocks:
-    /// an area of kelp (which holds water too) gives it nowhere to go.
-    #[test]
-    #[ignore = "daily"]
-    fn a_drowned_goes_to_water_blocks_not_kelp() {
-        for (block, expect) in [("minecraft:kelp", false), ("minecraft:water", true)] {
-            let build =
-                |world: &mut crate::world::World,
-                 registry: &horizon_world::registry::BlockRegistry| {
-                    for cx in -2..2 {
-                        for cz in -2..2 {
-                            world
-                                .chunks
-                                .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                        }
-                    }
-                    let state = registry.default_state(block).unwrap();
-                    for x in -12..12 {
-                        for z in -12..12 {
-                            for y in 58..=66 {
-                                world.set(x, y, z, state).unwrap();
-                            }
-                        }
-                    }
-                    let stone = registry.default_state("minecraft:stone").unwrap();
-                    world.set(0, 63, 0, stone).unwrap();
-                };
-            let ran = with_built_test_world(&[], build, |w, types| {
-                let mut kind = types.types["minecraft:drowned"].clone();
-                kind.species = Species::Drowned;
-                let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                assert!(w.fluid(3, 64, 3) == crate::blocks::Fluid::Water, "{block}");
-                let mut goal = DrownedGoToWater::default();
-                let mut events = Vec::new();
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                let mut cx = Cx {
-                    w,
-                    level,
-                    events: &mut events,
-                };
-                assert_eq!(goal.can_use(&mut m, &mut cx), expect, "{block}");
-            });
-            assert!(ran, "vanilla data is missing");
-        }
-    }
-}
+mod go_to_water_tests;
 
 #[cfg(test)]
-mod move_through_village_tests {
-    use super::*;
-    use crate::mobs::Seen;
-    use crate::mobs::sensor_scan_tests::kind;
-    use crate::mobs::world::with_built_test_world;
-    use horizon_core::random::RandomSource;
-    use std::sync::Arc;
-
-    /// A village bell at (5, 1, 5), and its villager meeting there.
-    fn village(world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry) {
-        for cx in -1..=1 {
-            for cz in -1..=1 {
-                world
-                    .chunks
-                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-            }
-        }
-        let bell = registry.default_state("minecraft:bell").unwrap();
-        world.set(5, 1, 5, bell).unwrap();
-    }
-
-    fn villager_of_the_bell() -> Seen {
-        let mut kind = (*kind()).clone();
-        kind.species = Species::Villager;
-        let mut seen = Mob::new(2, Arc::new(kind), Vec3::new(5.5, 1.0, 5.5), 0.0)
-            .seen(None, &crate::items::Items::empty());
-        seen.meeting = Some([5, 1, 5]);
-        seen
-    }
-
-    /// `MoveThroughVillageGoal.canUse` refuses at night-only while
-    /// `Level.isBrightOutside`: by overworld day it refuses at once and
-    /// draws nothing, but in a fixed-time dimension it is never bright
-    /// outside, so the goal goes on to its village search — drawing its
-    /// random positions — even under a bright sky.
-    #[test]
-    #[ignore = "daily"]
-    fn a_night_only_village_walk_is_not_refused_by_an_end_day() {
-        let mut outcomes = Vec::new();
-        if !with_built_test_world(&[villager_of_the_bell()], village, |w, types| {
-            for end in [false, true] {
-                let mut world = w.clone();
-                if end {
-                    world.dimension_type =
-                        horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
-                            .unwrap();
-                }
-                let kind = Arc::new(types.types["minecraft:zombie"].clone());
-                let mut zombie = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
-                let mut expected = zombie.random.clone();
-                let mut goal = MoveThroughVillage::new(1.0, true, 4, |m| m.extra.can_break_doors);
-                let mut level = crate::health::TestLevel::new(0);
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &world,
-                    level: &mut level.level(),
-                    events: &mut events,
-                };
-                let used = goal.can_use(&mut zombie, &mut cx);
-                outcomes.push((used, zombie.random.next_long() != expected.next_long()));
-            }
-        }) {
-            return;
-        }
-        assert_eq!(
-            outcomes[0],
-            (false, false),
-            "overworld day refuses before any draw"
-        );
-        assert!(
-            outcomes[1].1,
-            "the End goes on to the village search and draws: {outcomes:?}"
-        );
-    }
-}
+mod move_through_village_tests;
 
 #[cfg(test)]
-mod turtle_egg_tests {
-    use super::*;
-    use crate::mobs::world::with_built_test_world;
-    use std::sync::Arc;
-
-    /// The pitch of the `entity.turtle.egg_break` sound the goal plays on the
-    /// tick it breaks the egg, and the level random's next draw afterwards,
-    /// with the level random seeded `level_seed`. `None` without the extracted
-    /// data.
-    fn break_tick(level_seed: i64) -> Option<(f32, f32)> {
-        let build = |world: &mut crate::world::World,
-                     registry: &horizon_world::registry::BlockRegistry| {
-            world
-                .chunks
-                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-            let egg = registry.default_state("minecraft:turtle_egg").unwrap();
-            world.set(0, 63, 0, egg).unwrap();
-        };
-        let mut out = None;
-        let ran = with_built_test_world(&[], build, |w, types| {
-            let kind = Arc::new(types.types["minecraft:zombie"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            let mut goal = AttackTurtleEgg::default();
-            goal.base.block = [0, 63, 0];
-            goal.base.reached = true;
-            // Past `RemoveBlockGoal`'s sixty ticks: the egg goes this tick.
-            goal.since_reached = 61;
-            let mut lr = crate::health::TestLevel::new(level_seed);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level: &mut lr.level(),
-                events: &mut events,
-            };
-            goal.tick(&mut m, &mut cx);
-            out = events
-                .iter()
-                .find_map(|e| match e {
-                    MobEvent::Sound("entity.turtle.egg_break", _, volume, pitch) => {
-                        assert_eq!(*volume, 0.7);
-                        Some(*pitch)
-                    }
-                    _ => None,
-                })
-                .map(|pitch| (pitch, lr.random().next_float()));
-        });
-        ran.then_some(out).flatten()
-    }
-
-    /// `Zombie.ZombieAttackTurtleEggGoal.playBreakSound`:
-    /// `0.9F + level.getRandom().nextFloat() * 0.2F`. One draw of the level's
-    /// random, not the mob's, so the pitch varies with the level seed over
-    /// 0.9-1.1 rather than a fixed 1.0.
-    #[test]
-    #[ignore = "daily"]
-    fn the_egg_break_pitch_draws_from_the_level_random() {
-        // java.util.Random(seed)'s first nextFloat, from an independent
-        // implementation: 0.7306990027427673 for 7, 0.0978928804397583 for
-        // 4096, so the pitches are 0.9 + f * 0.2 in f32.
-        let Some((pitch, next)) = break_tick(7) else {
-            return;
-        };
-        assert_eq!(pitch, 1.046_139_7);
-        // Exactly one draw: the seed's second float is what comes next.
-        assert_eq!(next, 0.638_537_65);
-        assert_eq!(break_tick(4096), Some((0.919_578_55, 0.875_477_85)));
-    }
-}
+mod turtle_egg_tests;
 
 #[cfg(test)]
-mod wither_arrow_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_test_world};
-    use std::sync::Arc;
-
-    fn mob(species: Species) -> Mob {
-        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
-        kind.species = species;
-        Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
-    }
-    fn arrow() -> Projectile {
-        Projectile::new(
-            ProjectileKind::Arrow {
-                base_damage: 2.0,
-                critical: false,
-                effect: None,
-            },
-            Vec3::ZERO,
-            None,
-        )
-    }
-
-    /// `WitherSkeleton.getArrow`: `super.getArrow(...)` then
-    /// `igniteForSeconds(100)` on the arrow it returns — 2000 fire ticks —
-    /// where a plain skeleton's arrow is not burning at all.
-    #[test]
-    fn only_a_wither_skeletons_arrow_comes_out_burning() {
-        for (species, fire_ticks) in [(Species::WitherSkeleton, 2000), (Species::Skeleton, 0)] {
-            let m = mob(species);
-            let mut p = arrow();
-            ignite_for_wither_skeleton(&m, &mut p);
-            let a = p.arrow.as_ref().expect("an arrow");
-            assert_eq!(a.fire_ticks, fire_ticks, "{species:?}");
-            assert_eq!(a.on_fire(), fire_ticks > 0, "{species:?}");
-        }
-        // `igniteForTicks` keeps the longer burn: a Flame arrow already alight
-        // for 4000 ticks is not shortened to the wither skeleton's 2000.
-        let m = mob(Species::WitherSkeleton);
-        let mut p = arrow();
-        if let Some(a) = p.arrow.as_mut() {
-            a.ignite_for_seconds(200.0);
-        }
-        ignite_for_wither_skeleton(&m, &mut p);
-        assert_eq!(p.arrow.as_ref().unwrap().fire_ticks, 4000);
-    }
-
-    /// The same rule through the shooting path: `perform_ranged_attack` hands
-    /// the arrow to `ignite_for_wither_skeleton` before it flies.
-    #[test]
-    #[ignore = "daily"]
-    fn a_wither_skeletons_shot_leaves_with_the_ignite() {
-        let ran = with_test_world(&[], |w, types| {
-            let mut w = w.clone();
-            // A player four blocks away: the aim needs a visible target.
-            w.player = Some(test_player(Vec3::new(0.5, 64.0, 4.5)));
-            for (name, fire_ticks) in [
-                ("minecraft:wither_skeleton", 2000),
-                ("minecraft:skeleton", 0),
-            ] {
-                let kind = Arc::new(types.types[name].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                let mut events = Vec::new();
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                let mut cx = Cx {
-                    w: &w,
-                    level,
-                    events: &mut events,
-                };
-                perform_ranged_attack(&mut m, Who::Player, &mut cx, 1.0);
-                let arrow = events
-                    .iter()
-                    .find_map(|e| match e {
-                        MobEvent::Projectile(p) | MobEvent::BowShot { arrow: p, .. } => {
-                            p.arrow.as_ref()
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("{name} shot nothing"));
-                assert_eq!(arrow.fire_ticks, fire_ticks, "{name}");
-            }
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-
-    /// #9808: a zombified piglin angry at another mob (a skeleton's arrow
-    /// hit it) is not angry at the player (`NeutralMob.isAngryAt`).
-    #[test]
-    #[ignore = "daily"]
-    fn a_piglin_angry_at_a_mob_does_not_target_the_player() {
-        assert!(
-            with_test_world(&[], |w, types| {
-                let mut w = w.clone();
-                w.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
-                let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.extra.anger = 300;
-                m.extra.angry_at = Some(Who::Mob(99));
-                let mut test_level = crate::health::TestLevel::new(0);
-                let level = &mut test_level.level();
-                for _ in 0..40 {
-                    let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
-                    assert_ne!(m.ai.target, Some(Who::Player));
-                }
-                // Fresh piglin, angry at the player: it does take the player.
-                let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.extra.anger = 300;
-                m.extra.angry_at = Some(Who::Player);
-                let mut hit = false;
-                for _ in 0..60 {
-                    let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
-                    hit |= m.ai.target == Some(Who::Player);
-                }
-                assert!(hit, "angry at the player targets the player");
-            }),
-            "vanilla data is missing"
-        );
-    }
-}
+mod wither_arrow_tests;
 
 #[cfg(test)]
-mod trident_continue_tests {
-    use super::*;
-    use crate::mobs::world::{test_player, with_test_world};
-    use std::sync::Arc;
-
-    /// `DrownedTridentAttackGoal` overrides `canUse` with the trident test and
-    /// inherits `RangedAttackGoal.canContinueToUse`, which calls `canUse()`
-    /// again. Losing the trident mid-attack must therefore stop the goal;
-    /// Horizon's continue asked only the base ranged goal.
-    #[test]
-    #[ignore = "daily"]
-    fn a_drowned_that_loses_its_trident_stops_the_trident_attack() {
-        let mut outcomes = None;
-        let ran = with_test_world(&[], |w, types| {
-            let kind = Arc::new(types.types["minecraft:drowned"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.extra.set_main_hand(Some("minecraft:trident".into()));
-            m.ai.target = Some(Who::Player);
-            let mut world = w.clone();
-            world.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
-            m.ai.goals.add(
-                2,
-                DrownedTridentAttack(crate::mobs::witch::RangedAttack::new(
-                    1.0,
-                    40,
-                    40,
-                    10.0,
-                    drowned_throw,
-                )),
-            );
-            let mut fixture = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w: &world,
-                level: &mut fixture.level(),
-                events: &mut events,
-            };
-            let mut goals = std::mem::take(&mut m.ai.goals);
-            goals.tick(&mut m, &mut cx);
-            let started = goals.is_running("DrownedTridentAttackGoal");
-            // No path left to follow: only the trident used to keep it going.
-            m.nav_stop();
-            m.extra.set_main_hand(None);
-            goals.tick(&mut m, &mut cx);
-            outcomes = Some((started, goals.is_running("DrownedTridentAttackGoal")));
-            m.ai.goals = goals;
-        });
-        if !ran {
-            return;
-        }
-        assert_eq!(
-            outcomes,
-            Some((true, false)),
-            "a trident attack starts for a drowned holding one and stops when it is gone"
-        );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn drowned_and_husk_conversion_starts_at_301_ticks_and_converts_on_tick_301() {
-        let ran = with_test_world(&[], |w, types| {
-            let kind = Arc::new(types.types["minecraft:zombie"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.fluids.eye_in_water = true;
-            m.extra.counter = 599;
-
-            let mut lr = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level: &mut lr.level(),
-                events: &mut events,
-            };
-
-            // Tick 600 of being in water starts conversion with counter2 = 301.
-            custom_server_ai_step(&mut m, &mut cx);
-            assert_eq!(m.extra.counter, 600);
-            assert_eq!(m.extra.counter2, 301);
-
-            // Conversion ticks down across 300 ticks without firing.
-            for i in (2..=301).rev() {
-                assert_eq!(m.extra.counter2, i);
-                cx.events.clear();
-                custom_server_ai_step(&mut m, &mut cx);
-                assert!(cx.events.is_empty(), "tick {i} should not convert yet");
-            }
-            assert_eq!(m.extra.counter2, 1);
-
-            // On the 301st tick of conversion, counter2 reaches 0 and converts.
-            cx.events.clear();
-            custom_server_ai_step(&mut m, &mut cx);
-            assert_eq!(m.extra.counter2, 0);
-            assert!(
-                cx.events
-                    .iter()
-                    .any(|e| matches!(e, MobEvent::Convert { .. })),
-                "conversion should trigger on tick 301"
-            );
-        });
-        assert!(ran, "vanilla data is missing");
-    }
-}
+mod trident_continue_tests;
 
 #[cfg(test)]
-mod turtle_egg_target_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    /// Refuses mob 1 the block at (2, 64, 0).
-    struct Keep;
-    impl crate::mobs::MobHooks for Keep {
-        fn enderman_anger_suppressed(&self, _: u32, _: &crate::mobs::PlayerView) -> bool {
-            false
-        }
-        fn can_grief(&self, _: u32, rule: bool) -> bool {
-            rule
-        }
-        fn grief_hooked(&self) -> bool {
-            false
-        }
-        fn living_visibility(&self, _: &crate::mobs::PlayerView, _: u32, v: f64) -> f64 {
-            v
-        }
-        fn can_entity_destroy(&self, mob: u32, pos: [i32; 3], vanilla: bool) -> bool {
-            vanilla && !(mob == 1 && pos == [2, 64, 0])
-        }
-    }
-
-    /// `RemoveBlockGoal.isValidTarget` asks the egg's `canEntityDestroy` for
-    /// the zombie: refused, the egg at (2, 64, 0) is no target; the one at
-    /// (4, 64, 0), and the same egg for another zombie, still are.
-    #[test]
-    #[ignore = "daily"]
-    fn a_refused_turtle_egg_is_no_target() {
-        let build = |world: &mut crate::world::World,
-                     registry: &horizon_world::registry::BlockRegistry| {
-            world
-                .chunks
-                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
-            let egg = registry.default_state("minecraft:turtle_egg").unwrap();
-            world.set(2, 64, 0, egg).unwrap();
-            world.set(4, 64, 0, egg).unwrap();
-        };
-        assert!(crate::mobs::world::with_built_test_world(
-            &[],
-            build,
-            |world, _| {
-                let mut world = world.clone();
-                assert!(turtle_egg_target(&world, 1, [2, 64, 0]));
-                world.mob_hooks = Some(&Keep);
-                assert!(!turtle_egg_target(&world, 1, [2, 64, 0]));
-                assert!(turtle_egg_target(&world, 2, [2, 64, 0]));
-                assert!(turtle_egg_target(&world, 1, [4, 64, 0]));
-            }
-        ));
-    }
-}
+mod turtle_egg_target_tests;
 
 #[cfg(test)]
-mod baby_turtle_target_tests {
-    use super::*;
-    use crate::mobs::goals::Cx;
-    use crate::mobs::world::with_test_world;
-    use std::sync::Arc;
+mod baby_turtle_target_tests;
 
-    /// Whether a freshly registered `species` takes a baby turtle three blocks
-    /// away as its target within 200 target-selector ticks, the turtle in or out
-    /// of water. `None` without the extracted mob data.
-    fn hunts(species: &str, in_water: bool) -> Option<bool> {
-        let mut kinds = None;
-        if !with_test_world(&[], |_, types| {
-            kinds = Some((
-                Arc::new(types.types[species].clone()),
-                Arc::new(types.types["minecraft:turtle"].clone()),
-            ));
-        }) {
-            return None;
-        }
-        let (kind, turtle) = kinds?;
-        let mut turtle = Mob::new(2, turtle, Vec3::new(3.5, 64.0, 0.5), 0.0);
-        turtle.extra.age = -24000;
-        turtle.fluids.in_water = in_water;
-        let seen = [turtle.seen(None, &crate::items::Items::empty())];
-        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-        register(&mut m);
-        let mut out = None;
-        with_test_world(&seen, |w, _| {
-            let mut targets = std::mem::take(&mut m.ai.targets);
-            let mut level = crate::health::TestLevel::new(0);
-            let mut events = Vec::new();
-            let mut cx = Cx {
-                w,
-                level: &mut level.level(),
-                events: &mut events,
-            };
-            // `NearestAttackableTargetGoal`'s random interval of 10: tick until
-            // the goal has had many turns.
-            for _ in 0..200 {
-                targets.tick(&mut m, &mut cx);
-                if m.ai.target == Some(Who::Mob(2)) {
-                    break;
-                }
-            }
-            out = Some(m.ai.target == Some(Who::Mob(2)));
-        });
-        out
-    }
-
-    /// `Zombie.addBehaviourGoals`, `Drowned.addBehaviourGoals` and
-    /// `AbstractSkeleton.registerGoals` target turtles through
-    /// `Turtle.BABY_ON_LAND_SELECTOR` (`isBaby() && !isInWater()`): a hatchling
-    /// on the beach is hunted, one that reached the water is not.
-    #[test]
-    #[ignore = "daily"]
-    fn undead_hunt_baby_turtles_on_land_only() {
-        for species in [
-            "minecraft:zombie",
-            "minecraft:drowned",
-            "minecraft:skeleton",
-        ] {
-            let (Some(land), Some(water)) = (hunts(species, false), hunts(species, true)) else {
-                eprintln!("skipped: no extracted mob data");
-                return;
-            };
-            assert!(land, "{species} hunts a baby turtle on land");
-            assert!(!water, "{species} leaves a swimming baby turtle alone");
-        }
-    }
-}
+#[cfg(test)]
+mod drowned_target_tests;

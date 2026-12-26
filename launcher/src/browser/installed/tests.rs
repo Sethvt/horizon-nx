@@ -66,6 +66,7 @@ fn project(id: &str, kind: Kind) -> Project {
         kind,
         game_versions: vec![GAME.into()],
         loaders: vec!["minecraft".into()],
+        built_for: None,
         blocked: None,
     }
 }
@@ -100,6 +101,8 @@ impl Fake {
             files: vec![file],
             required: needs.iter().map(|s| s.to_string()).collect(),
             optional: Vec::new(),
+            dependencies: Vec::new(),
+            pinned: Vec::new(),
             blocked: None,
         };
         let mut served = body.to_vec();
@@ -142,6 +145,30 @@ fn manifest_save_does_not_write_through_predictable_part_names() {
 
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
 
+/// A recorded version whose file was deleted is installed again instead of
+/// being reported as already there.
+#[test]
+fn a_missing_file_is_installed_again_at_the_same_version() {
+    let home = home("missing-file");
+    let mut fake = Fake::default();
+    fake.add(project("pack", Kind::ResourcePack));
+    fake.release("pack", "1", &[], b"pack body", false);
+    let pack = fake.project("pack").unwrap();
+    let done = install(&fake, &pack, false, &home, NONE).unwrap();
+    let file = home.join(&done[0].file);
+    assert!(file.is_file());
+    fs::remove_file(&file).unwrap();
+    let again = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert!(file.is_file(), "the deleted file comes back");
+    assert_eq!(again[0].version, done[0].version);
+    // Still there: the second call keeps the file as it is.
+    fs::write(&file, b"the player's own bytes").unwrap();
+    let kept = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert_eq!(kept[0].file, done[0].file);
+    assert_eq!(fs::read(&file).unwrap(), b"the player's own bytes");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn installs_with_dependencies_then_updates_and_removes() {
     let home = home("cycle");
@@ -166,10 +193,11 @@ fn installs_with_dependencies_then_updates_and_removes() {
     );
     assert_eq!(Installed::load(&home).unwrap().entries.len(), 2);
 
-    // Installing again with nothing new downloads nothing.
+    // A dependency whose file went missing is fetched again; one still there
+    // is left alone (checked by the test above).
     fs::remove_file(home.join("resourcepacks/base-1.zip")).unwrap();
     install(&fake, &addon, false, &home, NONE).unwrap();
-    assert!(!home.join("resourcepacks/base-1.zip").exists());
+    assert!(home.join("resourcepacks/base-1.zip").is_file());
 
     // An update replaces the old file.
     fake.release("addon", "2", &["base"], b"addon pack v2", false);
@@ -178,7 +206,10 @@ fn installs_with_dependencies_then_updates_and_removes() {
         .lookup("addon")
         .cloned()
         .unwrap();
-    assert_eq!(update_for(&fake, &entry).unwrap().unwrap().number, "2");
+    assert_eq!(
+        update_for(&fake, &home, &entry).unwrap().unwrap().number,
+        "2"
+    );
     install(&fake, &addon, false, &home, NONE).unwrap();
     assert!(!home.join("resourcepacks/addon-1.zip").exists());
     assert_eq!(
@@ -191,7 +222,7 @@ fn installs_with_dependencies_then_updates_and_removes() {
         .cloned()
         .unwrap();
     assert_eq!(entry.number, "2");
-    assert!(update_for(&fake, &entry).unwrap().is_none());
+    assert!(update_for(&fake, &home, &entry).unwrap().is_none());
 
     let removed = remove(&home, "addon").unwrap();
     assert_eq!(removed.project, "addon");
@@ -824,11 +855,48 @@ fn data_packs_go_into_a_world_when_something_in_them_runs() {
     fake.release("bad", "1", &[], &runs, true);
     let bad = fake.project("bad").unwrap();
     assert!(install_datapack(&fake, &bad, false, &world, off).is_err());
+    // A combined version (mod jar primary, data-pack zip beside it)
+    // installs the zip, not the jar.
+    let mut combined = project("combined", Kind::Mod);
+    combined.loaders = vec!["datapack".into(), "fabric".into()];
+    fake.add(combined);
+    fake.release("combined", "1", &[], &runs, false);
+    let jar_url = "https://cdn.modrinth.com/data/combined/versions/1/combined-1.jar";
+    let jar_bytes = b"jar-bytes".to_vec();
+    fake.bytes
+        .lock()
+        .unwrap()
+        .insert(jar_url.into(), jar_bytes.clone());
+    {
+        use sha2::Digest;
+        let mut versions = fake.versions.lock().unwrap();
+        let files = &mut versions.get_mut("combined").unwrap()[0].files;
+        files[0].primary = false;
+        files.push(FileRef {
+            url: jar_url.into(),
+            name: "combined-1.jar".into(),
+            size: jar_bytes.len() as u64,
+            sha512: Some(
+                sha2::Sha512::digest(&jar_bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ),
+            sha256: None,
+            sha1: None,
+            primary: true,
+        });
+    }
+    let combined = fake.project("combined").unwrap();
+    let done = install_datapack(&fake, &combined, false, &world, off).unwrap();
+    assert_eq!(done.pack.file, "combined-1.zip");
+    assert!(world.join("datapacks/combined-1.zip").is_file());
+    assert!(!world.join("datapacks/combined-1.jar").exists());
     let names: Vec<String> = fs::read_dir(world.join("datapacks"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.len(), 5, "{names:?}");
     fs::remove_dir_all(world.parent().unwrap().parent().unwrap()).unwrap();
 }
 
@@ -956,6 +1024,58 @@ fn moves_never_replace_what_arrived_late() {
     fs::remove_dir_all(&to_dir).unwrap();
     transaction::move_new(&from_dir, &to_dir).unwrap();
     assert_eq!(fs::read(to_dir.join("sub/file")).unwrap(), b"payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_move_cleans_up_destination_when_source_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro = dir.path().join("readonly");
+    let dst = dir.path().join("writable");
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let file_from = ro.join("file.txt");
+    let file_to = dst.join("file.txt");
+    fs::write(&file_from, b"keep").unwrap();
+
+    let dir_from = ro.join("folder");
+    let dir_to = dst.join("folder");
+    fs::create_dir_all(dir_from.join("sub")).unwrap();
+    fs::write(dir_from.join("sub/data"), b"nested").unwrap();
+
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("probe"), "").is_ok() {
+        eprintln!("skipped: permissions don't stop this user (root?)");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let file_err = transaction::claim_move(&file_from, &file_to);
+    let dir_err = transaction::claim_move(&dir_from, &dir_to);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        file_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !file_to.exists(),
+        "failed claim_move must not leave destination file"
+    );
+    assert_eq!(fs::read(&file_from).unwrap(), b"keep");
+
+    assert_eq!(
+        dir_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !dir_to.exists(),
+        "failed claim_move must not leave destination dir"
+    );
+    assert_eq!(fs::read(dir_from.join("sub/data")).unwrap(), b"nested");
 }
 
 #[test]
@@ -1126,4 +1246,335 @@ fn tampered_or_oversized_journal_is_refused_without_touching_outside_files() {
         fs::read(home.join("resourcepacks/pack-1.zip")).unwrap(),
         b"existing"
     );
+}
+
+#[test]
+fn computes_required_by_and_missing_deps_including_disabled_mods() {
+    let mods = vec![
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["core".into(), "core-slug".into()],
+            title: "Core".into(),
+            active: true,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["disabled_lib".into()],
+            title: "Disabled Lib".into(),
+            active: false,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["app".into()],
+            title: "App".into(),
+            active: true,
+            requires: vec!["core".into(), "disabled_lib".into(), "absent_lib".into()],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["plugin".into()],
+            title: "Plugin".into(),
+            active: true,
+            requires: vec!["core-slug".into()],
+        },
+    ];
+    let statuses = compute_dependency_status(&mods, &|source, id| {
+        (source == SourceId::Horizon && id == "absent_lib").then(|| "Absent Lib".into())
+    });
+    assert_eq!(statuses[0].required_by, ["App", "Plugin"]);
+    assert!(statuses[0].missing_deps.is_empty());
+    assert_eq!(statuses[1].required_by, ["App"]);
+    assert!(statuses[1].missing_deps.is_empty());
+    assert!(statuses[2].required_by.is_empty());
+    assert_eq!(statuses[2].missing_deps, ["Absent Lib", "Disabled Lib"]);
+    assert!(statuses[3].required_by.is_empty());
+    assert!(statuses[3].missing_deps.is_empty());
+}
+
+#[test]
+fn compute_dependency_status_scopes_ids_by_source() {
+    let mods = vec![
+        InstalledModDeps {
+            source: SourceId::Modrinth,
+            ids: vec!["mr-zoom".into(), "zoom".into()],
+            title: "Modrinth Zoom".into(),
+            active: true,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["zoom".into()],
+            title: "Horizon Zoom".into(),
+            active: false,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["app".into()],
+            title: "Horizon App".into(),
+            active: true,
+            requires: vec!["zoom".into()],
+        },
+    ];
+    let statuses = compute_dependency_status(&mods, &|_, _| None);
+    assert!(statuses[0].required_by.is_empty());
+    assert_eq!(statuses[1].required_by, ["Horizon App"]);
+    assert_eq!(statuses[2].missing_deps, ["Horizon Zoom"]);
+}
+
+#[test]
+fn removing_last_jar_owner_deletes_cached_jar_while_shared_owner_keeps_it() {
+    use horizon_platform::mod_package::{manifest::JarRef, Package};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join("horizon-mods")).unwrap();
+    let cache = home.join("jars");
+    fs::create_dir_all(&cache).unwrap();
+
+    let shared = JarRef::new("shared_orig".into(), "1.0".into(), "a".repeat(128)).unwrap();
+    let only_alpha = JarRef::new("alpha_orig".into(), "1.0".into(), "b".repeat(128)).unwrap();
+    let unrelated = JarRef::new("other_orig".into(), "1.0".into(), "c".repeat(128)).unwrap();
+    for jar in [&shared, &only_alpha, &unrelated] {
+        fs::write(jar.cache_path(&cache), b"cached-jar").unwrap();
+    }
+
+    let write_mod = |id: &str, jars: &[&JarRef]| {
+        let mut manifest = format!(
+            "id = '{id}'\nname = '{id}'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n"
+        );
+        for jar in jars {
+            manifest.push_str(&format!(
+                "[[jar]]\nid = '{}'\nversion = '{}'\nsha512 = '{}'\n",
+                jar.id(),
+                jar.version(),
+                jar.sha512()
+            ));
+        }
+        let bytes = Package::write_files(&manifest, &[]).unwrap();
+        fs::write(home.join(format!("horizon-mods/{id}.hmod")), bytes).unwrap();
+    };
+    write_mod("alpha", &[&shared, &only_alpha]);
+    write_mod("beta", &[&shared]);
+
+    let entry = |id: &str| Entry {
+        source: SourceId::Horizon,
+        project: id.into(),
+        slug: id.into(),
+        title: id.into(),
+        kind: Kind::Mod,
+        version: "1.0.0".into(),
+        number: "1.0.0".into(),
+        file: format!("horizon-mods/{id}.hmod"),
+        checksum: String::new(),
+        page: String::new(),
+        dependency: false,
+        verdict: None,
+        skipped: Vec::new(),
+        namespaces: Vec::new(),
+        required_deps: Vec::new(),
+        pinned_deps: Default::default(),
+    };
+    Installed {
+        entries: vec![entry("alpha"), entry("beta")],
+    }
+    .save(home)
+    .unwrap();
+
+    remove(home, "alpha").unwrap();
+    assert!(
+        !only_alpha.cache_path(&cache).exists(),
+        "jar owned only by removed mod must be deleted"
+    );
+    assert!(
+        shared.cache_path(&cache).exists(),
+        "jar still listed by beta must be kept"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must not be touched"
+    );
+
+    remove(home, "beta").unwrap();
+    assert!(
+        !shared.cache_path(&cache).exists(),
+        "jar must be deleted once its last owner is removed"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must still be untouched"
+    );
+}
+
+#[test]
+fn publish_batch_rolls_back_all_files_and_settings_on_mid_batch_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mods_dir = home.join("horizon-mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+
+    // Existing working set: core v1 installed and enabled.
+    let core_path = mods_dir.join("core.hmod");
+    fs::write(&core_path, b"core-v1").unwrap();
+    super::super::java::set_enabled(home, "core", true).unwrap();
+    let entry = |id: &str, ver: &str| Entry {
+        source: SourceId::Horizon,
+        project: id.into(),
+        slug: id.into(),
+        title: id.into(),
+        kind: Kind::Mod,
+        version: ver.into(),
+        number: ver.into(),
+        file: format!("horizon-mods/{id}.hmod"),
+        checksum: String::new(),
+        page: String::new(),
+        dependency: false,
+        verdict: None,
+        skipped: Vec::new(),
+        namespaces: Vec::new(),
+        required_deps: Vec::new(),
+        pinned_deps: Default::default(),
+    };
+    let initial = Installed {
+        entries: vec![entry("core", "1.0.0")],
+    };
+    initial.save(home).unwrap();
+
+    // Stage an update to core (v2) together with a new mod app (v1), and inject a
+    // fault when placing the second file (after core v1 has already been replaced).
+    let stage = staging(home).unwrap();
+    let staged_core = stage.path().join("core-v2.hmod");
+    let staged_app = stage.path().join("app-v1.hmod");
+    fs::write(&staged_core, b"core-v2").unwrap();
+    fs::write(&staged_app, b"app-v1").unwrap();
+
+    let next = Installed {
+        entries: vec![entry("core", "2.0.0"), entry("app", "1.0.0")],
+    };
+    let settings =
+        super::super::java::settings_many(home, &[("core", true), ("app", true)]).unwrap();
+    transaction::FAULT.set(Some("replace-second"));
+    let err = next
+        .publish_batch(
+            home,
+            &[
+                FileChange {
+                    old: Some("horizon-mods/core.hmod"),
+                    new: Some(("horizon-mods/core.hmod", &staged_core)),
+                    directory: false,
+                },
+                FileChange {
+                    old: None,
+                    new: Some(("horizon-mods/app.hmod", &staged_app)),
+                    directory: false,
+                },
+            ],
+            Some(settings),
+        )
+        .unwrap_err();
+    assert!(err.contains("Could not update"), "{err}");
+
+    // Previous working set must be completely intact after rollback.
+    assert_eq!(fs::read(&core_path).unwrap(), b"core-v1");
+    assert!(!mods_dir.join("app.hmod").exists());
+    assert!(super::super::java::is_enabled(home, "core"));
+    assert!(!super::super::java::is_enabled(home, "app"));
+    let loaded = Installed::load(home).unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    assert_eq!(loaded.entries[0].project, "core");
+    assert_eq!(loaded.entries[0].version, "1.0.0");
+}
+
+#[test]
+fn publish_batch_lets_a_later_change_take_the_place_an_earlier_one_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join("resourcepacks")).unwrap();
+    fs::write(home.join("resourcepacks/shared.zip"), b"a-v1").unwrap();
+    let stage = staging(home).unwrap();
+    let (a, b) = (stage.path().join("a"), stage.path().join("b"));
+    fs::write(&a, b"a-v2").unwrap();
+    fs::write(&b, b"b-v1").unwrap();
+    let change = |old, new, source| FileChange {
+        old,
+        new: Some((new, source)),
+        directory: false,
+    };
+    Installed::default()
+        .publish_batch(
+            home,
+            &[
+                change(
+                    Some("resourcepacks/shared.zip"),
+                    "resourcepacks/a-new.zip",
+                    &a,
+                ),
+                change(None, "resourcepacks/shared.zip", &b),
+            ],
+            None,
+        )
+        .unwrap();
+    let read = |f: &str| fs::read(home.join("resourcepacks").join(f)).unwrap();
+    assert_eq!(read("a-new.zip"), b"a-v2");
+    assert_eq!(read("shared.zip"), b"b-v1");
+}
+
+/// The launcher opens a saved listing with the system, so only an https page of the mod's own
+/// source counts, by its plain address: not a file, another scheme, a look-alike host, another
+/// part of the site, or one with a query or fragment.
+#[test]
+fn a_listing_is_a_page_of_its_own_source() {
+    let listing = |source: &str, page: &str| {
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "source": source, "project": "a", "slug": "a", "title": "A", "kind": "mod",
+            "version": "1", "number": "1", "file": "mods/a.jar", "checksum": "", "page": page,
+        }))
+        .unwrap();
+        entry.listing().map(str::to_owned)
+    };
+    for (source, page) in [
+        ("modrinth", "https://modrinth.com/mod/a"),
+        ("modrinth", "https://modrinth.com/resourcepack/a_b-1.2+c!"),
+        ("horizon", "https://playhorizon.dev/mods/a"),
+        (
+            "curse-forge",
+            "https://www.curseforge.com/minecraft/mc-mods/a",
+        ),
+    ] {
+        assert_eq!(listing(source, page).as_deref(), Some(page));
+    }
+    for page in [
+        "",
+        "https://modrinth.com/",
+        "http://modrinth.com/mod/a",
+        "https://modrinth.com.example/mod/a",
+        "https://playhorizon.dev/mods/a",
+        "file:///etc/passwd",
+        "https://modrinth.com/mod",
+        "https://modrinth.com/mod/",
+        "https://modrinth.com/a",
+        "https://modrinth.com/settings/a",
+        "https://modrinth.com/mod/a/versions",
+        "https://modrinth.com/mod/../settings",
+        "https://modrinth.com/mod/..",
+        "https://modrinth.com/mod/%2e%2e",
+        "https://modrinth.com/mod/a?next=//example.com",
+        "https://modrinth.com/mod/a#x",
+        "https://modrinth.com/mod/a b",
+    ] {
+        assert_eq!(listing("modrinth", page), None, "{page}");
+    }
+    for (source, page) in [
+        ("horizon", "https://playhorizon.dev/mods/auth/login"),
+        ("horizon", "https://playhorizon.dev/mods/a?rate=5"),
+        ("curse-forge", "https://www.curseforge.com/linkout/a"),
+        (
+            "curse-forge",
+            "https://www.curseforge.com/minecraft/mc-mods/a/download",
+        ),
+    ] {
+        assert_eq!(listing(source, page), None, "{page}");
+    }
 }

@@ -22,12 +22,14 @@ pub(super) fn finish_login(server: &mut Connection) {
                     properties: vec![],
                 },
                 session: 1,
+                options: 0,
             })
             .encode(),
         )
         .unwrap();
     server.recv().unwrap(); // Login acknowledged.
     server.recv().unwrap(); // Brand.
+    server.recv().unwrap(); // Mod list.
     server.recv().unwrap(); // Client information.
     server
         .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())

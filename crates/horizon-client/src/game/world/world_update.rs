@@ -1,7 +1,7 @@
 //! The frame's world update (`update_world`), in phases with one owner each, in this order:
 //! network polling and the renderer's dropped sections, far terrain's source
 //! (`prepare_lod`), the integrated handoff's edits to far terrain, the chunk
-//! lifecycle (`advance_chunk_streaming`: plan, commit, loads and unloads),
+//! lifecycle (`advance_chunk_streaming`: plan, save departing chunks, commit),
 //! the loaded chunks' fixups, the viewed levels' meshing, unload persistence
 //! (`persist_unloaded_chunks`, then `unload_chunk_contents`), far terrain's
 //! summaries of what changed, and presentation (`present_chunks`: uploads,
@@ -14,12 +14,62 @@ use super::*;
 
 /// How long the unloads after a render distance shrink must stay over before the memory is released.
 const RELEASE_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often [`Game::trim_room`] looks for room a peak left behind.
+const TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a pending release (`pending`) is due at `now`: armed by an unload (`last_unload`), and
 /// [`RELEASE_QUIET`] has passed since the last one. Without an unload nothing was freed yet, so
 /// nothing is released however settled the smaller view looks.
 fn release_settled(pending: bool, last_unload: Option<Instant>, now: Instant) -> bool {
     pending && last_unload.is_some_and(|last| now.saturating_duration_since(last) >= RELEASE_QUIET)
+}
+
+/// Whether a settled release of level `here` may drop the structure starts it keeps: not while a
+/// `/pregen` task, paused or not, is left in it. Its next chunks ask for them, and one built again
+/// has lost what its pieces placed.
+fn release_drops_starts<L: PartialEq>(pregen: Option<L>, here: L) -> bool {
+    pregen != Some(here)
+}
+
+/// Records an unload timestamp when a settled release is armed and an unload
+/// occurred (far terrain turned off in `prepare_lod`, or far tiles / columns
+/// removed, #19332).
+fn record_release_unload(
+    release_when_settled: bool,
+    release_last_unload: &mut Option<Instant>,
+    had_unload: bool,
+    now: Instant,
+) {
+    if release_when_settled && had_unload {
+        *release_last_unload = Some(now);
+    }
+}
+
+/// Evicts expired `lod_decoded` entries on the server at most once per 30s
+/// (`LOD_DECODED_TTL`) so entries reclaim even when LOD stays enabled past
+/// `RELEASE_QUIET` (#19332).
+fn prune_server_lod_decoded_periodically(save: &SaveDir, levels: &levels::Levels, now: Instant) {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    const PERIOD_MS: u64 = 30_000;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
+    let epoch = *EPOCH.get_or_init(|| now);
+    let now_ms = now
+        .saturating_duration_since(epoch)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let last_ms = LAST_PRUNE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last_ms) >= PERIOD_MS
+        && LAST_PRUNE_MS
+            .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        save.prune_expired_lod_decoded();
+        levels.prune_expired_lod_decoded();
+    }
 }
 
 /// Meshes a streaming commit hands to the presentation phase.
@@ -37,6 +87,48 @@ impl Game<'_> {
     pub(in crate::game) fn clean_stack(&self, stack: &mut horizon_client::items::ItemStack) {
         horizon_client::item_data::clean_stack(stack, &self.items().component_defaults);
     }
+    /// `ItemStack.CODEC` ([`Self::clean_stack`]) on the stack a saved compound keeps under `key`, for the
+    /// holders whose compound stays the source of their next save. True when it changed.
+    pub(in crate::game) fn clean_saved_stack(
+        &self,
+        tag: &mut horizon_core::nbt::Tag,
+        key: &str,
+    ) -> bool {
+        use horizon_core::nbt::Tag;
+        let Some(mut stack) = tag.get(key).and_then(horizon_client::save::item_from_nbt) else {
+            return false;
+        };
+        let Some(Tag::Compound(saved)) = tag.get_mut(key) else {
+            return false;
+        };
+        let Some(Tag::Compound(components)) = saved.get_mut(&"components".into()) else {
+            return false;
+        };
+        // Decoding can already omit defaults such as empty writable book content.
+        // Compare with the saved patch after both steps, retaining the original
+        // values so that nested stacks keep their tracked identities.
+        self.clean_stack(&mut stack);
+        let encoded = horizon_client::save::item_to_nbt(&stack);
+        let before = components.len();
+        if let Some(Tag::Compound(kept)) = encoded.get("components") {
+            components.retain(|key, _| {
+                let Ok(key) = key.to_string() else {
+                    return false;
+                };
+                let (removal, id) = match key.strip_prefix('!') {
+                    Some(id) => ("!", id),
+                    None => ("", &*key),
+                };
+                let id = horizon_world::datafix::dynamic::namespaced(id);
+                kept.contains_key(&format!("{removal}{id}").as_str().into())
+            });
+            if !components.is_empty() {
+                return components.len() != before;
+            }
+        }
+        saved.remove(&"components".into());
+        true
+    }
     /// `ItemStack.CODEC` (`applyPatch`) on the stacks of the block entities in the
     /// chunks loaded this frame: a value equal to its item's prototype in this
     /// world's item table leaves the patch (`BlockEntity::clean_stacks`).
@@ -45,6 +137,9 @@ impl Game<'_> {
             return;
         }
         let prototypes = self.items().component_defaults.clone();
+        use horizon_core::nbt::Tag;
+        // A decorated pot is kept as its saved compound, which the next save writes again.
+        let mut pots = Vec::new();
         for &(x, z, _) in &self.world.loaded_chunks {
             let Some(saved) = self
                 .world
@@ -54,6 +149,14 @@ impl Game<'_> {
             else {
                 continue;
             };
+            for (index, tag) in saved.block_entities.iter().enumerate() {
+                if tag.get("id") == Some(&Tag::String("minecraft:decorated_pot".into())) {
+                    let mut pot = tag.clone();
+                    if self.clean_saved_stack(&mut pot, "item") {
+                        pots.push(((x, z), index, pot));
+                    }
+                }
+            }
             for (at, _) in &saved.block_entity_sources {
                 // `get_mut` wakes a sleeping entity: only one with a stack to clean.
                 let stale = self
@@ -66,14 +169,27 @@ impl Game<'_> {
                 }
             }
         }
+        // The saved lists have not changed since the scan. Keep each entry in its
+        // original chunk and slot, regardless of how its coordinates were encoded.
+        for (key, index, pot) in pots {
+            self.world.chunks.mutate_chunk(key, |chunk| {
+                let saved = Arc::make_mut(chunk).saved.as_mut().unwrap();
+                Arc::make_mut(saved).block_entities[index] = pot;
+            });
+        }
     }
     pub(super) fn clear_lod(&mut self) {
+        let had_lod = self.lod.is_some();
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
         if let Some(remote) = &self.remote {
             remote.session.cancel_far_terrain();
         }
         self.lod = None;
+        if let Some(request) = self.lod_request.take() {
+            // The server may already have published edits for the next level.
+            drop(horizon_client::lan::handoff::take_changed(request.dim.id()));
+        }
         self.lod_source_attempted = false;
         self.lod_observe.clear();
         self.far_beacons.clear();
@@ -81,18 +197,99 @@ impl Game<'_> {
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_lods();
         }
+        if had_lod && let Some(server) = &self.integrated {
+            server.post(|g| {
+                g.save.clear_lod_caches();
+                g.levels.clear_lod_caches();
+            });
+        }
     }
     /// Clears far terrain for a world or dimension change, arming the next
     /// far terrain's world-entry first-load hold.
     pub(super) fn clear_lod_for_world_entry(&mut self) {
         self.clear_lod();
         self.lod_first_load = true;
+        self.lod_cache_invalidated = false;
+        self.lod_cache_validated = false;
+    }
+    pub(super) fn service_integrated_lod_eviction(&mut self) {
+        let Some(target) = self
+            .integrated
+            .as_ref()
+            .and_then(super::integrated::Integrated::pending_lod_eviction)
+        else {
+            return;
+        };
+        self.clear_lod();
+        if let Some(server) = &self.integrated {
+            server.ack_lod_eviction(target);
+        }
+    }
+    /// Local disk-backed `ServerTerrain` for the current remote level (with
+    /// optional read-only Bobby fallback and seedless validation). Returns
+    /// `None` for friend worlds and splitscreen guests.
+    fn server_terrain_source(
+        &mut self,
+    ) -> Option<Arc<horizon_client::server_terrain::ServerTerrain>> {
+        let remote = self.remote.as_ref()?;
+        if self.options.split_guest
+            || remote
+                .session
+                .address
+                .starts_with(horizon_client::net::FRIEND)
+        {
+            return None;
+        }
+        let home = std::env::current_dir().ok()?;
+        use horizon_client::server_terrain as terrain;
+        let address = &remote.session.address;
+        let root = home.join("server-terrain");
+        let dir = terrain::level_dir(&root, address, remote.hashed_seed, &remote.level);
+        self.lod_level = Some(remote.level.clone());
+        // Past them, the player's Bobby cache of the level, only read.
+        let bobby = terrain::bobby_level_dir(
+            &terrain::minecraft_dir().join(".bobby"),
+            address,
+            remote.hashed_seed,
+            &remote.level,
+        )
+        .map(|bobby| {
+            log::info!(
+                "Horizon: far terrain also reads Bobby's chunks of {}",
+                remote.level
+            );
+            let registry = self.pack.assets.registry;
+            let biomes = self.res.biomes().clone();
+            let dimension = &remote.dimension;
+            let layout =
+                horizon_client::chunk::ColumnLayout::of_level(dimension.min_y, dimension.height);
+            let sky_light = dimension.has_skylight;
+            let decode: terrain::DecodeChunk =
+                Box::new(move |root: &horizon_core::nbt::NamedTag| {
+                    horizon_client::save::decode_lit(root, registry, &biomes, layout, sky_light)
+                });
+            terrain::Bobby::new(bobby, decode, self.res.facts())
+        });
+        let validate = remote.session.biome_seed().is_none() && !self.lod_cache_validated;
+        Some(terrain::ServerTerrain::with_bobby_and_validation(
+            dir, bobby, validate,
+        ))
     }
     pub(super) fn prepare_lod(&mut self) {
+        self.service_integrated_lod_eviction();
         let in_world = self.renderer.is_some() && self.player.is_some() && self.title.is_none();
         let enabled = in_world && self.far_terrain_choice().0 > 0;
         if !enabled {
-            if self.lod.is_some() || self.lod_source_attempted {
+            if self.lod.is_some() || self.lod_source_attempted || self.lod_request.is_some() {
+                // Turning far terrain off drops its tiles here, not through
+                // `Lod::removed`: that drop is the unload the pending
+                // release waits to go quiet after (#19332).
+                record_release_unload(
+                    self.release_when_settled,
+                    &mut self.release_last_unload,
+                    self.lod.is_some(),
+                    Instant::now(),
+                );
                 self.clear_lod();
             }
             if in_world {
@@ -112,73 +309,41 @@ impl Game<'_> {
         {
             self.clear_lod_for_world_entry();
         }
-        if self.lod_source_attempted || self.export_server_calls_blocked() {
+        if (self.lod_cache_invalidated && self.server_far_terrain().is_none())
+            || self.lod_source_attempted
+            || self.export_server_calls_blocked()
+        {
             return;
         }
-        self.lod_source_attempted = true;
-        let arm_first_load = std::mem::take(&mut self.lod_first_load);
         self.lod_level = None;
         let dim = self.dim;
-        let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
-            (Some(server), ..) => server.call(move |game| game.lod_source_in(dim)).flatten(),
-            (None, Some(offer), Some(remote)) => {
-                let states = self.res.facts().states.len() as u32;
-                let biomes = self.res.biomes().index.clone();
-                let source: Arc<dyn horizon_client::streaming::LodSource> =
-                    remote.session.far_terrain(offer, biomes, states);
-                Some(source)
-            }
-            // A friend's world (a new code at every share) or a splitscreen
-            // guest's (the player's own world, its other guests writing the
-            // same folder): nothing to keep.
-            (None, None, Some(remote))
-                if self.options.split_guest
-                    || remote
-                        .session
-                        .address
-                        .starts_with(horizon_client::net::FRIEND) =>
-            {
-                None
-            }
+        let offer = self.server_far_terrain();
+        let source = if let Some(server) = &self.integrated {
+            let Some(source) = server.poll_lod_source(dim, &mut self.lod_request) else {
+                return;
+            };
+            Some(source)
+        } else if let (Some(offer), Some(remote)) = (offer, &self.remote) {
+            let states = self.res.facts().states.len() as u32;
+            let biomes = self.res.biomes().index.clone();
+            let remote_source: Arc<dyn horizon_client::streaming::LodSource> =
+                remote.session.far_terrain(offer, biomes, states);
+            let source = if self.lod_cache_invalidated {
+                remote_source
+            } else if let Some(local) = self.server_terrain_source() {
+                local.overlay(remote_source)
+            } else {
+                remote_source
+            };
+            Some(source)
+        } else if self.remote.is_some() {
             // No offer from a server: draw what it sent, on this visit and before.
-            (None, None, Some(remote)) => std::env::current_dir().ok().map(|home| {
-                use horizon_client::server_terrain as terrain;
-                let address = &remote.session.address;
-                let root = home.join("server-terrain");
-                let dir = terrain::level_dir(&root, address, remote.hashed_seed, &remote.level);
-                self.lod_level = Some(remote.level.clone());
-                // Past them, the player's Bobby cache of the level, only read.
-                let bobby = terrain::bobby_level_dir(
-                    &terrain::minecraft_dir().join(".bobby"),
-                    address,
-                    remote.hashed_seed,
-                    &remote.level,
-                )
-                .map(|bobby| {
-                    log::info!(
-                        "Horizon: far terrain also reads Bobby's chunks of {}",
-                        remote.level
-                    );
-                    let registry = self.pack.assets.registry;
-                    let biomes = self.res.biomes().clone();
-                    let dimension = &remote.dimension;
-                    let layout = horizon_client::chunk::ColumnLayout::of_level(
-                        dimension.min_y,
-                        dimension.height,
-                    );
-                    let sky_light = dimension.has_skylight;
-                    let decode: terrain::DecodeChunk =
-                        Box::new(move |root: &horizon_core::nbt::NamedTag| {
-                            horizon_client::save::decode_lit(
-                                root, registry, &biomes, layout, sky_light,
-                            )
-                        });
-                    terrain::Bobby::new(bobby, decode, self.res.facts())
-                });
-                terrain::ServerTerrain::with_bobby(dir, bobby) as _
-            }),
-            _ => Some(self.streaming.lod_source()),
+            self.server_terrain_source().map(|local| local as _)
+        } else {
+            Some(self.streaming.lod_source())
         };
+        self.lod_source_attempted = true;
+        let arm_first_load = std::mem::take(&mut self.lod_first_load);
         if let Some(source) = source {
             let mut lod = horizon_client::lod::Lod::new(source, self.worker_context());
             if arm_first_load {
@@ -196,7 +361,27 @@ impl Game<'_> {
         self.poll_network();
         self.handle_dropped_sections();
         horizon_client::spans::time("prepare_lod", || self.prepare_lod());
+        if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.source_invalidated())
+        {
+            self.lod_cache_invalidated = true;
+            self.clear_lod();
+            if self.server_far_terrain().is_some() {
+                self.prepare_lod();
+            }
+        } else if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.source_validation_accepted())
+        {
+            self.lod_cache_validated = true;
+            self.clear_lod();
+            self.prepare_lod();
+        }
         self.apply_handoff_lod_edits();
+        self.swap_repacked_sections();
         let (uploads, unloaded) = self.advance_chunk_streaming();
         self.finish_loaded_chunks();
         self.mesh_viewed_levels();
@@ -204,6 +389,14 @@ impl Game<'_> {
         self.observe_lod_unloaded(&uploads, &unloaded);
         self.unload_chunk_contents(&unloaded);
         self.present_chunks(uploads, &unloaded);
+    }
+    /// The server's part of `update_world`: what the workers finished taken in and the next jobs
+    /// handed out, with nothing a client draws.
+    pub(in crate::game) fn pump_chunk_lifecycle(&mut self) {
+        let (_, unloaded) = self.advance_chunk_streaming();
+        self.finish_loaded_chunks();
+        self.persist_unloaded_chunks(&unloaded);
+        self.unload_chunk_contents(&unloaded);
     }
     /// Network ingress for this frame or tick: what a server sent, in order
     /// (a no-op on the server's own `Game`, which has no `remote`), and a
@@ -241,12 +434,14 @@ impl Game<'_> {
     }
     /// The integrated handoff: the columns the single-player server changed
     /// in bulk without sending them, which far terrain still drew as this
-    /// window last saw them, summarized again. Taken every tick on a remote
-    /// client, far terrain on or off, so none waits. Client presentation of
-    /// a server-side edit; the server itself never reads the handoff.
+    /// window last saw them, summarized again. Keep the latest edits in the
+    /// bounded handoff while waiting for the source. These columns aren't
+    /// resident, so the initial replay of loaded chunks can't recover them.
     fn apply_handoff_lod_edits(&mut self) {
-        if self.remote.is_some() {
-            let changed = horizon_client::lan::handoff::take_changed();
+        // Only the owner has the integrated server. A split-screen guest
+        // updates in the same process while the owner's lookup is pending.
+        if self.integrated.is_some() && self.remote.is_some() && self.lod_request.is_none() {
+            let changed = horizon_client::lan::handoff::take_changed(self.dim.id());
             if let Some(lod) = &mut self.lod {
                 for chunk in changed {
                     let column = (chunk.x, chunk.z);
@@ -258,6 +453,21 @@ impl Game<'_> {
             }
         }
     }
+    /// The integrated handoff: the sections the single-player server packed or unpacked,
+    /// taken where this window holds the ones they replaced (`terrain_tiers`).
+    fn swap_repacked_sections(&mut self) {
+        // As above: only the owner has the integrated server.
+        if self.integrated.is_none() || self.remote.is_none() {
+            return;
+        }
+        // Not waited for: the server's sweep holds it while it packs.
+        if let Ok(mut swaps) = horizon_client::lan::handoff::SWAPS.try_lock() {
+            let dirty = self.streaming.mesh.then_some(&self.world.dirty_sections);
+            horizon_client::spans::time("swap_sections", || {
+                swaps.apply(&mut [(&mut self.world.chunks, dirty)])
+            });
+        }
+    }
     /// The chunk lifecycle: one streaming plan and commit. Generation,
     /// decoration, lighting and proto saves are the server's (a remote
     /// client's streamer generates nothing and unloads only what the server
@@ -266,10 +476,11 @@ impl Game<'_> {
     /// the plan so its mod snapshot runs before its save job starts, and the
     /// proto saves are snapshotted between the commit's two halves for the
     /// same reason. Returns the finished meshes and the columns this commit
-    /// unloaded; persisting those is `persist_unloaded_chunks`' work.
+    /// unloaded after their save.
     fn advance_chunk_streaming(&mut self) -> (Uploads, Vec<Arc<horizon_client::chunk::Chunk>>) {
         self.observe_light_edits();
         self.ask_edited_light_emission();
+        self.world.remesh_opened_ghosts();
         if let Some(p) = &self.player {
             let own = super::player_chunk(p.position);
             self.streaming.center = self
@@ -283,15 +494,75 @@ impl Game<'_> {
         if self.options.headless {
             self.streaming.mesh = self.renderer.is_some();
         }
+        // Before the first frame too: most of the view is meshed behind the loading screen.
+        self.streaming.defer_hidden(self.cave_culling_decides());
         let areas = self.streaming.extra.len();
-        let waiting = std::mem::take(&mut self.spawn_wait);
+        // Only this level's waiting chunks load here; another level's stay
+        // queued for their own update, instead of being drained (and lost
+        // to their search) by this level's streamer.
+        let mut waiting = Vec::new();
+        self.spawn_wait.retain(|(dim, chunk)| {
+            if *dim == self.dim {
+                waiting.push(*chunk);
+                false
+            } else {
+                true
+            }
+        });
         self.streaming
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
+        // A region's: kept, not taken, as the server's game asks for them between this region's ticks.
+        self.streaming
+            .extra
+            .extend(self.regions.join_load.iter().map(|&chunk| (chunk, 0)));
+        self.streaming.hold_unknown_tickets();
         self.streaming.upload_backlog = self.pending_uploads.len();
+        let result = self.commit_chunk_streaming();
+        self.streaming.extra.truncate(areas);
+        result
+    }
+    /// Whether cave culling decides everything drawn, so a far section's
+    /// geometry may wait for it; `HORIZON_DEFER_HIDDEN=0` says never.
+    fn cave_culling_decides(&self) -> bool {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("HORIZON_DEFER_HIDDEN").is_none_or(|v| v != "0")
+        });
+        *ENABLED
+            && self.settings.horizon.cave_culling
+            && self.title.is_none()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| !r.draws_hidden_sections())
+    }
+    /// Has the waiting sections meshed that cave culling, on or off this frame,
+    /// now needs. Without a graph they stay until one lands, as in the first
+    /// frames of a world.
+    pub(crate) fn wake_hidden_meshes(&mut self, camera: glam::DVec3, cave_culling: bool) {
+        let all = self.streaming.cave_culling_gone(cave_culling) || !self.cave_culling_decides();
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        for key in renderer.take_reached_sections(camera, all) {
+            self.streaming.wake_deferred(&mut self.world, key);
+        }
+    }
+    /// Run just the server's chunk lifecycle. A parked level has no camera,
+    /// pregeneration or player spawn search: don't consume another level's
+    /// `spawn_wait` or add it to this level's empty view.
+    pub(super) fn drain_parked_chunks(&mut self) {
+        let (_, unloaded) = self.commit_chunk_streaming();
+        self.finish_loaded_chunks();
+        self.persist_unloaded_chunks(&unloaded);
+        self.unload_chunk_contents(&unloaded);
+        if !self.streaming.has_parked_work(&self.world) {
+            self.streaming.shrink_to_fit();
+        }
+    }
+    fn commit_chunk_streaming(&mut self) -> (Uploads, Vec<Arc<horizon_client::chunk::Chunk>>) {
         let timing = Instant::now();
-        self.install_poi_claim_snapshot();
-        let plan = horizon_client::spans::time("streaming_plan", || {
+        let mut plan = horizon_client::spans::time("streaming_plan", || {
             let mut step = self.streaming.begin_plan_update(&mut self.world);
             loop {
                 match step {
@@ -304,6 +575,9 @@ impl Game<'_> {
                 }
             }
         });
+        if !plan.planned_unloads().is_empty() {
+            self.save_departing_chunks(&mut plan);
+        }
         let (commit, protos) = self.streaming.prepare_commit(&mut self.world, plan);
         self.native_proto_snapshots(&protos);
         self.streaming.submit_protos(protos);
@@ -319,8 +593,112 @@ impl Game<'_> {
         if self.release_when_settled && !unloaded.is_empty() {
             self.release_last_unload = Some(Instant::now());
         }
-        self.streaming.extra.truncate(areas);
         (uploads, unloaded)
+    }
+    /// Synchronously load or generate `key` to `FULL` status (resident and lit) in any open
+    /// server level (`dimension`), in place or parked, without switching the acting level.
+    /// Pumps generation and light jobs until ready, asks `dynamic_light` cells, and fires
+    /// `chunk_load` for any newly loaded columns while they are resident and before returning.
+    pub(in crate::game) fn load_full_chunk(&mut self, dimension: &str, key: (i32, i32)) -> bool {
+        use horizon_client::streaming::{FullColumnStart, PumpColumn};
+        if dimension == self.dim.id() {
+            match self.streaming.begin_full_column(&mut self.world, key) {
+                FullColumnStart::Ready => return true,
+                FullColumnStart::Unavailable => return false,
+                FullColumnStart::Loading => {}
+            }
+            loop {
+                let step = self.streaming.pump_column(&mut self.world, key);
+                if !self.world.loaded_chunks.is_empty() {
+                    self.finish_loaded_chunks();
+                    self.ask_loaded_light_emission();
+                    self.native_chunks_loaded();
+                }
+                match step {
+                    // The emission asks above may have queued a relight of a column pump
+                    // already counted ready; succeed only once that relight has landed.
+                    PumpColumn::Ready if self.streaming.full_column_ready(&self.world, key) => {
+                        self.streaming.end_full_column(key, true);
+                        return true;
+                    }
+                    PumpColumn::Failed => {
+                        self.streaming.end_full_column(key, false);
+                        return false;
+                    }
+                    PumpColumn::Ready | PumpColumn::Progress => {}
+                }
+            }
+        }
+        let start = {
+            let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                return false;
+            };
+            parked.streaming.begin_full_column(&mut parked.world, key)
+        };
+        match start {
+            FullColumnStart::Ready => return true,
+            FullColumnStart::Unavailable => return false,
+            FullColumnStart::Loading => {}
+        }
+        loop {
+            let (step, newly_loaded) = {
+                let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                    return false;
+                };
+                let step = parked.streaming.pump_column(&mut parked.world, key);
+                let newly_loaded = std::mem::take(&mut parked.world.loaded_chunks);
+                (step, newly_loaded)
+            };
+            if !newly_loaded.is_empty() {
+                self.finish_parked_loaded_chunks(dimension, &newly_loaded);
+            }
+            for &(x, z, _) in &newly_loaded {
+                self.ask_parked_chunk_light_emission(dimension, (x, z));
+            }
+            for (x, z, new) in newly_loaded {
+                self.native_chunk_load(dimension, [x, z], new);
+            }
+            match step {
+                // As in place: succeed only once any relight the emission asks queued
+                // has landed.
+                PumpColumn::Ready
+                    if self.levels.parked_of(dimension).is_some_and(|parked| {
+                        parked.streaming.full_column_ready(&parked.world, key)
+                    }) =>
+                {
+                    if let Some(parked) = self.levels.parked_mut_of(dimension) {
+                        parked.streaming.end_full_column(key, true);
+                    }
+                    return true;
+                }
+                PumpColumn::Failed => {
+                    if let Some(parked) = self.levels.parked_mut_of(dimension) {
+                        parked.streaming.end_full_column(key, false);
+                    }
+                    return false;
+                }
+                PumpColumn::Ready | PumpColumn::Progress => {}
+            }
+        }
+    }
+    /// [`Self::finish_loaded_chunks`] for a parked level's just-loaded columns: swap the
+    /// parked world in, run the same stack-cleanup and lectern fixups against its chunks,
+    /// block entities and entities, and swap back. The acting level (dim, streaming) never
+    /// changes; the fixups cannot close a level, so the parked world is still there to
+    /// swap back.
+    fn finish_parked_loaded_chunks(&mut self, dimension: &str, newly_loaded: &[(i32, i32, bool)]) {
+        {
+            let Some(parked) = self.levels.parked_mut_of(dimension) else {
+                return;
+            };
+            std::mem::swap(&mut self.world, &mut parked.world);
+        }
+        self.world.loaded_chunks = newly_loaded.to_vec();
+        self.finish_loaded_chunks();
+        self.world.loaded_chunks.clear();
+        if let Some(parked) = self.levels.parked_mut_of(dimension) {
+            std::mem::swap(&mut self.world, &mut parked.world);
+        }
     }
     /// The fixups a just-loaded chunk needs the game for, before anything
     /// reads it: its saved stacks cleaned against this world's item
@@ -344,57 +722,96 @@ impl Game<'_> {
                 .mesh_frame(|| streaming.viewed_mesh_source(), std::time::Instant::now());
         }
     }
-    /// Persist the columns this commit unloaded, in vanilla's order: their
-    /// entities gathered into the chunks, the chunks saved (flushed when a
-    /// provenance census is watching), fresh chunks' spawns, a jukebox
-    /// telling the players around it that its song stops, then the mods'
-    /// loaded/unloaded hooks. The chunks' contents drop afterwards
-    /// (`unload_chunk_contents`): vanilla saves the chunk before its unload
-    /// hook and drops its block entities afterwards. On a remote client the
-    /// dirty set is empty and nothing is saved; the hooks still run.
-    fn persist_unloaded_chunks(&mut self, unloaded: &[Arc<horizon_client::chunk::Chunk>]) {
-        self.sync_dirty_tick_chunks_with(unloaded);
-        let census = self.collect_chunk_provenance(unloaded.iter().map(|c| (c.x, c.z)));
-        let dirty: Vec<_> = unloaded
-            .iter()
-            .filter(|c| self.world.modified.remove(&(c.x, c.z)))
-            .cloned()
-            .collect();
+    /// Save before the streamer retires any state. Only accepted writes
+    /// (durable writes when a provenance census is watching) may unload.
+    fn save_departing_chunks(&mut self, plan: &mut horizon_client::streaming::StreamingUpdate) {
+        let keys = plan.planned_unloads();
+        if !self.save_departing_chunk_keys(keys) {
+            plan.defer_dirty_unloads(&self.world);
+        }
+    }
+    /// Save departing columns while they are still resident in `self.world.chunks`,
+    /// publishing `Pass::Save` (for dirty writes) and `Pass::Unload` provenance censuses.
+    /// Returns `false` if saving failed so the caller can keep dirty columns resident.
+    pub(in crate::game) fn save_departing_chunk_keys(&mut self, keys: &[(i32, i32)]) -> bool {
+        use horizon_core::provenance::{Pass, Place};
+        self.sync_dirty_tick_chunks();
+        self.save_items_of(keys);
+        let mut census = self.collect_chunk_provenance(keys.iter().copied());
         let timing = Instant::now();
-        let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
+        let modified = horizon_client::spans::time("with_entities", || {
+            self.with_entities(
+                keys.iter()
+                    .filter(|key| self.world.modified.contains(*key))
+                    .filter_map(|key| self.world.chunks.get(key)),
+            )
+        });
         self.regions
             .prof
             .add(super::region_profile::Step::StreamEntities, timing);
         self.native_full_chunk_snapshots(&modified);
         let saved: Result<()> = if modified.is_empty() {
-            Ok(())
+            if census.is_some() {
+                self.save.flush_columns(keys)
+            } else {
+                Ok(())
+            }
         } else {
             horizon_client::spans::time("save_chunks", || {
-                self.install_poi_claim_snapshot();
-                self.save
-                    .save_later(&modified, self.pack.assets.registry, world_biomes!(self))?;
+                let poi_claims = self.poi_claim_snapshot();
+                self.save.save_later_with_poi_claims(
+                    &modified,
+                    self.pack.assets.registry,
+                    world_biomes!(self),
+                    self.regions.abandoned.as_deref(),
+                    Some(poi_claims),
+                )?;
                 if census.is_some() {
-                    self.save.flush()?;
+                    self.save.flush_columns(keys)?;
                 }
                 Ok(())
             })
         };
-        if let Err(e) = &saved {
-            log::warn!("Horizon: failed to save unloaded chunks: {e}");
+        let rejected = census.is_some() && {
+            let failed = self.restore_failed_chunks();
+            keys.iter().any(|key| failed.contains(key))
+        };
+        if let Err(e) = &saved
+            && !e.is::<horizon_client::save::StorageFailed>()
+        {
+            log::warn!("Horizon: keeping dirty chunks after a failed unload save: {e}");
         }
-        if let Some(census) = census {
-            use horizon_core::provenance::{Pass, Place};
-            if saved.is_ok() {
-                let saved_chunks: std::collections::HashSet<_> =
-                    modified.iter().map(|chunk| (chunk.x, chunk.z)).collect();
-                for entry in &census {
-                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if saved_chunks.contains(&(cx, cz)))
+        let ok = saved.is_ok() && !rejected;
+        if let Some(census) = &mut census {
+            if ok {
+                for entry in census {
+                    if matches!(entry.0, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
                     {
                         self.publish_provenance_census(Pass::Save, std::slice::from_ref(entry));
                     }
                 }
+            } else {
+                census.retain(|(place, _)| {
+                    !matches!(*place, Place::Chunk { cx, cz, .. } if self.world.modified.contains(&(cx, cz)))
+                });
             }
+        }
+        if let Some(census) = census {
             self.publish_provenance_census(Pass::Unload, &census);
+        }
+        ok
+    }
+    /// Complete persistence only for the columns the commit actually removed.
+    /// Vanilla saves before the unload hook and drops block entities afterwards.
+    /// A remote client has no dirty marks but still runs the hooks.
+    pub(in crate::game) fn persist_unloaded_chunks(
+        &mut self,
+        unloaded: &[Arc<horizon_client::chunk::Chunk>],
+    ) {
+        if !self.world.modified.is_empty() {
+            for chunk in unloaded {
+                self.world.modified.remove(&(chunk.x, chunk.z));
+            }
         }
         horizon_client::spans::time("spawn_fresh_chunks", || self.spawn_fresh_chunks());
         self.ask_loaded_light_emission();
@@ -472,14 +889,7 @@ impl Game<'_> {
         if !unloaded.is_empty() {
             let _span = horizon_client::spans::guard("unload_block_entities");
             let gone_chunks: Vec<(i32, i32)> = unloaded.iter().map(|c| (c.x, c.z)).collect();
-            self.world.block_entities.unload_chunks(&gone_chunks);
-            if !self.world.block_names.is_empty() {
-                let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
-                    gone_chunks.iter().copied().collect();
-                self.world
-                    .block_names
-                    .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
-            }
+            self.world.unload_chunk_contents(&gone_chunks);
         }
         if self.remote.is_none() {
             horizon_client::spans::time("sync_tick_chunks", || self.sync_tick_chunks());
@@ -512,6 +922,8 @@ impl Game<'_> {
         };
         self.view_arriving = view_arriving;
         let arriving = view_arriving || self.remote_backlog_delays_frame();
+        // Whether a smaller view has settled in this call.
+        let mut settled = false;
         // Which far tiles a zoom magnifies (`lod::ZoomAim`), read before
         // `self.renderer.as_mut()` below borrows self mutably for the rest of
         // this function. Cheap: trigonometry on one angle, or None when the
@@ -567,7 +979,7 @@ impl Game<'_> {
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while !pending.is_empty() {
                     if (limit > 0 && count >= limit)
-                        || auto.is_some_and(|time| count > 0 && started.elapsed() >= time)
+                        || auto.is_some_and(|time| !spent.is_empty() && started.elapsed() >= time)
                     {
                         break;
                     }
@@ -580,8 +992,9 @@ impl Game<'_> {
                     }
                     let (key, mesh) = pending.pop_nearest().expect("checked above");
                     renderer.upload(key, &mesh);
+                    // A deferred section uploads nothing: not a chunk update.
+                    count += usize::from(!mesh.deferred);
                     spent.push((key, mesh));
-                    count += 1;
                     bytes += size;
                 }
                 drop(upload_span);
@@ -595,19 +1008,31 @@ impl Game<'_> {
             // Meshes in the works are the view's terrain while it is new, then edits'.
             let meshing = self.streaming.busy() || !self.pending_uploads.is_empty();
             let sampling = self.lod.as_ref().is_some_and(|lod| lod.sampling());
+            let lod_removals_pending = self
+                .lod
+                .as_ref()
+                .is_some_and(|lod| lod.has_pending_removals());
             renderer.set_terrain_loading(
                 arriving || (meshing && self.view_arrival.recent(now)) || sampling,
             );
             // The smaller view a render distance drop asked for has settled:
             // give the peak's memory back once more, now the freed sections
             // and meshes have left every thread's heap (#19332).
-            if release_due && !arriving && !meshing && !sampling {
+            // Far-tile removals wait in `Lod::removed_pending` for replacement
+            // meshes, then upload and fade out in `Renderer` (`lod_batch_pending`),
+            // so none of those states are settled yet.
+            if release_due
+                && !arriving
+                && !meshing
+                && !sampling
+                && !lod_removals_pending
+                && !renderer.lod_batch_pending()
+            {
                 self.release_when_settled = false;
                 self.release_last_unload = None;
-                self.streaming.shrink_to_fit();
+                renderer.release_settled_memory();
                 self.pending_uploads.shrink_to_fit();
-                horizon_threads::release_everywhere();
-                log::info!("{}", horizon_threads::release_summary());
+                settled = true;
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
@@ -642,7 +1067,17 @@ impl Game<'_> {
                 let meshes = horizon_client::spans::time("lod_update", || {
                     lod.update(camera, detail, lod_distance, covered, lod_aim)
                 });
-                renderer.queue_lods(meshes, lod.removed(), lod.take_cutout());
+                let removed = lod.removed();
+                // Far tiles leaving are this shrink's unload, as a column
+                // leaving is a render distance shrink's (`release_settled`,
+                // #19332): a LOD-only shrink arms no column unload.
+                record_release_unload(
+                    self.release_when_settled,
+                    &mut self.release_last_unload,
+                    !removed.is_empty(),
+                    now,
+                );
+                renderer.queue_lods(meshes, removed, lod.take_cutout());
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {
@@ -653,16 +1088,69 @@ impl Game<'_> {
         // A headless server has no renderer block above: its own view settled
         // after a render-distance drop (`follow_distances`), so shrink its
         // streaming maps and collect its heap, as the window does (#19332).
-        if self.renderer.is_none()
-            && self.release_settled_now(Instant::now())
-            && !self.streaming.busy()
-        {
+        if self.renderer.is_none() && self.release_settled_now(now) && !self.streaming.busy() {
             self.release_when_settled = false;
             self.release_last_unload = None;
-            self.streaming.shrink_to_fit();
+            if release_drops_starts(self.pregen_level(), self.dim) {
+                self.streaming.forget_kept_starts();
+            }
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.encoder.shrink_to_fit();
+                host.states.shrink_to_fit();
+            }
+            settled = true;
+        }
+        if settled {
+            self.shrink_level_tables();
             horizon_threads::release_everywhere();
             log::info!("{}", horizon_threads::release_summary());
         }
+        if now.duration_since(self.trimmed_at) >= TRIM_EVERY {
+            self.trimmed_at = now;
+            horizon_client::spans::time("trim_room", || self.trim_room());
+        }
+        if self.renderer.is_none() && self.remote.is_none() && self.level_pass.first {
+            prune_server_lod_decoded_periodically(&self.save, &self.levels, now);
+        }
+    }
+    /// A map or list keeps the room of its fullest moment. These hold an entry for each column,
+    /// mob or block entity of the level, so a smaller view that has settled needs far less of it.
+    fn shrink_level_tables(&mut self) {
+        self.streaming.shrink_to_fit();
+        self.world.chunks.shrink_to_fit();
+        self.world.inhabited.shrink_to_fit();
+        self.world.block_entities.shrink_to_fit();
+        self.block_ticks.shrink_to_fit();
+        self.random_tick_sections.shrink_to_fit();
+        self.portals.sections.shrink_to_fit();
+        self.portals.travel_sections.shrink_to_fit();
+        self.mobs.shrink_to_fit();
+        self.spawners.shrink_to_fit();
+    }
+    /// A list or table keeps the room of its fullest moment: a crowd that has left, or players who
+    /// spread out and logged off, held that memory until a restart. Give back what is far above the
+    /// need ([`horizon_core::room`]); anything in ordinary use keeps its room.
+    fn trim_room(&mut self) {
+        levels::trim_entity_lists!(
+            self,
+            creatures.projectiles,
+            resident_entities.knots,
+            resident_entities.general
+        );
+        self.block_ticks.trim();
+        self.world.block_entities.trim();
+        self.random_tick_sections.trim();
+        self.portals.sections.trim();
+        self.portals.travel_sections.trim();
+        for level in self.levels.parked.values_mut() {
+            level.trim_room();
+        }
+        // One set of mob buffers serves every level in turn, so the busiest level sizes them.
+        let parked = self.levels.parked.values().map(|level| level.mobs.len());
+        let mobs = parked.fold(self.mobs.len(), usize::max);
+        self.creatures.trim_scratch(mobs);
+        self.particles.trim();
+        self.resident_entities.table.get_mut().trim();
     }
     /// Run `f` inside a local player block-edit scope so writes record `World::immediate_sections`.
     pub(in crate::game) fn with_player_block_edit<T>(
@@ -744,7 +1232,7 @@ pub(in crate::game) fn view_center(own: (i32, i32), cache: (i32, i32)) -> (i32, 
 
 #[cfg(test)]
 mod release_settled_tests {
-    use super::release_settled;
+    use super::{record_release_unload, release_drops_starts, release_settled};
     use std::time::{Duration, Instant};
 
     /// A render distance shrink is released only after its unloads: a smaller view already
@@ -772,6 +1260,39 @@ mod release_settled_tests {
             start + Duration::from_secs(3)
         ));
     }
+
+    /// A release that settles while a `/pregen` task is paused leaves its level's starts, and
+    /// drops those of the other levels.
+    #[test]
+    fn a_release_keeps_the_starts_of_a_level_under_pregeneration() {
+        assert!(!release_drops_starts(Some("overworld"), "overworld"));
+        assert!(release_drops_starts(Some("the_nether"), "overworld"));
+        assert!(release_drops_starts(None, "overworld"));
+    }
+
+    /// Turning far terrain off or draining `Lod::removed()` records an unload
+    /// timestamp only when a release is armed and an active LOD/removal exists
+    /// (#19332).
+    #[test]
+    fn far_unload_records_timestamp_only_when_armed_and_non_empty() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let mut last = None;
+
+        // Unarmed: nothing recorded even if LOD was active.
+        record_release_unload(false, &mut last, true, t0);
+        assert_eq!(last, None);
+
+        // Armed, but no LOD / no removals: nothing recorded.
+        record_release_unload(true, &mut last, false, t0);
+        assert_eq!(last, None);
+
+        // Armed and LOD turned off / tiles removed: timestamp recorded and refreshed.
+        record_release_unload(true, &mut last, true, t0);
+        assert_eq!(last, Some(t0));
+        record_release_unload(true, &mut last, true, t1);
+        assert_eq!(last, Some(t1));
+    }
 }
 
 #[cfg(test)]
@@ -793,5 +1314,87 @@ mod view_center_tests {
             view_center((-1, 0), (i32::MAX, i32::MIN)),
             (i32::MAX, i32::MIN)
         );
+    }
+}
+
+#[cfg(test)]
+mod inhabited_unload_tests {
+    use super::super::persist::{read_inhabited_time, write_inhabited_time};
+    use horizon_client::{
+        biome::Biomes,
+        chunk::Chunk,
+        save::{self, ChunkExtras},
+        tick_chunk_membership::TickChunkMembership,
+        world::World,
+    };
+    use horizon_world::registry::{BlockRegistry, BlockStateId};
+    use std::sync::Arc;
+
+    fn test_registry_and_biomes() -> (BlockRegistry, Biomes) {
+        let facts: &[u8] = br#"{
+            "defaults": {"minecraft:air": 0},
+            "states": [["minecraft:air", true, false, "air", "minecraft:air"]]
+        }"#;
+        let registry = BlockRegistry::from_facts_json(facts).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data/minecraft/worldgen/biome");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plains.json"), br#"{"effects":{"water_color":0}}"#).unwrap();
+        let resources =
+            horizon_assets::resource_source::ResourceRoot::directory(root.path().to_path_buf());
+        let biomes = Biomes::load_for_server(&resources).unwrap();
+        (registry, biomes)
+    }
+
+    #[test]
+    fn unloading_a_chunk_prunes_inhabited_and_preserves_saved_round_trip() {
+        let (registry, biomes) = test_registry_and_biomes();
+        let mut world = World::new(BlockStateId(0), 0);
+        let mut tick_chunks = TickChunkMembership::default();
+        tick_chunks.synchronize(&world.chunks);
+
+        let key = (3, -2);
+        let other = (4, -2);
+        world
+            .chunks
+            .insert(key, Arc::new(Chunk::empty(key.0, key.1)));
+        world
+            .chunks
+            .insert(other, Arc::new(Chunk::empty(other.0, other.1)));
+        world.inhabited.insert(key, 4321);
+        world.inhabited.insert(other, 77);
+
+        // Save runs synchronously before unload drops per-chunk world state.
+        let mut saved_chunk = (*world.chunks[&key]).clone();
+        let mut extras = ChunkExtras::default();
+        write_inhabited_time(&world.inhabited, key, &mut extras);
+        saved_chunk.saved = Some(Arc::new(extras));
+        let encoded = save::encode(&saved_chunk, &registry, &biomes);
+
+        // Unload before `tick_chunks` observes the addition: `TickChunkMembership`
+        // cancels Added+Removed, yet `unload_chunk_contents` still prunes `inhabited`.
+        assert!(world.unload_chunk(key).is_some());
+        world.unload_chunk_contents(&[key]);
+        tick_chunks.synchronize(&world.chunks);
+        assert!(tick_chunks.removed().is_empty());
+        assert!(!world.inhabited.contains_key(&key));
+        assert_eq!(world.inhabited.get(&other), Some(&77));
+
+        // Reloading the encoded chunk restores `InhabitedTime`.
+        let reloaded = save::decode(&encoded, &registry, &biomes).unwrap();
+        read_inhabited_time(&mut world.inhabited, key, reloaded.saved.as_deref());
+        world.chunks.insert(key, Arc::new(reloaded));
+        assert_eq!(world.inhabited.get(&key), Some(&4321));
+
+        // Unsaved increments on an unmodified chunk drop on unload and are not kept on reload.
+        *world.inhabited.entry(key).or_insert(0) += 679;
+        assert_eq!(world.inhabited.get(&key), Some(&5000));
+        assert!(world.unload_chunk(key).is_some());
+        world.unload_chunk_contents(&[key]);
+        assert!(!world.inhabited.contains_key(&key));
+
+        let reloaded_again = save::decode(&encoded, &registry, &biomes).unwrap();
+        read_inhabited_time(&mut world.inhabited, key, reloaded_again.saved.as_deref());
+        assert_eq!(world.inhabited.get(&key), Some(&4321));
     }
 }

@@ -11,12 +11,15 @@ mod banner_nbt_tests;
 impl Game<'_> {
     /// Visits the pattern textures and tints of the banner at `pos`, bottom first,
     /// without per-frame `Vec` or `String` allocations for registered patterns.
-    pub(super) fn visit_banner_layers_at(&self, pos: [i32; 3], visit: &mut dyn FnMut(&str, u32)) {
-        let Some(BlockEntity::Banner(b)) = self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
-        else {
+    pub(in crate::game) fn visit_banner_layers_at(
+        &self,
+        pos: [i32; 3],
+        visit: &mut dyn FnMut(&str, u32),
+    ) {
+        let Some(BlockEntity::Banner(b)) = self.drawn_block_entity(pos) else {
             return;
         };
-        let banners = &self.stations().banners;
+        let banners = self.active_banners();
         for layer in b.layers.iter().take(16) {
             let texture = banners.layer_texture_cow(layer);
             visit(&texture, banner::dye_rgb(&layer.color));

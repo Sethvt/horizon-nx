@@ -68,8 +68,36 @@ impl Game<'_> {
         true
     }
 
-    /// The main-hand stack has `minecraft:piercing_weapon` (a spear's).
-    fn holds_piercing_weapon(&self) -> bool {
+    /// `Entity.isAttackable` as `Player.cannotAttack` checks it: items, experience orbs, falling
+    /// blocks, firework rockets, eyes of ender, and arrows/tridents outside
+    /// `#minecraft:redirectable_projectile` are not attackable.
+    pub(in crate::game) fn entity_is_attackable(
+        &self,
+        target: crate::game::commands::Target,
+    ) -> bool {
+        use crate::game::commands::Target;
+        match target {
+            Target::Item(_) | Target::Orb(_) | Target::Falling(_) | Target::Rocket(_) => false,
+            Target::Projectile(_) | Target::Trident(_) | Target::Other(_) => {
+                let kind = self.target_type(target);
+                if kind == "minecraft:eye_of_ender" {
+                    return false;
+                }
+                if matches!(
+                    kind.as_str(),
+                    "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+                ) {
+                    return self.is_redirectable_type(&kind);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// The main-hand stack has `minecraft:piercing_weapon`: its item
+    /// defaults merged with the stack's patch, a removal honored.
+    pub(in crate::game) fn holds_piercing_weapon(&self) -> bool {
         self.held().is_some_and(|stack| {
             self.pack
                 .item_renderer
@@ -86,7 +114,7 @@ mod tests {
     use crate::game::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
     use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
-    use horizon_core::position::ChunkPos;
+    use horizon_core::{nbt::Tag, position::ChunkPos};
     use horizon_protocol::packets::configuration::{
         ClientInformation, RegistryTags, TagEntry, UpdateTags,
     };
@@ -113,8 +141,15 @@ mod tests {
     fn an_arrow_is_attackable_only_in_the_sent_redirectable_tag() {
         use crate::game::deflect::redirectable_in_sent;
         assert_eq!(redirectable_in_sent(&tags(&[30, 40]), Some(5)), Some(false));
-        assert_eq!(redirectable_in_sent(&tags(&[5, 30, 40]), Some(5)), Some(true));
-        assert_eq!(redirectable_in_sent(&tags(&[30]), None), None, "an unknown type");
+        assert_eq!(
+            redirectable_in_sent(&tags(&[5, 30, 40]), Some(5)),
+            Some(true)
+        );
+        assert_eq!(
+            redirectable_in_sent(&tags(&[30]), None),
+            None,
+            "an unknown type"
+        );
         assert_eq!(
             redirectable_in_sent(&UpdateTags { registries: vec![] }, Some(5)),
             None,
@@ -134,7 +169,8 @@ mod tests {
     /// handleAttack disconnects a player who attacks a dropped item, an experience orb,
     /// themselves, an arrow or a thrown trident (`invalid_entity_attacked`); a pig is
     /// attacked as before, and an item out of reach, or attacked with a spear in hand,
-    /// ends the attack without a kick.
+    /// ends the attack without a kick — and with a spear in hand a raw Attack packet
+    /// on the pig lands nothing either.
     #[test]
     #[ignore = "daily"]
     fn attacking_an_item_an_orb_oneself_or_an_arrow_kicks_the_player() {
@@ -288,6 +324,7 @@ mod tests {
         attack(&mut game, 2, pig);
         assert_eq!(disconnects(&rx), vec![], "a pig is a target");
         assert!(hp(&game) < full, "the pig is not hurt: {full} health left");
+        let hurt = hp(&game);
         attack(&mut game, 2, far_item);
         assert_eq!(disconnects(&rx), vec![], "an item out of reach");
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
@@ -296,6 +333,19 @@ mod tests {
         });
         attack(&mut game, 2, item);
         assert_eq!(disconnects(&rx), vec![], "a spear in hand");
+        // handleAttack ends before Player.attack for a piercing main hand:
+        // a raw Attack packet on the pig lands nothing (a spear jabs only
+        // through the Stab player action). Recharge the swing the first
+        // hit spent first, so a blow that did land would hurt the pig —
+        // without the skip this assertion fails.
+        game.as_guest(2, |g| g.attack_ticks = 100).unwrap();
+        attack(&mut game, 2, pig);
+        assert_eq!(disconnects(&rx), vec![], "a spear against the pig");
+        assert_eq!(
+            hp(&game),
+            hurt,
+            "the pig is not hurt further through a piercing hand"
+        );
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
             guest.inventory[0] = None;
         });
@@ -325,5 +375,39 @@ mod tests {
             assert_eq!(disconnects(&rx), kicked, "{what}");
             game.lan.as_mut().unwrap().hub.guests.remove(0);
         }
+    }
+
+    /// handleAttack: `Player.cannotAttackWithItem` goes by the stack's own
+    /// `minimum_attack_charge`, whatever the item.
+    #[test]
+    #[ignore = "daily"]
+    fn an_attack_waits_for_the_charge_its_stack_asks_for() {
+        let mut resources = None;
+        let (mut game, _rx) = crate::game::test_pos_guest_tests::game(&mut resources);
+        assert!(game.run_command("summon pig 22.5 101 11 {NoAI:1b}"));
+        game.lan_assign_ids();
+        let pig = game.next_entity as i32;
+        let mut lands = |stack: &ItemStack| {
+            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+            guests.update(0, |guest| guest.inventory[0] = Some(stack.clone()));
+            // Its tick gives the guest the sword's attack speed.
+            game.tick_guests();
+            // Eight of the 12.5 ticks a sword takes to charge, the server's five included.
+            game.as_guest(2, |g| g.attack_ticks = 3).unwrap();
+            let gi = game.guest_index(2).unwrap();
+            game.guest_attack(2, gi, pig).unwrap()
+        };
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        let mut charge = |charge: f32| {
+            let id = "minecraft:minimum_attack_charge";
+            sword.data_mut().other.clear();
+            sword
+                .data_mut()
+                .set_other(id, Some(Tag::Float(charge.to_bits())));
+            sword.clone()
+        };
+        assert!(!lands(&charge(1.0)), "a full charge");
+        assert!(!lands(&charge(0.7)), "seven tenths");
+        assert!(lands(&charge(0.6)), "six tenths");
     }
 }

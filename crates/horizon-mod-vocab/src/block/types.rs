@@ -241,6 +241,9 @@ pub enum BlockShapeKind {
     Outline,
     /// Collision shape (`BlockState.getCollisionShape`).
     Collision,
+    /// Visual shape (`BlockState.getVisualShape`).
+    #[wire(since = 3)]
+    Visual,
 }
 
 /// A block face for a level support query.

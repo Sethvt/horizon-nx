@@ -176,6 +176,13 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn server_simulation_distance(&self) -> Option<i32>;
     /// Side: server.
+    /// Whether the server is open to remote players (`MinecraftServer.isPublished`):
+    /// true on a dedicated server, and on an integrated server while it is open
+    /// to LAN (`/publish` until `/unpublish`). False on a client and on an
+    /// unpublished single-player world.
+    #[access(WorldOnly)]
+    fn server_is_published(&self) -> bool;
+    /// Side: server.
     /// Sets the server's view distance live, as `PlayerList.setViewDistance` (and the
     /// management protocol's `serversettings/view_distance/set`) do: every player is sent
     /// `ClientboundSetChunkCacheRadiusPacket` and their chunks follow, each up to what their
@@ -202,6 +209,13 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn set_tick_rate(&mut self, rate: f32) -> bool;
     /// Side: server.
+    /// Whether the server's tick rate is frozen (`TickRateManager.isFrozen`,
+    /// `/tick freeze`): `Some(true)` while ticking is frozen (including during
+    /// `/tick step` ticks), `Some(false)` when running normally, and `None` on
+    /// a client.
+    #[access(WorldOnly)]
+    fn tick_rate_is_frozen(&self) -> Option<bool>;
+    /// Side: server.
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
     /// backups carry it. None when no world is open.
@@ -210,6 +224,18 @@ pub trait ConfigServerHost {
     /// keeps world data in level attachments.
     #[access(WorldOnly)]
     fn world_dir(&self) -> Option<PathBuf>;
+    /// Side: server.
+    /// The open world's dimension stems as its creation saved them (`dimensions` of
+    /// `world_gen_settings`): what a mod's preset editor committed to Create World with
+    /// `set_preset_editor_dimensions`, each stem's `generator` with the fields the mod added to
+    /// it. So a choice made before the world exists (a size, a depth, an option) is read back
+    /// here, on every start of the world. A copy; changing it changes nothing.
+    ///
+    /// Read it in `level_load`, which comes before any chunk of the level, to set up a chunk
+    /// generator, which has no host itself. None before the world opens (so in
+    /// `server_about_to_start` and `server_starting`) and on a client.
+    #[access(WorldOnly)]
+    fn world_gen_dimensions(&self) -> Option<Compound>;
     /// Side: server.
     /// The path of the server log being written now (`logs/latest.log` under the game's home).
     /// Paper has no such call; a plugin builds the path by convention. Whether the file exists
@@ -299,6 +325,16 @@ pub trait ConfigClientHost {
     /// when the mod registered no colour by that key.
     #[access(WorldOnly)]
     fn setting_color(&self, key: &str) -> Option<u32>;
+    /// Side: client.
+    /// The calling mod's text `key`: the player's text, else its default. None when the mod
+    /// registered no text by that key.
+    #[access(WorldOnly)]
+    fn setting_text(&self, key: &str) -> Option<String>;
+    /// Side: client.
+    /// The calling mod's text list `key`: the player's entries in the order the page shows
+    /// them, else its default. None when the mod registered no text list by that key.
+    #[access(WorldOnly)]
+    fn setting_text_list(&self, key: &str) -> Option<Vec<String>>;
     /// Side: client.
     /// The calling mod's old settings from `horizon-extras.txt`, when it is the official mod
     /// that took over a built-in extra (`fps_overlay`, `keystrokes`, `minimap`, `zoom`): each

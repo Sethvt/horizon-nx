@@ -21,6 +21,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   game. Nothing signed that program, so the launcher asks first and imports it only if you trust it
   (so does dropping one on the window). Imported builds are listed apart as unsigned, and no update
   replaces them.
+
+  **Joining a 26.3 server?** The **Outdated · Unsupported** label in **Installation** refers to the
+  old client build. Launch 26.4.1 and join from **Multiplayer**. Horizon has
+  [built-in support for older servers](../docs/native-client.md#older-servers).
 - **Move data to another drive**: Settings → About → Data folder → Move… copies the launcher's
   installations, downloads and account files, the game's worlds and instances, and managed native
   build data to an empty folder. Close games and servers and wait for active jobs first. The launcher
@@ -35,12 +39,12 @@ The opening, then Play ([clip](docs/opening.webm)):
   absolute pointer file for portable installations. Nonempty `HORIZON_LAUNCHER_HOME` and `HORIZON_HOME`
   still override their respective roots; remove these overrides before using Move. A missing destination
   fails explicitly instead of silently creating empty data in the default location.
-- **Play**: prepares resources as `PLAY.txt` describes (your launcher's 26.3 install, the
-  26.3 server jar from that version's own json, and Java 25) and copies its sounds from your
+- **Play**: prepares resources as `PLAY.txt` describes (your launcher's Minecraft install, the
+  server jar from that version's own json, and Java 25) and copies its sounds from your
   launcher's asset store (`horizon-prepare sounds`; a launcher install without them only
-  leaves the game silent), then starts the client. Preparing is
-  horizon-prepare: linked into the launcher, used in-process when a version ships the same
-  preparer sources, else that version's own `horizon-prepare`; versions released before it
+  leaves the game silent), then starts the client. Cancel or close the launcher to stop
+  preparation, including its Java processes. A version with matching preparer sources uses
+  the launcher's copy of `horizon-prepare`, else that version's own; versions released before it
   still prepare with their Python script and need Python 3.10+. Before importing,
   preparation reuses checksum-verified game jars and libraries from the current
   or another installed Horizon version, so the original Minecraft install is
@@ -107,6 +111,21 @@ The opening, then Play ([clip](docs/opening.webm)):
   access controls, one click changes them so friends you share with reach only the server's
   port (Remove the limit undoes it); custom access controls are never rewritten, the page gives
   the rule to add instead. Horizon never turns on Funnel.
+  **Open the router port by itself** (on Overview, off by default) asks the router to forward a
+  running server's port to this computer, with the same code Play with Friends uses (PCP, then
+  NAT-PMP, then UPnP; `crates/horizon-friends/src/portmap.rs`). The address it forwards to is that
+  of this computer's connection to the internet, so behind a VPN that carries all traffic it can
+  be the VPN's. The port is opened once the Servers page has seen the server
+  running, renewed while the server runs, asked for again a minute after a failure, and
+  removed when the server stops, the switch goes off or the launcher closes normally. Removal is
+  best effort: closing waits up to 30 seconds for it, and a router that does not answer in that
+  time keeps the mapping until its lease ends, as after a crash. Closing normally includes closing to update: the server keeps running through the update, and its port is opened
+  again when the new launcher's Servers page sees it. Only the launcher window does this, so a
+  server run from the command line, or in the background while the launcher is closed, has no
+  mapping. After a crash the router's lease (an hour) ends the mapping; on a router that only
+  gives permanent UPnP leases the port is not opened, since nothing would end it. The page says which method opened it and at which address and
+  port, or why the router did not; what the router answered is not proof that friends can join.
+  It is `router_port` in `settings.json`.
 - **Instances**: separate game folders, each with its own worlds, options and packs. The game's
   folder stays the first one, "Horizon", exactly where it was; imported and registry modpacks are
   instances too, in their own folders as before; new ones go to `instances/<name>/` in the game's
@@ -117,7 +136,9 @@ The opening, then Play ([clip](docs/opening.webm)):
   answer and No AI. In the window, **+** beside Instances makes one, the sidebar lists them by
   group (click one to play it), and Home's Instance row has Edit (name, group, icon), Copy and
   Open folder. The Instance row shows its play time and when it was last played: every run started
-  from the window or `horizon-launcher play` adds to it (`instance list` shows it too). Each
+  from the window or `horizon-launcher play` adds to it (`instance list` shows it too). Once
+  others were played too, Home and `instance list` add the time across all instances, which keeps
+  that of deleted ones. Each
   instance plays the launcher's version, which follows updates, unless the Play page's version
   picker keeps it on another installed one (to keep an old world on the version it was made
   with); picking the version marked "auto-update" lets it follow again.
@@ -188,9 +209,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   ([docs/translations.md](../docs/translations.md)); a test fails when
   the code asks `tr("…")` for a string a table lacks, or a table keeps one the code dropped.
   `horizon-launcher settings language system|<code>` (for example `en`, `fr`, `de`, `zh`, `pt-br`).
-- **Console**: Home's Console shows the game's output of this run as it comes: a search (every
-  word, any case), Follow to keep the newest line in view, Copy, and Open logs folder. Warnings
-  and errors stand out. **Share log…** uploads the log to [mclo.gs](https://mclo.gs), a paste
+- **Console**: Choose **Game** for game output or **Launcher** for startup, installation, Play
+  and data move diagnostics, even before a game has run. Both have search (every word, any
+  case), Follow to keep the newest line in view, Copy and Open logs folder. Warnings and
+  errors stand out. On **Game** only, **Share log…** uploads the log to [mclo.gs](https://mclo.gs), a paste
   service for Minecraft logs, only after the player confirms; the home folder, the user name and
   the account names are taken out first (`horizon_launcher::game_log`), and **Delete it** removes
   the paste. `horizon-launcher share-log [--instance]` and `unshare-log <id:token>`;
@@ -380,12 +402,15 @@ a `feature` label lists the change under "New" rather than bumping the minor ver
 
 Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`: the launcher's own
 binary under another name, which opens
-a per-user setup instead of the window (no administrator). It copies itself to
-`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`, makes the Start menu shortcut (and the
-desktop one if asked) and an entry in *Apps & features*, then starts the copy. `horizon-launcher-setup.exe
-setup --quiet [--dir <folder>] [--desktop-shortcut]` does the same without a window, and
-`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) takes it all away again: the
-shortcuts, the registry entries and the install folder. The game's folders are never touched, and the
+a per-user setup instead of the window (no administrator). By default it copies itself to
+`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`. Choose **Change** to install directly in
+the folder you select. Setup makes the Start menu shortcut (and the desktop one if asked) and an entry in
+*Apps & features*, then starts the copy. For scripts, `horizon-launcher-setup.exe setup --quiet
+[--dir <folder>] [--desktop-shortcut]` uses the `Horizon Launcher` subfolder unless `--dir` already names it or is where
+the launcher is installed. Without `--dir` it updates the install there is, or uses the default folder when that
+install's `horizon-launcher.exe` is gone (name its folder with `--dir` to put it back there).
+`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) removes the launcher's files,
+shortcuts and registry entries. A folder with a custom name and any unrelated files stay. The game's folders are never touched, and the
 launcher's data folder only with `--remove-data`. An installed launcher keeps updating itself, so the
 uninstaller at that path is always the newest one.
 
@@ -404,7 +429,11 @@ Elvish and PowerShell are also supported (`completions elvish` and
 or install it in your shell’s completion directory. Packagers can generate these
 files at build time and install them in the corresponding system directories.
 
-The same binary is a command-line tool; without a subcommand it opens the window. On Windows it
+The same binary is a command-line tool; without a subcommand it opens the window. On
+macOS, Horizon.app's first start links `horizon-launcher` into `~/.local/bin` and puts that folder
+on your shell's PATH (one marked line in `~/.zshrc`, `~/.bash_profile`, fish's
+`conf.d/horizon.fish` or else `~/.profile`), so Terminal finds it; `horizon-launcher cli-path
+--remove`, or the switch in Settings › About, takes it away again. On Windows it
 is a windowed program, so a desktop start opens no terminal; a subcommand writes to the terminal
 it was typed in, or to the pipes and files it was given (MCP keeps its stdio). Interactive `cmd`
 and PowerShell don't wait for a windowed program: they show the prompt again before its output
@@ -422,7 +451,7 @@ and don't set `%ERRORLEVEL%` / `$LASTEXITCODE`. Scripts that need the exit code 
     horizon-launcher links                          the Discord, sponsor and website links
     horizon-launcher game-args [<line>]             show or set the extra arguments the game starts with
     horizon-launcher update [--check]               Horizon and the launcher
-    horizon-launcher logs [--lines N] [--crash]     the end of the game's log, or its newest crash report
+    horizon-launcher logs [--lines N] [--crash|--launcher]     the game's log, its newest crash report or the launcher log
     horizon-launcher account [list]                 the Microsoft accounts signed in (* = plays)
     horizon-launcher account sign-in                sign in in your browser with a code
     horizon-launcher account sign-out <name>
@@ -543,6 +572,12 @@ Sign-in needs Horizon's own Azure app registration: its client ID is built in fr
 configured). How it works: [docs/microsoft-account.md](../docs/microsoft-account.md).
 
 ## Logs and crash reports
+
+The launcher keeps `logs/launcher.log` in its data folder, with at most three older files
+(`launcher.log.1` through `launcher.log.3`), each up to 1 MiB. `horizon-launcher logs --launcher`
+prints the newest lines. The launcher scrubs entries before writing and records step names and
+outcomes instead of arguments, paths or raw errors. This log stays separate from game log
+sharing, crash reports and data collection.
 
 The game writes its log to `logs/latest.log` in the game folder (`HORIZON_HOME`, else
 `~/.local/share/horizon`, `~/Library/Application Support/horizon` or `%APPDATA%\horizon`), and

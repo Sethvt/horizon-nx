@@ -13,6 +13,7 @@
 pub mod artifacts;
 mod check;
 pub mod exporters;
+pub mod facts;
 mod files;
 mod inventory;
 pub mod java;
@@ -24,7 +25,7 @@ mod survival;
 mod worker;
 
 pub use check::{check, missing_extras, STAMP};
-pub use files::clone_or_copy;
+pub use files::{clone_link_or_copy, clone_or_copy};
 pub use sounds::{add_assets, fonts, languages, packs, panorama, sounds, BUILT_IN_PACKS};
 
 use pyjson::Value;
@@ -59,7 +60,12 @@ pub const SCHEMA: i64 = 7;
 /// the preparer and fails when the output is not the one output-versions.txt gives this number
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
-pub const OUTPUT_VERSION: u32 = 5;
+pub const OUTPUT_VERSION: u32 = 6;
+
+/// This preparer never writes into an existing file under `assets/` or `data/`: it puts a new one in
+/// its place. Only versions whose preparer says so share those files by hard link. The launcher
+/// reads this line as it does `OUTPUT_VERSION`: keep it as it is.
+pub const REPLACES_SHARED_FILES: bool = true;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -84,9 +90,9 @@ pub fn sources_sha256(crate_dir: &Path) -> Option<String> {
         files.push((format!("src/{name}"), data));
     }
     let mut hash = sha2::Sha256::new();
-    for (name, data) in files {
+    for (name, mut data) in files {
         // Line endings as checked out: a Windows checkout's CRLF is the same source.
-        let data: Vec<u8> = data.into_iter().filter(|b| *b != b'\r').collect();
+        data.retain(|b| *b != b'\r');
         hash.update(format!("{name}\0{}\0", data.len()));
         hash.update(&data);
     }
@@ -215,6 +221,13 @@ fn same_dir(a: &Path, b: &Path) -> Result<bool, String> {
 pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let text = String::from_utf8(read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
     pyjson::loads(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The earlier manifest, or an empty document when it is absent or was left
+/// half-written (the manifest is written last and in place, so an interrupted
+/// prepare would otherwise block every later one at the read).
+fn previous_manifest(path: &Path) -> Value {
+    read_json(path).unwrap_or_else(|_| Value::Object(Vec::new()))
 }
 
 /// Whether an exporter's earlier output is still one: a killed JVM can leave
@@ -512,7 +525,6 @@ impl Run<'_> {
 
     /// `java -Xmx<heap> -cp <classes>:<classpath> dev.horizonlab.parity.<main> <args>`, or the
     /// same task on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         side: usize,
@@ -556,7 +568,6 @@ impl Run<'_> {
 
     /// Runs each exporter from the verified shared bundle, with output in
     /// the log at `log`: the shape of every exporter step.
-    #[allow(clippy::too_many_arguments)]
     fn export(
         &self,
         side: usize,
@@ -572,7 +583,6 @@ impl Run<'_> {
     }
 
     /// `export`, on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn export_on(
         &self,
         side: usize,
@@ -689,11 +699,7 @@ fn prepare_impl(
             Value::Str(digest(&oracle, "sha256")?),
         ),
     ]);
-    let previous = if manifest_path.exists() {
-        read_json(&manifest_path)?
-    } else {
-        Value::Object(Vec::new())
-    };
+    let previous = previous_manifest(&manifest_path);
     log(&format!("Checked the game files{}", took(started)));
     // The steps run on lanes of their own; their progress lines and stages come back here,
     // to `log` and `progress`.
@@ -1208,17 +1214,6 @@ fn steps(
             (run.log)(&format!("Ran the data generator{}", took(started)));
         }
 
-        // The registry and command reports, which the game reads next to these
-        // files when it serves players (a dedicated server, a LAN world): kept
-        // here too, so this folder works when it is copied or mounted alone.
-        let reports = run.local.join("datagen").join("out").join("reports");
-        for name in ["registries.json", "commands.json"] {
-            let (from, to) = (reports.join(name), root.join(name));
-            if from.is_file() && (!to.exists() || !run.same("server_sha256")) {
-                copy(&from, &to)?;
-            }
-        }
-
         // The creative inventory (creative-inventory.json): every tab built by vanilla's
         // CreativeModeTabs over the vanilla data pack's registries, with the search
         // tab's tooltip lines and tags.
@@ -1420,16 +1415,34 @@ fn extract_member(client: &mut Jar, name: &str, target: &Path) -> Result<(), Str
             return Ok(());
         }
     }
+    let data = zip_bytes(client, name)?;
     mkdir(target.parent().unwrap())?;
-    write(target, &zip_bytes(client, name)?)
+    // Replaced, never written into: another installed version may share the file
+    // (`clone_link_or_copy`).
+    match fs::remove_file(target) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", target.display()))
+        }
+        _ => {}
+    }
+    write(target, &data)
 }
 
 fn datagen_reports_missing(root: &Path) -> bool {
-    ["items.json", "registries.json", "commands.json"]
-        .iter()
-        .any(|name| !root.join(name).is_file())
+    [
+        "items.json",
+        "registries.json",
+        "commands.json",
+        "biome-parameters/overworld.json",
+        "biome-parameters/nether.json",
+    ]
+    .iter()
+    .any(|name| !reusable_export(&root.join(name)))
 }
 
+/// The registry and command reports are kept beside the other files, where the game reads them when
+/// it serves players (a dedicated server, a LAN world), so this folder works when it is copied or
+/// mounted alone.
 fn install_datagen_reports(root: &Path, reports: &Path) -> Result<(), String> {
     for name in ["registries.json", "commands.json"] {
         copy(&reports.join(name), &root.join(name))?;
@@ -1504,13 +1517,29 @@ const BLOCK_BEHAVIOR_FILES: [&str; 6] = [
 /// The chunk generator's resource bundle in `<resources>/worldgen` (see GeneratorData::load), from
 /// the jars: structure templates and the worldgen registries.
 fn worldgen_bundles(run: &Run) -> Result<(), String> {
-    (run.log)("Writing the world generator's bundle");
+    write_worldgen_bundles(
+        &run.server,
+        &run.client,
+        &run.resources.join("worldgen"),
+        run.log,
+    )
+}
+
+/// Writes the chunk generator's bundle in `out` from the `server` and `client` jars. Also
+/// `assemble`'s, which has the client jar alone and passes it for both: it holds both sides'
+/// data pack.
+pub(crate) fn write_worldgen_bundles(
+    server_jar: &Path,
+    client_jar: &Path,
+    out: &Path,
+    log: Log,
+) -> Result<(), String> {
+    (log)("Writing the world generator's bundle");
     let started = Instant::now();
-    let out = run.resources.join("worldgen");
-    mkdir(&out)?;
+    mkdir(out)?;
     // Structure templates: gzip NBT files under structure/<namespace>/<path>.nbt.
     let prefix = "data/minecraft/structure/";
-    let (server, client) = (open_zip(&run.server)?, open_zip(&run.client)?);
+    let (server, client) = (open_zip(server_jar)?, open_zip(client_jar)?);
     // zip_names gives each name once.
     let templates: Vec<String> = zip_names(&server)?
         .into_iter()
@@ -1534,7 +1563,7 @@ fn worldgen_bundles(run: &Run) -> Result<(), String> {
             &pyjson::dumps(&resources, &pyjson::COMPACT),
         )
     })?;
-    (run.log)(&format!(
+    (log)(&format!(
         "Wrote the world generator's bundle{}",
         took(started)
     ));
@@ -1744,6 +1773,27 @@ mod tests {
     }
 
     #[test]
+    fn a_half_written_manifest_resumes_as_an_empty_one() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-prepare-manifest-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let path = dir.join("horizon-resources.json");
+        // Absent, empty, or cut: the next prepare starts every step again
+        // instead of failing at the read for good.
+        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
+        write(&path, b"").unwrap();
+        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
+        write(&path, br#"{"schema": "#).unwrap();
+        assert_eq!(previous_manifest(&path), Value::Object(Vec::new()));
+        write(&path, br#"{"schema": 2}"#).unwrap();
+        assert_eq!(
+            previous_manifest(&path),
+            Value::Object(vec![("schema".into(), Value::Int("2".into()))])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn datagen_reports_are_installed_beside_resources_and_missing_reports_need_repair() {
         let dir =
             std::env::temp_dir().join(format!("horizon-prepare-reports-{}", std::process::id()));
@@ -1765,11 +1815,13 @@ mod tests {
             "{\"components\":{\"minecraft:max_stack_size\":64}}",
         )
         .unwrap();
-        write_text(
-            &reports.join("biome_parameters/minecraft/overworld.json"),
-            "{}",
-        )
-        .unwrap();
+        for table in ["overworld.json", "nether.json"] {
+            write_text(
+                &reports.join("biome_parameters/minecraft").join(table),
+                "{}",
+            )
+            .unwrap();
+        }
         install_datagen_reports(&root, &reports).unwrap();
         assert!(!datagen_reports_missing(&root));
         for name in ["registries.json", "commands.json"] {
@@ -1783,10 +1835,23 @@ mod tests {
             .get("minecraft:stone")
             .is_some());
         assert!(root.join("biome-parameters/overworld.json").is_file());
-        for name in ["registries.json", "commands.json", "items.json"] {
+        // An extra file that can't be read is no reason to run the generator again.
+        write(&root.join("biome-parameters/backup.json"), b"").unwrap();
+        for name in [
+            "registries.json",
+            "commands.json",
+            "items.json",
+            "biome-parameters/overworld.json",
+            "biome-parameters/nether.json",
+        ] {
             fs::remove_file(root.join(name)).unwrap();
             assert!(datagen_reports_missing(&root), "{name}");
             install_datagen_reports(&root, &reports).unwrap();
+            // A power cut can leave a file at its full length, all zero bytes.
+            write(&root.join(name), &[0; 64]).unwrap();
+            assert!(datagen_reports_missing(&root), "{name}");
+            install_datagen_reports(&root, &reports).unwrap();
+            assert!(!datagen_reports_missing(&root), "{name}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1949,6 +2014,9 @@ mod tests {
         assert!(!root.join("META-INF").exists());
         let damaged = root.join("assets/minecraft/textures/9.png");
         write(&damaged, &[0; 9]).unwrap();
+        // Another version's hard link to the damaged file: the repair must not write into it.
+        let shared = dir.join("shared.png");
+        fs::hard_link(&damaged, &shared).unwrap();
         fs::remove_file(root.join("assets/minecraft/textures/399.png")).unwrap();
         let kept = root.join("assets/minecraft/textures/5.png");
         let before = fs::metadata(&kept).unwrap().modified().unwrap();
@@ -1957,6 +2025,7 @@ mod tests {
             count
         );
         check();
+        assert_eq!(read(&shared).unwrap(), [0; 9]);
         assert_eq!(fs::metadata(&kept).unwrap().modified().unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }

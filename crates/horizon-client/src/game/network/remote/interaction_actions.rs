@@ -23,6 +23,9 @@ impl Game<'_> {
         if self.hands_busy() {
             return;
         }
+        if attempt == mod_api::InteractionAttempt::Press {
+            self.legacy_block_suppressed = None;
+        }
         // InputEvent.InteractionKeyMappingTriggered for the main hand: a cancel
         // ends the whole click, the off hand gets no turn.
         if let Some(swing) = self
@@ -30,12 +33,14 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                self.with_hand(Hand::Main, Game::swing_arm);
             }
+            self.suppress_legacy_block();
             return;
         }
         // An item a mod claims: its use is the mod's, and the server never hears of it.
         if self.mod_use_start() {
+            self.suppress_legacy_block();
             return;
         }
         // Resolve the crosshair once. A passing entity interaction keeps
@@ -48,7 +53,9 @@ impl Game<'_> {
     }
     pub(in crate::game) fn remote_use(&mut self, attempt: mod_api::InteractionAttempt) {
         let swings = self.swings_started;
-        self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
+        self.with_interaction_swing_scope(|game| {
+            game.with_use_animations(|game| game.remote_use_inner(attempt));
+        });
         // First-person animations: this swing was a use's (a reach, not an attack).
         if self.swings_started != swings {
             self.fp_anim.note_use_swing(self.swings_started);
@@ -66,12 +73,14 @@ impl Game<'_> {
             self.send(S::SpectatorAction(play::SpectatorAction { target }));
             return true;
         }
+        if self.cannot_attack_with_item(self.hand_strength.ticker, 0) {
+            return false;
+        }
         let spear = self
             .held()
             .and_then(|s| horizon_client::spear::Kinetic::of(&s.item));
-        if spear.is_some() && self.cannot_attack_with_item(self.hand_strength.ticker, 0) {
-            return false;
-        }
+        // Read here, as in vanilla: a mod's callback may change the held stack.
+        let animation = self.attack_animation();
         // InputEvent.InteractionKeyMappingTriggered, after the checks that stop
         // an attack: a cancel ends it there, swinging unless the mod said not to.
         if let Some(swing) = self
@@ -83,7 +92,6 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                let animation = spear.map_or(SwingAnimation::DEFAULT, |k| k.attack_animation());
                 self.swing_hand(Hand::Main, animation);
             }
             return false;
@@ -102,18 +110,18 @@ impl Game<'_> {
             }
             // ServerboundPlayerActionPacket.Action.STAB.
             self.send(S::PlayerAction(play::PlayerAction {
-                action: 8,
+                action: 9,
                 pos: [0; 3],
                 direction: 0,
                 sequence: 0,
             }));
             self.hand_strength.reset_attack();
-            self.swing_hand(Hand::Main, kinetic.attack_animation());
+            self.swing_hand(Hand::Main, animation);
             self.play_at_feet(kinetic.attack_sound);
             return true;
         }
         if self.mod_attack_targets() {
-            self.remote_swing_packet();
+            self.remote_swing_packet(animation);
             return false;
         }
         let mut instant = false;
@@ -155,7 +163,7 @@ impl Game<'_> {
             }
             self.reset_attack_strength();
         }
-        self.remote_swing_packet();
+        self.remote_swing_packet(animation);
         instant
     }
     pub(in crate::game) fn remote_start_attack(&mut self) -> bool {
@@ -174,45 +182,37 @@ impl Game<'_> {
         {
             return;
         }
+        let animation = self.attack_animation();
         let entity = self.entity_targeted();
         if down
             && !entity
             && let Some(hit) = self.pick()
         {
             let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-            let air = self.res.facts().is_air(state);
+            // Minecraft.continueAttack: the tick's block hit may already be
+            // air after an instant break. Neither continue nor stop the dig.
+            if self.res.facts().is_air(state) {
+                return;
+            }
             // InputEvent.InteractionKeyMappingTriggered, before the dig goes on:
             // a cancel digs nothing and swings unless the mod said not to.
-            let canceled = if air {
-                None
-            } else {
-                self.native_interaction(
+            if let Some(swing) = self
+                .native_interaction(
                     InteractionKey::Attack,
                     Hand::Main,
                     mod_api::InteractionAttempt::Held,
                 )
                 .canceled_swing()
-            };
-            if canceled.is_none() && !air {
-                // MultiPlayerGameMode.continueDestroyBlock starts with ensureHasSentCarriedItem.
-                self.remote_send_carried();
-            }
-            if let Some(swing) = canceled {
+            {
                 if swing {
-                    self.remote_swing_packet();
+                    self.remote_swing_packet(animation);
                 }
-            } else if self.remote_break_restricted(hit.pos) {
-                // continueDestroyBlock returned false: no swing.
-            } else if !air {
-                if self.remote_mining(false) {
-                    self.remote_swing_packet();
-                }
-            } else {
-                if let Some(r) = self.remote.as_mut() {
-                    r.destroying = None;
-                    r.is_destroying = false;
-                }
-                self.mining = None;
+                return;
+            }
+            // MultiPlayerGameMode.continueDestroyBlock starts with ensureHasSentCarriedItem.
+            self.remote_send_carried();
+            if !self.remote_break_restricted(hit.pos) && self.remote_mining(false) {
+                self.remote_swing_packet(animation);
             }
         } else {
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that

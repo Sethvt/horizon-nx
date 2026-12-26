@@ -33,18 +33,25 @@ TOOLS = {'minecraft:diamond_pickaxe minecraft:stone': (8.0, True), 'minecraft:di
          'minecraft:diamond_pickaxe minecraft:glass': (1.0, False)}
 # and ATTACK_SPEED with the main-hand item's modifier (4.0 without one).
 SPEEDS = {'minecraft:diamond_sword': 4.0 + f32(-2.4), 'minecraft:diamond_pickaxe': 4.0 + f32(-2.8),
-          'minecraft:diamond_shovel': 4.0 + f32(-3.0)}
+          'minecraft:diamond_shovel': 4.0 + f32(-3.0), 'minecraft:iron_spear': 4.0 + f32(-2.9473683834075928)}
+# The ATTACK_ANIMATION component per item (no item has an INTERACT_ANIMATION
+# of its own; the default is a WHACK for 6) and MINIMUM_ATTACK_CHARGE.
+ANIMATIONS = {'minecraft:iron_spear': {'type': 'stab', 'duration': 19}}
+MINIMUM_CHARGE = {'minecraft:iron_spear': 1.0}
 ITEMS = [None, ['minecraft:diamond_sword', 1], ['minecraft:diamond_pickaxe', 1], ['minecraft:diamond_shovel', 1],
          ['minecraft:dirt', 64], ['minecraft:dirt', 2], ['minecraft:bread', 3], ['minecraft:bow', 1], ['minecraft:shield', 1]]
 TARGETS = [(0, 64, 0), (1, 64, 0), (0, 65, 2)]
 
 
 def step(hit=('miss',), ac=0, uc=0, ad=False, ud=False, busy=False, using=False, uses=None, shrink=False, set=None,
-         rot=None):
-    """rot: the player's (xRot, yRot) from this step on (LocalPlayer.applyInput's hand sway)."""
+         rot=None, swap=True, controlled=True):
+    """rot: the player's (xRot, yRot) from this step on (LocalPlayer.applyInput's hand sway).
+    swap: ItemModelResolver.shouldPlaySwapAnimation for the held stack.
+    controlled: LocalPlayer.isControlledCamera (the player holds the camera)."""
     return dict(hit=list(hit), ac=ac, uc=uc, ad=ad, ud=ud, busy=busy, using=using,
                 uses=uses or dict(entity='pass', block='pass', item='pass'), shrink=shrink, set=set,
-                rot=None if rot is None else [lab.fbits(rot[0]), lab.fbits(rot[1])])
+                rot=None if rot is None else [lab.fbits(rot[0]), lab.fbits(rot[1])],
+                swap=swap, controlled=controlled)
 
 
 def case(steps, creative=False, main=None, off=None, blocks=None, haste=None, fatigue=None):
@@ -52,7 +59,9 @@ def case(steps, creative=False, main=None, off=None, blocks=None, haste=None, fa
                 blocks=[[*p, b] for p, b in (blocks or {}).items()], steps=steps,
                 rust=dict(blocks={k: [lab.fbits(v[0]), v[1]] for k, v in BLOCKS.items()},
                           tools={k: [lab.fbits(v[0]), v[1]] for k, v in TOOLS.items()},
-                          attack_speed={k: lab.dbits(v) for k, v in SPEEDS.items()}))
+                          attack_speed={k: lab.dbits(v) for k, v in SPEEDS.items()},
+                          minimum_attack_charge={k: lab.fbits(v) for k, v in MINIMUM_CHARGE.items()},
+                          **{'minecraft:attack_animation': ANIMATIONS}))
 
 
 def block_hit(pos, face=1):
@@ -121,6 +130,13 @@ def scenarios():
                 steps = [step()] * 25 + [step(set=dict(hand='main', stack=b), busy=busy)] + [step(busy=busy)] * 25
                 steps += [step(set=dict(hand='off', stack=a))] + [step()] * 12 + [step(ac=1)] + [step()] * 30
                 yield case(steps, False, a)
+    # A held stack whose model plays no swap animation (hand_animation_on_swap:
+    # false, which no vanilla model sets) replaces the visible stack at once;
+    # the same replacement under the default model dips (the loop above).
+    steps = [step()] * 25 + [step(set=dict(hand='main', stack=['minecraft:stick', 2]), swap=False)]
+    steps += [step(swap=False)] * 25
+    steps += [step(set=dict(hand='main', stack=['minecraft:stick', 1]))] + [step()] * 25
+    yield case(steps, False, ['minecraft:stick', 1])
     # #4124: mining a block above while jumping into reach: holding the
     # attack button, the aim is lost on the way down and found again on the
     # next jump, several times, and the block never finishes breaking.
@@ -139,6 +155,66 @@ def scenarios():
             steps = [step(block_hit(TARGETS[1]), ac=1, ad=True)] + [step(block_hit(TARGETS[1]), ad=True)] * 60 + [step(ac=1)] + [step()] * 20
             yield case(steps, False, ['minecraft:diamond_shovel', 1], blocks={TARGETS[1]: 'minecraft:dirt'}, haste=haste, fatigue=fatigue)
             yield case(steps, True, None, blocks={TARGETS[1]: 'minecraft:dirt'}, haste=haste, fatigue=fatigue)
+    # The piercing weapon guard reads the held stack's PIERCING_WEAPON
+    # component (a stack spec's third element: 'piercing' patches it on,
+    # '-piercing' removes it; a spear carries it by default): a plain spear
+    # and a patched stick pierce on every target and never break blocks,
+    # while the same spear without the component attacks and mines as a
+    # normal item (its entity clicks are left out: vanilla's attack-range
+    # check on the scripted target is not the probe's). The spear needs its
+    # minimum attack charge first, so each click waits >19 ticks of charge.
+    for main, pierces in [(['minecraft:iron_spear', 1], True), (['minecraft:iron_spear', 1, '-piercing'], False),
+                          (['minecraft:stick', 1, 'piercing'], True), (['minecraft:stick', 1], False)]:
+        steps = [step()] * 40 + [step(ac=1)] + [step()] * 25
+        if pierces:
+            steps += [step(('entity', True), ac=1)] + [step()] * 25
+        steps += [step(block_hit(TARGETS[0]), ac=1, ad=True)] + [step(block_hit(TARGETS[0]), ad=True)] * 4 + [step()] * 10
+        yield case(steps, False, main, blocks=stone)
+    # What a stack itself says of its MINIMUM_ATTACK_CHARGE goes before its
+    # item's (a stack spec's third element as a component patch). Clicks come
+    # faster than most of these charge, so refused ones stand between those
+    # that attack, at the air, an entity and a block.
+    charge, spear = 'minecraft:minimum_attack_charge', 'minecraft:iron_spear'
+    for main in [[spear, 1], [spear, 1, {'!' + charge: {}}], [spear, 1, {charge: 0.25}], [spear, 1, {charge: 0.0}],
+                 ['minecraft:diamond_sword', 1, {charge: 1.0}], ['minecraft:diamond_sword', 1, {charge: 0.6}],
+                 ['minecraft:stick', 1, {charge: 0.5}], ['minecraft:stick', 1, {charge: 1.0}]]:
+        for hit in [('miss',), ('entity', True), block_hit(TARGETS[0])]:
+            steps = [step(hit)] * 25
+            for gap in (0, 1, 2, 3, 4, 5, 7, 9, 12, 15, 18, 19, 20, 24):
+                steps += [step(hit, ac=1, ad=True)] + [step(hit)] * gap
+            for creative in (False, True):
+                yield case(steps, creative, main, blocks=stone)
+    # The patched stick pierces in creative too (no block breaking either).
+    steps = [step(ac=1)] + [step()] * 6 + [step(block_hit(TARGETS[0]), ac=1, ad=True)] + [step(block_hit(TARGETS[0]), ad=True)] * 4 + [step()] * 10
+    yield case(steps, True, ['minecraft:stick', 1, 'piercing'], blocks=stone)
+    yield from swing_cases(stone)
+
+
+def swing_cases(blocks):
+    """The arm swings the way the stack itself says: its ATTACK_ANIMATION for a left click or a block being
+    broken and its INTERACT_ANIMATION for a right click that succeeds, else its item's, else the default.
+    Every type, parts left out, no time at all, one component without the other, and the item's taken away. The
+    last uses take the stack: how it swings is asked before."""
+    attack, interact = 'minecraft:attack_animation', 'minecraft:interact_animation'
+    ways = [{'type': 'none'}, {'type': 'stab', 'duration': 17}, {'type': 'whack', 'duration': 3}, {'duration': 0}, {}]
+    patches = [{attack: a, interact: b} for a, b in zip(ways, ways[1:] + ways[:1])]
+    patches += [{attack: ways[1]}, {interact: ways[1]}, {'!' + attack: {}, '!' + interact: {}}, {}]
+    hits = [('miss',), ('entity', True), block_hit(TARGETS[0])]
+    for patch in patches:
+        for item in ('minecraft:diamond_pickaxe', 'minecraft:iron_spear', 'minecraft:stick'):
+            left = [step()] * 25
+            for hit in hits:
+                left += [step(hit, ac=1, ad=True)] + [step(hit, ad=True)] * 7 + [step(hit)] * 25
+            right = []
+            for result, shrink in [('success', False), ('server', False), ('success', True)]:
+                # An empty main hand leaves the entity and the block to the off hand: 'pass' hands on.
+                for uses in [dict(entity=result, block=result, item=result), dict(entity='pass', block='pass', item=result)]:
+                    for hit in hits:
+                        right += [step(hit, uc=1, uses=uses, shrink=shrink)] + [step(hit)] * 5
+            for creative in (False, True):
+                for haste in (None, 1):
+                    yield case(left + right, creative, [item, 1, patch], blocks=blocks, haste=haste)
+                    yield case(right, creative, None, [item, 1, patch], blocks=blocks, haste=haste)
 
 
 def turning_cases():
@@ -150,6 +226,17 @@ def turning_cases():
         steps += [step(rot=(90.0, 179.5)), step(rot=(-90.0, 185.25)), step(rot=(-12.75, 900.0))] + [step()] * 8
         steps += [step(rot=(30.0 - i, -720.0 + 33.3 * i), ac=i % 2, ad=True) for i in range(30)] + [step()] * 4
         yield case(steps, False, main)
+
+
+def camera_cases():
+    """The sway eases under the player's own view, rests while a server-held
+    camera (isControlledCamera false) holds it, then eases again on return."""
+    steps = [step(rot=(0.0, 0.0))]
+    steps += [step(rot=(0.0, 4.5 * i)) for i in range(1, 20)]
+    steps += [step(rot=(30.0, -90.0), controlled=False)] * 6
+    steps += [step(rot=(30.0, -90.0))] * 6
+    steps += [step(rot=(0.0, 180.0), controlled=False), step(rot=(0.0, 180.0))]
+    yield case(steps, False, ['minecraft:diamond_sword', 1])
 
 
 def random_cases(rng):
@@ -178,7 +265,7 @@ def make_cases(build):
     cases.mkdir(exist_ok=True)
     count = 0
     with path.open('w') as out:
-        for generator in (scenarios(), turning_cases(), random_cases(rng)):
+        for generator in (scenarios(), turning_cases(), camera_cases(), random_cases(rng)):
             for c in generator:
                 text = json.dumps(c, separators=(',', ':'))
                 out.write(text + '\n')
@@ -192,12 +279,16 @@ def main():
     scope = ('Real Minecraft.startAttack, continueAttack and startUseItem (with the attack and use part of handleKeybinds and '
              'missTime mirrored in order), MultiPlayerGameMode.startDestroyBlock, continueDestroyBlock, stopDestroyBlock, '
              'destroyBlock and attack, LivingEntity.swing with SwingState and getModifiedSwingDuration under haste and mining '
-             'fatigue, Player.getItemSwapScale and resetAttackStrengthTicker with the ticker lines of Player.tick, and '
+             'fatigue, with the ATTACK_ANIMATION and INTERACT_ANIMATION of the item, of the stack itself and without any, '
+             'Player.getItemSwapScale and resetAttackStrengthTicker with the ticker lines of Player.tick, and '
              'FirstPersonHandsAndItems.tick and itemUsed, on a LocalPlayer shell with a real Inventory, effects and attribute '
              'modifiers, over scripted clicks, held buttons, crosshair targets, item changes and use results. Level effects '
              '(particles, game events), packets and the outcome of using items on blocks, entities and the air are scripted '
-             'or absorbed; every vanilla item plays the swap animation unscaled except spears, which are not scripted. Steps also '
-             'turn the player: the real LocalPlayer.applyInput moves xBob and yBob, the hands\' lag behind the view.')
+             'or absorbed; every vanilla item plays the swap animation unscaled (the scripted spears included, at scale 1.0) '
+             'except one scripted case with a no-swap held model; spears are scripted for the piercing guard (a plain spear, '
+             'a spear with PIERCING_WEAPON removed and a stick with it patched on), with piercingAttack packet, sound and '
+             'lunge absorbed, and for MINIMUM_ATTACK_CHARGE: the item\'s own, a stack\'s and none. Steps also turn the player: the real LocalPlayer.applyInput moves xBob and yBob, the hands\' '
+             'lag behind the view, and rests them while the player does not control the camera.')
     harness.differential(
         'rust-first-person-parity', 'VanillaFirstPersonOracle', 'first_person_probe', make_cases, scope,
         sources=[lab.ROOT / 'crates/horizon-client/src/first_person.rs', lab.ROOT / 'crates/horizon-client/src/attack_strength.rs',

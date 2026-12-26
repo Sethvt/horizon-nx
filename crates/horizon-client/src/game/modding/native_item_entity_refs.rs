@@ -96,6 +96,22 @@ impl Game<'_> {
         self.item_entity_set_pickup_delay(item, i32::from(i16::MAX))
     }
 
+    /// `item_entity_return_on_cancel`: only for an item whose `item_toss` is being heard now
+    /// (`held_joins`), so a listener that asks later gets false and nothing is kept.
+    pub(super) fn item_entity_return_on_cancel(&mut self, item: ItemEntityRef) -> bool {
+        let Some(index) = self.native_item_entity_index(item) else {
+            return false;
+        };
+        let id = self.dropped[index].id;
+        if !self.native_lifecycle.held_joins.contains(&id) {
+            return false;
+        }
+        if !self.native_lifecycle.return_on_cancel.contains(&id) {
+            self.native_lifecycle.return_on_cancel.push(id);
+        }
+        true
+    }
+
     /// `ItemEntity.getAge`, including negative lifetime sentinels.
     pub(super) fn item_entity_age(&self, item: ItemEntityRef) -> Option<i32> {
         Some(self.dropped.get(self.native_item_entity_index(item)?)?.age)
@@ -135,7 +151,7 @@ impl Game<'_> {
         if self.target_level(target) != self.dim {
             return None;
         }
-        let id = u32::try_from(self.network_entity_id(target)?).ok()?;
+        let id = super::wire_entity_id_to_u32(self.network_entity_id(target)?);
         self.entity(id)
     }
 
@@ -262,7 +278,8 @@ impl Game<'_> {
     /// `remove_orb`. Returns `true` when one count of the orb was taken.
     pub(in crate::game) fn host_take_orb(&mut self, orb_id: u32) -> bool {
         use horizon_core::random::RandomSource;
-        if self.xp_delay > 0 {
+        let uuid = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
+        if self.xp_delay > 0 || self.staff_vanished(uuid) {
             return false;
         }
         let Some(index) = self.orbs.iter().position(|o| o.id == orb_id) else {
@@ -281,7 +298,10 @@ impl Game<'_> {
                 &mut orb.count,
                 &mut canceled,
             );
-            if canceled {
+            if canceled
+                || self.staff_vanished(player)
+                || self.target_removed(&crate::game::commands::Target::Orb(orb_id))
+            {
                 return false;
             }
             let Some(at) = self.orbs.iter().position(|o| o.id == orb_id) else {
@@ -567,7 +587,7 @@ mod tests {
             with_game(|game| {
                 let host = host_player_ref(game);
                 open_to_lan(game);
-                let mut g = guest(1);
+                let mut g = guest(2);
                 g.loaded = true;
                 g.placed = true;
                 let guest_uuid = g.uuid;
@@ -700,6 +720,11 @@ mod tests {
         let host_take = || {
             let mut out = (false, 0);
             with_game(|game| {
+                let body = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                );
+                game.player = Some(body.unwrap());
                 let p = game.player.as_ref().unwrap().position;
                 game.orbs.push(horizon_client::entities::ExperienceOrb::new(
                     42,

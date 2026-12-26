@@ -315,13 +315,10 @@ impl Game<'_> {
             }
         });
     }
-    /// Android took the window away: its surface goes now, while the native window still
-    /// exists, and every finger lets go.
+    /// Android took the window away (the engine drops its surface, `suspended`): every finger
+    /// lets go.
     pub(super) fn android_window_suspended(&mut self) {
         horizon_client::android_host::progress("game: suspended, surface dropped");
-        if let Some(renderer) = &mut self.renderer {
-            renderer.suspend();
-        }
         TOUCH.with(|t| {
             let mut t = t.borrow_mut();
             t.controls.clear();
@@ -330,25 +327,5 @@ impl Game<'_> {
         });
         // A controller's releases while the window is gone never come: nothing stays held.
         horizon_client::android_pads::release_all();
-    }
-    /// Android gave the window back: a new surface on it, at its size now, and a frame.
-    pub(super) fn android_window_resumed(&mut self) {
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let size = window.inner_size();
-        horizon_client::android_host::progress(&format!(
-            "game: resumed at {}x{}",
-            size.width, size.height
-        ));
-        if let Some(renderer) = &mut self.renderer
-            && renderer.detached
-            && let Err(e) = renderer.resume(size.width, size.height)
-        {
-            horizon_client::android_host::progress(&format!(
-                "game: the window's surface did not come back: {e}"
-            ));
-        }
-        window.request_redraw();
     }
 }

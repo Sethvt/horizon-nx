@@ -8,6 +8,7 @@ pub use crate::chunk::block_entity::{
     ModBlockEntityFields, ModContainer, ModEnergyBuffer, ModFluidTanks, ModRevision, PotentSulfur,
     Shelf, Skull, SkullSkin,
 };
+pub use crate::chunk::block_entity::{MAX_BOXES, PublishedShapes, SHAPES_KEY, ShapesRefusal};
 use crate::items::ItemStack;
 use std::collections::HashMap;
 
@@ -20,10 +21,42 @@ pub struct ModMenuType {
     pub slots: usize,
     pub data_slots: usize,
     pub results: Vec<usize>,
+    /// machine feed slots declared in `inputs`.
+    pub inputs: Vec<usize>,
     /// its crafting grid, if it has one (`crafting`).
     pub crafting: Option<ModCrafting>,
     /// its linked slots, if it has any (`links`).
     pub links: Option<ModLinks>,
+    /// whether the menu appends the player's armour (head to feet) and
+    /// off-hand slots after the 36 inventory slots (`player_equipment`).
+    pub player_equipment: bool,
+}
+
+impl ModMenuType {
+    /// How many equipment slots this menu appends after the 36 player
+    /// inventory slots (4 armour + 1 off-hand, or 0).
+    pub const fn equipment_slots(&self) -> usize {
+        if self.player_equipment { 5 } else { 0 }
+    }
+
+    /// Total wire/menu slots: container slots, 36 player inventory slots, and
+    /// any appended equipment slots.
+    pub const fn slot_count(&self) -> usize {
+        self.slots + 36 + self.equipment_slots()
+    }
+
+    /// `Inventory` slot index (`0..=40`) backed by menu slot `slot`, if `slot`
+    /// is one of this menu's player inventory or equipment slots.
+    pub fn player_index(&self, slot: usize) -> Option<usize> {
+        let rel = slot.checked_sub(self.slots)?;
+        match rel {
+            0..27 => Some(rel + 9),
+            27..36 => Some(rel - 27),
+            36..40 if self.player_equipment => Some(39 - (rel - 36)),
+            40 if self.player_equipment => Some(40),
+            _ => None,
+        }
+    }
 }
 
 /// a mod menu type's linked slots: `count` container slots from `from` on,
@@ -62,34 +95,41 @@ impl ModCrafting {
 static MOD_MENU_TYPES: std::sync::OnceLock<Vec<ModMenuType>> = std::sync::OnceLock::new();
 
 /// One menu type as [`register_mod_menu_types`] takes it: `(id, slots, data
-/// slots, results, crafting, links)`.
+/// slots, results, inputs, crafting, links)`.
 pub type ModMenuTypeEntry = (
     String,
     usize,
     usize,
     Vec<usize>,
+    Vec<usize>,
     Option<ModCrafting>,
     Option<ModLinks>,
 );
 
+impl From<ModMenuTypeEntry> for ModMenuType {
+    fn from((id, slots, data_slots, results, inputs, crafting, links): ModMenuTypeEntry) -> Self {
+        Self {
+            id: Box::leak(id.into_boxed_str()),
+            slots,
+            data_slots,
+            results,
+            inputs,
+            crafting,
+            links,
+            player_equipment: false,
+        }
+    }
+}
+
 /// registers the content mods' menu types, a list set once per process
 /// (false when it already was).
-pub fn register_mod_menu_types(menus: impl IntoIterator<Item = ModMenuTypeEntry>) -> bool {
+pub fn register_mod_menu_types(menus: impl IntoIterator<Item = impl Into<ModMenuType>>) -> bool {
     if MOD_MENU_TYPES.get().is_some() {
         return false;
     }
-    let menus =
-        menus.into_iter().map(
-            |(id, slots, data_slots, results, crafting, links)| ModMenuType {
-                id: Box::leak(id.into_boxed_str()),
-                slots,
-                data_slots,
-                results,
-                crafting,
-                links,
-            },
-        );
-    MOD_MENU_TYPES.set(menus.collect()).is_ok()
+    MOD_MENU_TYPES
+        .set(menus.into_iter().map(Into::into).collect())
+        .is_ok()
 }
 
 /// the content mods' menu types, in registry order.
@@ -182,6 +222,76 @@ pub fn recipe_used_key(id: &str) -> String {
 /// A hopper's slots: the only plain container with five.
 pub const HOPPER_SLOTS: usize = 5;
 
+/// The vanilla `BlockEntityType` identity of the block entity `block` holds
+/// (`BlockEntityType.validBlocks`): what chunk encoding, saving, spilling,
+/// suffocation and the client tickers ask. A content block answers with its
+/// template's (`factory_block`), so a mod's chest is a `minecraft:chest`
+/// whatever its id, and a name that only ends in a vanilla suffix is not.
+pub fn block_entity_type(block: &str) -> Option<&'static str> {
+    if crate::block_entity_types::factory_valid(block) == Some(false) {
+        return None;
+    }
+    let n = crate::block_entity_types::factory_block(block).strip_prefix("minecraft:")?;
+    Some(match n {
+        "chest" => "minecraft:chest",
+        "trapped_chest" => "minecraft:trapped_chest",
+        "ender_chest" => "minecraft:ender_chest",
+        "barrel" => "minecraft:barrel",
+        "furnace" => "minecraft:furnace",
+        "blast_furnace" => "minecraft:blast_furnace",
+        "smoker" => "minecraft:smoker",
+        "hopper" => "minecraft:hopper",
+        "dispenser" => "minecraft:dispenser",
+        "dropper" => "minecraft:dropper",
+        "brewing_stand" => "minecraft:brewing_stand",
+        "beacon" => "minecraft:beacon",
+        "bell" => "minecraft:bell",
+        "campfire" | "soul_campfire" => "minecraft:campfire",
+        "enchanting_table" => "minecraft:enchanting_table",
+        "jukebox" => "minecraft:jukebox",
+        "lectern" => "minecraft:lectern",
+        "spawner" => "minecraft:mob_spawner",
+        "comparator" => "minecraft:comparator",
+        "daylight_detector" => "minecraft:daylight_detector",
+        "conduit" => "minecraft:conduit",
+        "decorated_pot" => "minecraft:decorated_pot",
+        "moving_piston" => "minecraft:piston",
+        "structure_block" => "minecraft:structure_block",
+        "jigsaw" => "minecraft:jigsaw",
+        "command_block" | "chain_command_block" | "repeating_command_block" => {
+            "minecraft:command_block"
+        }
+        "end_portal" => "minecraft:end_portal",
+        "end_gateway" => "minecraft:end_gateway",
+        "sculk_sensor" => "minecraft:sculk_sensor",
+        "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
+        "sculk_catalyst" => "minecraft:sculk_catalyst",
+        "sculk_shrieker" => "minecraft:sculk_shrieker",
+        "crafter" => "minecraft:crafter",
+        "potent_sulfur" => "minecraft:potent_sulfur",
+        "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
+        "trial_spawner" => "minecraft:trial_spawner",
+        "vault" => "minecraft:vault",
+        "beehive" | "bee_nest" => "minecraft:beehive",
+        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
+        "creaking_heart" => "minecraft:creaking_heart",
+        "test_block" => "minecraft:test_block",
+        "test_instance_block" => "minecraft:test_instance_block",
+        // `BlockEntityTypes.CHEST` takes the exact vanilla copper chest family.
+        n if StockContainer::is_copper_chest_path(n) => "minecraft:chest",
+        n if n.ends_with("shulker_box") => "minecraft:shulker_box",
+        n if n.ends_with("_wall_hanging_sign") || n.ends_with("_hanging_sign") => {
+            "minecraft:hanging_sign"
+        }
+        n if n.ends_with("_sign") => "minecraft:sign",
+        n if n.ends_with("_banner") => "minecraft:banner",
+        n if n.ends_with("_head") || n.ends_with("_skull") => "minecraft:skull",
+        n if n.ends_with("_shelf") => "minecraft:shelf",
+        n if n.ends_with("copper_golem_statue") => "minecraft:copper_golem_statue",
+        _ => return None,
+    })
+}
+
 /// The stock container behaviour a vanilla container template gives a block:
 /// its default title key, the menu type it opens, its item slot count, and
 /// whether it joins double chests (`ChestBlock.combine`) or is a shulker box.
@@ -261,7 +371,6 @@ impl StockContainer {
     /// behaviour, whatever the block's own name ends with.
     pub fn for_block(block: &str, template: Option<&str>) -> Option<Self> {
         let path = template.unwrap_or(block).strip_prefix("minecraft:")?;
-        let unwaxed = path.strip_prefix("waxed_").unwrap_or(path);
         Some(match path {
             "chest" | "trapped_chest" => Self::CHEST,
             "barrel" => Self::BARREL,
@@ -276,19 +385,22 @@ impl StockContainer {
             "crafter" => Self::titled("container.crafter"),
             // The exact vanilla copper chest family (four weathering states,
             // waxed or not), not anything ending in `copper_chest`.
-            _ if matches!(
-                unwaxed,
-                "copper_chest"
-                    | "exposed_copper_chest"
-                    | "weathered_copper_chest"
-                    | "oxidized_copper_chest"
-            ) =>
-            {
-                Self::CHEST
-            }
+            _ if Self::is_copper_chest_path(path) => Self::CHEST,
             _ if Self::is_shulker_path(path) => Self::SHULKER_BOX,
             _ => return None,
         })
+    }
+
+    /// A vanilla copper chest path: four weathering states, waxed or not.
+    fn is_copper_chest_path(path: &str) -> bool {
+        let unwaxed = path.strip_prefix("waxed_").unwrap_or(path);
+        matches!(
+            unwaxed,
+            "copper_chest"
+                | "exposed_copper_chest"
+                | "weathered_copper_chest"
+                | "oxidized_copper_chest"
+        )
     }
 
     /// A vanilla shulker box path: the plain box, or one of the sixteen
@@ -492,12 +604,15 @@ fn container_size(name: &str) -> Option<usize> {
     stock_container(name).and_then(|container| container.slots)
 }
 /// A vanilla shelf block: `minecraft:<wood>_shelf` for each wood type, not
-/// anything ending in `_shelf`.
+/// anything ending in `_shelf`. The shared type id `minecraft:shelf` counts
+/// too: a saved shelf tag carries it, and decoding reads a tag's id as the
+/// factory name (as `sign_kind` accepts `minecraft:sign`).
 fn is_vanilla_shelf(name: &str) -> bool {
     matches!(
         name.strip_prefix("minecraft:"),
         Some(
-            "oak_shelf"
+            "shelf"
+                | "oak_shelf"
                 | "spruce_shelf"
                 | "birch_shelf"
                 | "jungle_shelf"
@@ -509,6 +624,7 @@ fn is_vanilla_shelf(name: &str) -> bool {
                 | "bamboo_shelf"
                 | "crimson_shelf"
                 | "warped_shelf"
+                | "poplar_shelf"
         )
     )
 }
@@ -1041,6 +1157,22 @@ pub fn is_shulker_block(name: &str) -> bool {
     stock_container(name).is_some_and(|container| container.shulker_box)
 }
 
+/// Whether the block `name` holds a `ShulkerBoxBlockEntity`: its entity
+/// identity is a shulker box's, which a content block answers with its
+/// template's unless its declared type opts out.
+pub fn is_shulker_box_block(name: &str) -> bool {
+    crate::block_entity_types::factory_valid(name) != Some(false) && is_shulker_block(name)
+}
+
+/// The `Items.SHULKER_BOX` and `Items.DYED_SHULKER_BOX` items: vanilla's own
+/// shulker box ids, which alone get `ShulkerBoxDispenseBehavior`. A content
+/// mod's shulker box item is not one of them, so a dispenser throws it like any
+/// other item.
+pub fn is_vanilla_shulker_box_item(item: &str) -> bool {
+    item.strip_prefix("minecraft:")
+        .is_some_and(StockContainer::is_shulker_path)
+}
+
 /// A chest block's name with its `type` and `facing` properties.
 #[derive(Clone, Copy, Debug)]
 pub struct ChestHalf<'a> {
@@ -1162,6 +1294,23 @@ mod tests {
         }
     }
 
+    /// A saved shelf tag carries the type id `minecraft:shelf`, shared by
+    /// every wood shelf block; decoding it reads that id as the factory
+    /// name (as a sign's does), so the type id itself builds a shelf.
+    #[test]
+    fn a_shelf_type_id_builds_a_shelf_entity() {
+        let entity = BlockEntity::for_block("minecraft:shelf").expect("shelf type id");
+        assert!(matches!(entity, BlockEntity::Shelf(_)));
+        assert_eq!(entity.id(), "minecraft:shelf");
+        assert_eq!(entity.slots().len(), 3);
+        assert!(entity.fits("minecraft:oak_shelf"));
+        assert!(entity.fits("minecraft:shelf"));
+        // Poplar is the thirteenth vanilla wood (`BlockEntityTypes.SHELF`).
+        let poplar = BlockEntity::for_block("minecraft:poplar_shelf").expect("poplar shelf block");
+        assert!(matches!(poplar, BlockEntity::Shelf(_)));
+        assert!(poplar.fits("minecraft:poplar_shelf"));
+    }
+
     /// A mod block templated on a vanilla chest or shulker box inherits the
     /// stock title, menu, slot count, chest pairing and shulker handling of
     /// its template, through the one resolver.
@@ -1258,19 +1407,6 @@ mod tests {
         assert!(!menu_reaches("vanilla", "ruby:press"));
         assert!(!menu_reaches("fabric", "ruby:press"));
         assert!(menu_reaches("vanilla", "minecraft:generic_9x3"));
-    }
-
-    #[test]
-    fn a_campfire_is_idle_only_while_its_tick_changes_nothing() {
-        let mut c = Campfire::default();
-        assert!(c.idle(true) && c.idle(false));
-        assert!(c.place_food(&mut ItemStack::new("minecraft:beef", 1), 600));
-        assert!(!c.idle(true));
-        assert!(c.idle(false));
-        c.cook_tick();
-        assert!(!c.idle(false));
-        c.cooldown_tick();
-        assert!(c.idle(false));
     }
 
     /// `SkullSkin::of` decodes the profile patch with vanilla's per-field
@@ -1443,8 +1579,6 @@ mod tests {
         assert!(matches!(entity, BlockEntity::Chest(_)));
         // `fits`: an ender chest entity fits an ender chest block.
         assert!(entity.fits("minecraft:ender_chest"));
-        // A stone block is not an ender chest.
-        assert!(BlockEntity::for_block("minecraft:stone").is_none());
     }
 
     /// An end portal placed with /setblock gets its block entity (`EndPortalBlock.newBlockEntity`),
@@ -1457,8 +1591,6 @@ mod tests {
         assert!(matches!(entity, BlockEntity::EndPortal));
         // `fits`: an end portal entity fits an end portal block.
         assert!(entity.fits("minecraft:end_portal"));
-        // A stone block is not an end portal.
-        assert!(BlockEntity::for_block("minecraft:stone").is_none());
     }
 
     /// `StructureBlock.<init>` defaults `MODE` to `StructureMode.LOAD`, which

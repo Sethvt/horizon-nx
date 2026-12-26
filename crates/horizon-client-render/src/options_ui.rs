@@ -5,6 +5,7 @@
 mod draw;
 mod pack_drop;
 
+use horizon_core::java_number::{float_to_string, format_fixed2};
 use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::time::Instant;
 
@@ -49,7 +50,7 @@ fn horizon_extras() -> bool {
     HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// `text` cut into lines of at most `width` characters, at spaces where it has them.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
@@ -91,10 +92,12 @@ fn mod_setting_label(setting: &crate::mod_list::NativeSetting) -> Text {
             .get(*index)
             .map_or_else(|| Text::literal(""), |o| tr(o)),
         V::Range { value, .. } => {
-            let shown = format!("{value:.2}");
+            let shown = format_fixed2(*value);
             Text::literal(shown.trim_end_matches('0').trim_end_matches('.'))
         }
         V::Color(rgb) => Text::literal(format!("#{rgb:06X}")).with_color(*rgb),
+        // Their rows are fields under the label, not a button that says the value.
+        V::Text { .. } | V::TextList { .. } => return tr(&setting.label),
     };
     Text::option_name_value(tr(&setting.label), value)
 }
@@ -144,6 +147,7 @@ pub(crate) const ACCESSIBILITY_OPTIONS: &[Opt] = &[
     Opt::MonochromeLogo,
     Opt::PanoramaSpeed,
     Opt::HideSplashTexts,
+    Opt::AllowModScreenReplacement,
     Opt::NarratorHotkey,
     Opt::RotateWithMinecarts,
     Opt::HighContrastBlockOutlines,
@@ -188,11 +192,10 @@ impl Opt {
             // Stored, but signed chat is not enforced yet.
             Opt::OnlySecureChat
                 // Saved, but no Horizon system reads them yet: no Realms, no
-                // friends list, no directional audio.
+                // friends list.
                 | Opt::RealmsNotifications
                 | Opt::InGameNotification
                 | Opt::SharePresence
-                | Opt::DirectionalAudio
                 // Saved, but nothing in rendering reads it yet.
                 | Opt::ChunkBuilder
         )
@@ -217,6 +220,7 @@ impl Opt {
             Opt::MonochromeLogo => "darkMojangStudiosBackground",
             Opt::PanoramaSpeed => "panoramaScrollSpeed",
             Opt::HideSplashTexts => "hideSplashTexts",
+            Opt::AllowModScreenReplacement => "horizonAllowModScreenReplacement",
             Opt::NarratorHotkey => "narratorHotkey",
             Opt::RotateWithMinecarts => "rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "highContrastBlockOutline",
@@ -336,6 +340,7 @@ impl Opt {
             Opt::MonochromeLogo => "options.darkMojangStudiosBackgroundColor",
             Opt::PanoramaSpeed => "options.accessibility.panorama_speed",
             Opt::HideSplashTexts => "options.hideSplashTexts",
+            Opt::AllowModScreenReplacement => "options.allowModScreenReplacement",
             Opt::NarratorHotkey => "options.accessibility.narrator_hotkey",
             Opt::RotateWithMinecarts => "options.rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "options.accessibility.high_contrast_block_outline",
@@ -351,6 +356,8 @@ impl Opt {
             Opt::PadAdaptiveTriggers => "horizon.options.adaptive_triggers",
             Opt::PadLightbar => "horizon.options.lightbar",
             Opt::PadLookSensitivity => "horizon.options.look_sensitivity",
+            Opt::PadFlickStick => "horizon.options.flick_stick",
+            Opt::PadFlickStickSensitivity => "horizon.options.flick_stick_sensitivity",
             Opt::PadPointerSpeed => "horizon.options.pointer_speed",
             Opt::PadScrollSpeed => "horizon.options.scroll_speed",
             Opt::PadRepeatDelay => "horizon.options.repeat_delay",
@@ -450,6 +457,7 @@ impl Opt {
             Opt::ChatHeightUnfocused => Kind::Slider(s.chat_height_unfocused),
             Opt::ChatLineSpacing => Kind::Slider(s.chat_line_spacing),
             Opt::PadLookSensitivity => Kind::Slider(s.controller.look_sensitivity),
+            Opt::PadFlickStickSensitivity => Kind::Slider(s.controller.flick_stick_sensitivity),
             // A strength is already 0..1: the slider's position is the value.
             Opt::PadVibrationStrength => Kind::Slider(s.controller.vibration_strength),
             Opt::PadImpulseStrength => Kind::Slider(s.controller.impulse_strength),
@@ -510,16 +518,11 @@ impl Opt {
                 "options.sharePresence.limited",
                 "options.sharePresence.all",
             ][s.file.int("sharePresence").clamp(0, 2) as usize],
-            // Options.directionalAudio: a tooltip per value.
             Opt::DirectionalAudio => {
-                if s.file.bool("directionalAudio") {
-                    "options.directionalAudio.on"
-                } else {
-                    "options.directionalAudio.off"
-                }
+                return directional_audio_tooltip(s.directional_audio()).into();
             }
             // Options.improvedTransparency's tooltip is the OIT one.
-            Opt::ImprovedTransparency => "options.improvedTransparency.oit",
+            Opt::ImprovedTransparency => "options.improvedTransparency.oitWithCloudsInFog",
             // Options.realmsNotifications: the caption's `.button` is not in its tooltip key.
             Opt::RealmsNotifications => "options.realmsNotifications",
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
@@ -658,7 +661,7 @@ impl Opt {
             }
             Opt::WheelSensitivity => generic(
                 c,
-                Text::literal(format!("{:.2}", s.mouse_wheel_sensitivity)),
+                Text::literal(format_fixed2(f64::from(s.mouse_wheel_sensitivity))),
             ),
             Opt::Volume(i) => {
                 let v = if i == 0 {
@@ -738,7 +741,7 @@ impl Opt {
                 } else {
                     Text::tr(
                         "options.chunkFade.seconds",
-                        &[&format!("{:.2}", s.chunk_fade)],
+                        &[&format_fixed2(f64::from(s.chunk_fade))],
                     )
                 }
             }
@@ -764,14 +767,20 @@ impl Opt {
                 chat_px(c, (s.chat_height_unfocused * 160.0 + 20.0).floor())
             }
             Opt::ChatLineSpacing => percent(c, f64::from(s.chat_line_spacing)),
+            // Options.notificationDisplayTime passes the number itself, not a
+            // fixed-precision string. Keep the stored tenth's shortest spelling.
             Opt::NotificationDisplayTime => generic(
                 c,
                 Text::tr(
                     "options.multiplier",
-                    &[&format!("{:.1}", s.notification_display_time)],
+                    &[&float_to_string(s.notification_display_time)],
                 ),
             ),
             Opt::PadLookSensitivity => percent(c, f64::from(2.0 * s.controller.look_sensitivity)),
+            Opt::PadFlickStick => generic(c, on_off(s.controller.flick_stick)),
+            Opt::PadFlickStickSensitivity => {
+                percent(c, f64::from(2.0 * s.controller.flick_stick_sensitivity))
+            }
             Opt::PadPointerSpeed => percent(c, f64::from(s.controller.pointer_speed)),
             Opt::PadScrollSpeed => percent(c, f64::from(s.controller.scroll_speed / 12.0)),
             Opt::PadRepeatDelay | Opt::PadRepeatInterval => generic(
@@ -830,6 +839,9 @@ impl Opt {
             Opt::HideLightningFlashes => on_off(s.file.bool("hideLightningFlashes")),
             Opt::MonochromeLogo => on_off(s.file.bool("darkMojangStudiosBackground")),
             Opt::HideSplashTexts => on_off(s.file.bool("hideSplashTexts")),
+            Opt::AllowModScreenReplacement => {
+                on_off(s.file.bool("horizonAllowModScreenReplacement"))
+            }
             Opt::HideMatchedNames
             | Opt::OnlySecureChat
             | Opt::SaveChatDrafts
@@ -872,7 +884,7 @@ impl Opt {
             ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
             Opt::GraphicsBackend => tr(match s.horizon.api {
                 crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
-                crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkan",
+                crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkanNonExperimental",
                 _ => "options.graphicsApi.default",
             }),
             Opt::SmoothLighting => on_off(s.smooth_lighting),
@@ -995,6 +1007,7 @@ impl Opt {
                 GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
                 GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
                 GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
+                GlyphStyle::Steam => "horizon.options.glyphs.steam",
             }),
             Opt::PadNintendoButtons => tr(if s.controller.nintendo_letters {
                 "horizon.options.nintendo_buttons.letter"
@@ -1091,6 +1104,7 @@ impl Opt {
             Opt::ChatHeightUnfocused => s.chat_height_unfocused = v,
             Opt::ChatLineSpacing => s.chat_line_spacing = v,
             Opt::PadLookSensitivity => s.controller.look_sensitivity = v,
+            Opt::PadFlickStickSensitivity => s.controller.flick_stick_sensitivity = v,
             Opt::PadPointerSpeed => s.controller.pointer_speed = step(25.0, 300.0) / 100.0,
             Opt::PadScrollSpeed => s.controller.scroll_speed = step(1.0, 36.0),
             Opt::PadRepeatDelay => s.controller.repeat_delay = step(100.0, 1000.0) / 1000.0,
@@ -1157,6 +1171,7 @@ impl Opt {
             Opt::TextBackground
             | Opt::HideLightningFlashes
             | Opt::HideSplashTexts
+            | Opt::AllowModScreenReplacement
             | Opt::HighContrastBlockOutlines
             | Opt::MonochromeLogo
             | Opt::HideMatchedNames
@@ -1220,8 +1235,7 @@ impl Opt {
                     (at + 1) % count
                 }];
                 s.horizon.api = api;
-                s.horizon.watchdog_api = None;
-                s.horizon.watchdog_driver = None;
+                s.horizon.clear_api_holds();
                 s.file.set_name(
                     "preferredGraphicsBackend",
                     match api {
@@ -1330,6 +1344,7 @@ impl Opt {
             Opt::PadAdaptiveTriggers => {
                 s.controller.adaptive_triggers = !s.controller.adaptive_triggers
             }
+            Opt::PadFlickStick => s.controller.flick_stick = !s.controller.flick_stick,
             Opt::PadInvertX => s.controller.invert_x = !s.controller.invert_x,
             Opt::PadInvertY => s.controller.invert_y = !s.controller.invert_y,
             Opt::PadCraftOnServers => {
@@ -1352,7 +1367,7 @@ impl Opt {
                     .iter()
                     .position(|g| *g == s.controller.glyphs)
                     .unwrap_or(0) as u8;
-                s.controller.glyphs = GlyphStyle::ALL[usize::from(next(i, 4))];
+                s.controller.glyphs = GlyphStyle::ALL[usize::from(next(i, 5))];
             }
             Opt::PadGameplayGuide => {
                 let all = gamepad::GuideDetail::ALL;
@@ -1469,7 +1484,7 @@ fn set_filtering(s: &mut Settings, anisotropy_bit: i32, filtering: i32) {
 }
 
 /// `Options.preferredGraphicsBackend`'s tooltip: the restart note once the choice differs from
-/// the startup one, the description, and Vulkan's warning.
+/// the startup one, then the description.
 fn graphics_api_tooltip(s: &Settings) -> Text {
     let line = |key: &str| lang::get_or(key, key);
     let mut lines = Vec::new();
@@ -1478,10 +1493,6 @@ fn graphics_api_tooltip(s: &Settings) -> Text {
         lines.push(String::new());
     }
     lines.push(line("options.graphicsApi.tooltip"));
-    if s.horizon.api == crate::graphics::GraphicsApi::Vulkan {
-        lines.push(String::new());
-        lines.push(line("options.graphicsApi.tooltip.vulkan"));
-    }
     Text::literal(lines.join("\n"))
 }
 
@@ -1634,8 +1645,6 @@ pub enum Page {
     /// Horizon Settings: every page Horizon adds, as a mod's settings
     /// screen hangs off vanilla's Options.
     Horizon,
-    /// Replay Studio: saved recordings browser and 3D video editor launcher.
-    Studio,
     /// AI Agent: agent control on or off, whether an agent is connected, the connection details.
     Agent,
     /// SkinCustomizationScreen: the skin layers and Main Hand.
@@ -1670,7 +1679,12 @@ pub(crate) enum Act {
     ResetModKey(usize, usize),
     /// Setting `.1` of native mod `.0`'s page clicked: a toggle, choice or colour steps on.
     NativeSetting(usize, usize),
-    PageRow(usize, usize),
+    /// Entry `.2` of the text or text list setting `.1` of native mod `.0`: its text field.
+    NativeField(usize, usize, usize),
+    /// A text list's add button.
+    NativeAdd(usize, usize),
+    /// A text list's button that removes entry `.2`.
+    NativeRemove(usize, usize, usize),
     /// Browse mods: the page of listing `.0` of `mod_browser`.
     ModProject(usize),
     /// The open project page's Install or Update.
@@ -1721,6 +1735,14 @@ enum WKind {
         selected: bool,
         code: String,
     },
+    /// A text field of a native mod's setting (`Act::NativeField`).
+    Field {
+        value: String,
+        max_len: usize,
+        act: Act,
+        /// What the narrator calls it.
+        message: String,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Widget {
@@ -1755,6 +1777,7 @@ fn focus_id(i: usize, wd: &Widget) -> FocusId {
         } => FocusId::Cycle(*opt),
         WKind::Button { act, .. } if *act != Act::None => FocusId::Act(act.clone()),
         WKind::LanguageRow { code, .. } => FocusId::Lang(code.clone()),
+        WKind::Field { act, .. } => FocusId::Act(act.clone()),
         _ => FocusId::Index(i),
     }
 }
@@ -1769,7 +1792,7 @@ fn matches_focus(id: &FocusId, i: usize, wd: &Widget) -> bool {
                 ..
             },
         ) => a == opt,
-        (FocusId::Act(a), WKind::Button { act, .. }) => a == act,
+        (FocusId::Act(a), WKind::Button { act, .. } | WKind::Field { act, .. }) => a == act,
         (FocusId::Lang(a), WKind::LanguageRow { code, .. }) => a == code,
         (FocusId::Index(idx), _) => *idx == i,
         _ => false,
@@ -1862,10 +1885,6 @@ pub enum Event {
     ListMusicTracks,
     /// A Music page row: play this track of this event now.
     PlayMusicTrack(String, String),
-    /// Open the recordings folder in the system file browser.
-    OpenStudioFolder,
-    /// Start playback from the selected Studio recording.
-    OpenStudioReplay(std::path::PathBuf),
 }
 /// A row of the Music page: the track, and the pool it is played from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1916,6 +1935,12 @@ pub struct OptionsUi {
     language_choice: Option<String>,
     language_search: ui::EditBox,
     pub(crate) settings_search: ui::EditBox,
+    /// The box of the mod text field last focused, by (mod, setting, entry).
+    native_box: Option<((usize, usize, usize), ui::EditBox)>,
+    /// That box holds typed text the setting doesn't have yet.
+    native_typed: bool,
+    /// The button is held since a press on a mod's field: moving the pointer selects.
+    native_drag: bool,
     /// Browse mods: the registry's projects, filled by the game.
     pub mod_browser: crate::mod_browser::ModBrowser,
     /// The project whose page is open (`Page::ModProject`).
@@ -1963,6 +1988,8 @@ pub struct OptionsUi {
     controller: shell::Shell<crate::controller_ui::ControllerScreen>,
     /// Horizon Extras, on the settings shell.
     pub(crate) extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
+    /// A registered page of its own, on the settings shell.
+    pub(crate) added: shell::Shell<crate::extras_ui::AddedScreen>,
     /// The radial menu's pages, on the settings shell.
     radial: shell::Shell<crate::radial_editor::RadialScreen>,
     /// The list of actions for one of the radial menu's slots.
@@ -1979,7 +2006,6 @@ pub struct OptionsUi {
     /// The window as calibration found it before making it fullscreen (the game keeps it).
     pub calibration_window: Option<crate::hdr_calibration::WindowState>,
     pub split_setup: crate::split_ui::SplitUi,
-    pub studio: crate::studio_ui::StudioUi,
     /// The AI Agent page's status lines (set by the game while it shows).
     pub agent_status: Vec<String>,
     /// A repro recording is running: the AI Agent page's button says stop.
@@ -1992,6 +2018,10 @@ pub struct OptionsUi {
     /// from anywhere (`wheel`). A click focuses its widget too, for the highlight,
     /// but vanilla's wheel ignores that: only the hovered widget then reacts.
     focus_from_keyboard: bool,
+    /// The shared keyboard/pad focus, which hides behind the pointer.
+    pub nav_focus: Option<[f32; 4]>,
+    /// `Minecraft.getLastInputType().isMouse()`.
+    pub mouse_input: bool,
     /// Whether a focused slider is in value-editing mode (`AbstractSliderButton.canChangeValue`).
     pub(crate) can_change_value: bool,
     /// The current GUI size (w, h).
@@ -2003,6 +2033,7 @@ pub struct OptionsUi {
     pub split_guest: bool,
     /// Splitscreen: the first player's sound device, the one a guest's row shows.
     split_output: String,
+    split_directional: bool,
     /// The list's rows as last laid out: each row's top and bottom (GUI
     /// pixels), for the narration's row under the mouse.
     row_bands: Vec<[f32; 2]>,
@@ -2047,6 +2078,9 @@ impl Default for OptionsUi {
             language_choice: None,
             language_search: search,
             settings_search,
+            native_box: None,
+            native_typed: false,
+            native_drag: false,
             mod_browser: Default::default(),
             mod_project: String::new(),
             mods_note: None,
@@ -2070,6 +2104,7 @@ impl Default for OptionsUi {
             graphics: Default::default(),
             controller: Default::default(),
             extras: Default::default(),
+            added: Default::default(),
             radial: Default::default(),
             radial_pick: Default::default(),
             shader: Default::default(),
@@ -2079,17 +2114,19 @@ impl Default for OptionsUi {
             calibration: None,
             calibration_window: None,
             split_setup: Default::default(),
-            studio: Default::default(),
             agent_status: Vec::new(),
             agent_recording: false,
             music_groups: Vec::new(),
             focus: None,
             focus_from_keyboard: false,
+            nav_focus: None,
+            mouse_input: false,
             can_change_value: false,
             size: (427.0, 240.0),
             framebuffer: [1280, 720],
             split_guest: false,
             split_output: String::new(),
+            split_directional: false,
             row_bands: Vec::new(),
             wide_extras: Vec::new(),
             rev: 0,
@@ -2169,10 +2206,43 @@ enum Row {
     /// A line of grey text (a path).
     Note(String),
     Buttons(Widget, Option<Widget>),
+    /// A text setting (its label, then its field) or a text list's entry (its field, then its
+    /// remove button).
+    Field {
+        label: Option<Text>,
+        field: Widget,
+        remove: Option<Widget>,
+    },
+    /// A keybind row on a list page (label, change button, reset button).
+    Key {
+        label: Text,
+        change: Widget,
+        reset: Widget,
+    },
 }
+/// `Options.directionalAudio`: a tooltip per displayed value.
+fn directional_audio_tooltip(enabled: bool) -> &'static str {
+    if enabled {
+        "options.directionalAudio.on.tooltip"
+    } else {
+        "options.directionalAudio.off.tooltip"
+    }
+}
+
 /// A widget's tooltip (`setTooltip`), unwrapped: drawn while hovered, and
 /// its narration's hint.
-fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
+fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
+    if let WKind::Field {
+        act: Act::NativeField(i, j, _),
+        ..
+    } = &wd.kind
+    {
+        let key = u16::try_from(*i)
+            .ok()
+            .zip(u16::try_from(*j).ok())
+            .map(|(i, j)| Opt::ModSetting(i, j).tooltip_key(s))?;
+        return lang::has(&key).then(|| tr(&key));
+    }
     let WKind::Button { act, .. } = &wd.kind else {
         let WKind::Slider { opt, .. } = &wd.kind else {
             return None;
@@ -2193,6 +2263,9 @@ fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
         tip = Some(tr(text));
     }
     let key = match act {
+        Act::Cycle(Opt::DirectionalAudio) if ui.split_guest => {
+            Some(directional_audio_tooltip(ui.split_directional).into())
+        }
         Act::Cycle(opt) => Some(opt.tooltip_key(s)),
         // A toggle, choice or colour button carries its setting's tooltip, like its slider.
         Act::NativeSetting(i, j) => u16::try_from(*i)
@@ -2213,7 +2286,6 @@ fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
     }
     match act {
         Act::Cycle(opt) if !opt.available() => Some(tr("horizon.options.unavailable")),
-        Act::PageRow(page, row) => pages::tooltip(*page, *row),
         Act::ModKey(i, k) => {
             let installed = s.mods.installed.get(*i)?;
             let mapping = installed.native.as_ref()?.mappings.get(*k)?;
@@ -2284,6 +2356,7 @@ fn option_value(opt: Opt, s: &Settings) -> String {
 /// bind's buttons `narrator.controls.*`, its tooltip as a hint; a list row's
 /// widget belongs to the list keyed `list`.
 fn narrate_widget(
+    ui: &OptionsUi,
     n: &mut crate::widgets::Narratable,
     s: &Settings,
     wd: &Widget,
@@ -2354,7 +2427,7 @@ fn narrate_widget(
             _ => {}
         }
     }
-    n.hint = tooltip_text(s, wd).map(|tip| tip.plain());
+    n.hint = tooltip_text(ui, s, wd).map(|tip| tip.plain());
     if wd.list {
         // Stable while the list scrolls: its row and column.
         n.key = crate::widgets::key_of(&(list, wd.row, wd.x.round() as i32));
@@ -2433,11 +2506,130 @@ impl OptionsUi {
                     .as_ref()
                     .is_some_and(|p| p.search_focused()),
                 Page::ControllerRadialName => self.radial_name_typing(),
+                Page::NativeMod(_) => self.focused_field().is_some(),
                 _ => match self.shell() {
                     Some(shell) => shell.typing(),
                     None => self.settings_search_active(),
                 },
             }
+    }
+    /// The mod text field with the focus, by (mod, setting, entry).
+    fn focused_field(&self) -> Option<(usize, usize, usize)> {
+        match (self.page(), &self.focus) {
+            (Page::NativeMod(_), Some(FocusId::Act(Act::NativeField(i, j, k)))) => {
+                Some((*i, *j, *k))
+            }
+            _ => None,
+        }
+    }
+    /// The box of the focused mod text field.
+    fn focused_box(&mut self) -> Option<&mut ui::EditBox> {
+        let at = self.focused_field()?;
+        self.native_box
+            .as_mut()
+            .filter(|(key, _)| *key == at)
+            .map(|(_, edit)| edit)
+    }
+    /// Makes the focused field's box, or makes it again when the setting changed elsewhere.
+    fn sync_field(&mut self, s: &Settings) {
+        use crate::mod_list::NativeSettingValue as V;
+        let Some(at @ (i, j, k)) = self.focused_field() else {
+            self.native_box = None;
+            return;
+        };
+        let setting = u16::try_from(i)
+            .ok()
+            .zip(u16::try_from(j).ok())
+            .and_then(|(i, j)| mod_setting(s, i, j));
+        let found = match setting.map(|m| &m.value) {
+            Some(V::Text { value, max_len }) => Some((value, *max_len)),
+            Some(V::TextList {
+                values, max_len, ..
+            }) => values.get(k).map(|value| (value, *max_len)),
+            _ => None,
+        };
+        let Some((value, max_len)) = found else {
+            self.native_box = None;
+            return;
+        };
+        if self
+            .native_box
+            .as_ref()
+            .is_none_or(|(key, edit)| *key != at || edit.value != *value)
+        {
+            let mut edit = ui::EditBox::new(0.0, 0.0, 150.0, 20.0);
+            edit.max_length = max_len;
+            // Set whole: typing's character filter would drop what the setting keeps.
+            edit.value.clone_from(value);
+            edit.move_cursor_to_end(false);
+            edit.focused = true;
+            self.native_box = Some((at, edit));
+        }
+    }
+    /// Puts text typed into a mod's field (`type_text`, `shortcut`, a key) into its setting,
+    /// answering with the event that has the game keep it.
+    pub fn take_typed(&mut self, s: &mut Settings) -> Vec<Event> {
+        use crate::mod_list::NativeSettingValue as V;
+        if !std::mem::take(&mut self.native_typed) {
+            return Vec::new();
+        }
+        let Some(((i, j, k), edit)) = &self.native_box else {
+            return Vec::new();
+        };
+        let (i, j, k, typed) = (*i, *j, *k, edit.value.clone());
+        let Some(setting) = s
+            .mods
+            .installed
+            .get_mut(i)
+            .and_then(|m| m.native.as_mut())
+            .and_then(|page| page.settings.get_mut(j))
+        else {
+            return Vec::new();
+        };
+        let value = match &mut setting.value {
+            V::Text { value, .. } => value,
+            V::TextList { values, .. } => match values.get_mut(k) {
+                Some(value) => value,
+                None => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        if *value == typed {
+            return Vec::new();
+        }
+        *value = typed;
+        self.relayout();
+        vec![Event::NativeSetting(i, j)]
+    }
+    /// A text list's add or remove button. Adding focuses the new, empty entry.
+    fn change_list(&mut self, s: &mut Settings, act: &Act) -> Vec<Event> {
+        let (Act::NativeAdd(i, j) | Act::NativeRemove(i, j, _)) = *act else {
+            return Vec::new();
+        };
+        let Some(crate::mod_list::NativeSettingValue::TextList { values, most, .. }) = s
+            .mods
+            .installed
+            .get_mut(i)
+            .and_then(|m| m.native.as_mut())
+            .and_then(|page| page.settings.get_mut(j))
+            .map(|setting| &mut setting.value)
+        else {
+            return Vec::new();
+        };
+        self.native_box = None;
+        match *act {
+            Act::NativeRemove(_, _, k) if k < values.len() => {
+                values.remove(k);
+                self.focus = None;
+            }
+            Act::NativeAdd(..) if values.len() < *most => {
+                values.push(String::new());
+                self.focus = Some(FocusId::Act(Act::NativeField(i, j, values.len() - 1)));
+                self.sync_field(s);
+            }
+            _ => return Vec::new(),
+        }
+        vec![Event::NativeSetting(i, j)]
     }
     /// Jump straight to a page (control socket / tests).
     pub fn show(&mut self, page: Page) {
@@ -2529,6 +2721,7 @@ impl OptionsUi {
         self.push(page);
         self.in_world = in_world;
         self.selected_key = None;
+        self.selected_mod_key = None;
         self.pending_mod_key = None;
     }
     fn push(&mut self, page: Page) {
@@ -2574,9 +2767,6 @@ impl OptionsUi {
         }
         if page == Page::SplitProfiles {
             self.split_profiles.reset();
-        }
-        if page == Page::Studio {
-            self.studio.refresh();
         }
     }
     /// Picks a shader pack (empty for none) through the Shader Packs screen's path: saves any
@@ -2646,7 +2836,6 @@ impl OptionsUi {
             Page::Pvp => "horizon.pages.pvp",
             Page::Credits => "credits_and_attribution.screen.title",
             Page::Horizon => "horizon.pages.settings",
-            Page::Studio => "horizon.pages.studio",
             Page::Agent => "horizon.pages.agent",
             Page::SplitProfiles => "horizon.pages.split_profiles",
             Page::SplitSetup => "horizon.pages.split_setup",
@@ -2828,6 +3017,55 @@ impl OptionsUi {
         }
         rows
     }
+    /// A native mod's keybind row (`Act::ModKey` + `Act::ResetModKey`), sharing
+    /// binding lookup, formatting, conflict highlighting, and capture state
+    /// between Options > Controls > Key Binds and the mod's Config page.
+    pub(super) fn mod_key_row(
+        &self,
+        s: &Settings,
+        i: usize,
+        k: usize,
+    ) -> Option<(Text, Widget, Widget)> {
+        let m = s.mods.installed.get(i)?;
+        let mapping = m.native.as_ref()?.mappings.get(k)?;
+        let (key, modifiers) = s.mods.binding(
+            &m.id,
+            &mapping.id,
+            (mapping.key.as_str(), mapping.modifiers),
+        );
+        let at_default = key == mapping.key && modifiers == mapping.modifiers;
+        let mut message = binding_text(&key, modifiers);
+        if !key_conflicts(
+            s,
+            &m.id,
+            &mapping.id,
+            &key,
+            modifiers,
+            mapping.context,
+            at_default,
+        )
+        .is_empty()
+        {
+            message = Text::literal("[ ")
+                .append(message.with_color(text::WHITE))
+                .append(" ]")
+                .with_color(text::YELLOW);
+        }
+        if self.selected_key == Some(MOD_KEY) && self.selected_mod_key == Some((i, k)) {
+            message = Text::literal("> ")
+                .append(message.with_style(&Style {
+                    color: Some(text::WHITE),
+                    underlined: Some(true),
+                    ..Style::default()
+                }))
+                .append(" <")
+                .with_color(text::YELLOW);
+        }
+        let change = button(0.0, 0.0, 75.0, message, Act::ModKey(i, k));
+        let reset = button(0.0, 0.0, 50.0, tr("controls.reset"), Act::ResetModKey(i, k));
+        let reset = if at_default { inactive(reset) } else { reset };
+        Some((tr(&mapping.label), change, reset))
+    }
     /// A native mod's page: its name, its keys as Key Binds rows (the
     /// player's choice, else the default), then its buttons.
     fn native_rows(&self, s: &Settings, i: usize) -> Vec<Row> {
@@ -2838,6 +3076,15 @@ impl OptionsUi {
         let Some(page) = &m.native else {
             return rows;
         };
+        for k in 0..page.mappings.len() {
+            if let Some((label, change, reset)) = self.mod_key_row(s, i, k) {
+                rows.push(Row::Key {
+                    label,
+                    change,
+                    reset,
+                });
+            }
+        }
         let visible = page.visible_settings();
         // Settings sharing a category draw under one heading, even when registrations
         // interleave categories: groups in first-appearance order, registration order
@@ -2860,6 +3107,60 @@ impl OptionsUi {
             for ((j, setting), &shown) in page.settings.iter().enumerate().zip(&visible) {
                 if !shown || setting.category.as_deref() != group {
                     continue;
+                }
+                let field = |k: usize, value: &str, max_len: usize, w: f32| Widget {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: 20.0,
+                    kind: WKind::Field {
+                        value: value.to_owned(),
+                        max_len,
+                        act: Act::NativeField(i, j, k),
+                        message: tr(&setting.label).plain(),
+                    },
+                    list: false,
+                    row: 0,
+                };
+                match &setting.value {
+                    crate::mod_list::NativeSettingValue::Text { value, max_len } => {
+                        rows.push(Row::Field {
+                            label: Some(tr(&setting.label)),
+                            field: field(0, value, *max_len, 150.0),
+                            remove: None,
+                        });
+                        continue;
+                    }
+                    crate::mod_list::NativeSettingValue::TextList {
+                        values,
+                        max_len,
+                        most,
+                    } => {
+                        rows.push(Row::Heading(setting.label.clone()));
+                        for (k, value) in values.iter().enumerate() {
+                            let remove = Text::literal("x");
+                            rows.push(Row::Field {
+                                label: None,
+                                field: field(k, value, *max_len, 285.0),
+                                remove: Some(button(
+                                    0.0,
+                                    0.0,
+                                    20.0,
+                                    remove,
+                                    Act::NativeRemove(i, j, k),
+                                )),
+                            });
+                        }
+                        let add = button(0.0, 0.0, 310.0, Text::literal("+"), Act::NativeAdd(i, j));
+                        let add = if values.len() < *most {
+                            add
+                        } else {
+                            inactive(add)
+                        };
+                        rows.push(Row::Buttons(add, None));
+                        continue;
+                    }
+                    _ => {}
                 }
                 let widget = match (&setting.value, u16::try_from(i), u16::try_from(j)) {
                     (crate::mod_list::NativeSettingValue::Range { .. }, Ok(i), Ok(j)) => Widget {
@@ -3134,7 +3435,7 @@ impl OptionsUi {
                 // Horizon's macOS-only Shift-scroll fix (MC-266429), after
                 // vanilla's rows and off by default. A whole row: the caption
                 // is long in every language.
-                if cfg!(target_os = "macos") {
+                if horizon_extras() && cfg!(target_os = "macos") {
                     rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
                 }
                 // Horizon's controller page, after vanilla's rows.
@@ -3188,11 +3489,7 @@ impl OptionsUi {
             Page::ModBrowser => self.mod_browser_rows(),
             Page::ModProject => self.mod_project_rows(),
             Page::NativeMod(i) => self.native_rows(s, i),
-            Page::Added(i) => self.added_rows(i),
-            _ => {
-                let _ = s;
-                Vec::new()
-            }
+            _ => Vec::new(),
         }
     }
     /// `OptionsList.addHeader` (and `KeyBindsList.CategoryEntry`): a section
@@ -3368,25 +3665,6 @@ impl OptionsUi {
                 }
             };
         }
-        if self.page() == Page::Studio {
-            if right || drag {
-                return Vec::new();
-            }
-            use crate::studio_ui::StudioAction;
-            return match self.studio.click((x, y), size) {
-                StudioAction::None => Vec::new(),
-                StudioAction::Refresh => vec![Event::ButtonClick],
-                StudioAction::OpenReplay(path) => {
-                    vec![Event::ButtonClick, Event::OpenStudioReplay(path)]
-                }
-                StudioAction::OpenFolder => vec![Event::ButtonClick, Event::OpenStudioFolder],
-                StudioAction::Back => {
-                    let mut events = vec![Event::ButtonClick];
-                    events.extend(self.back(s));
-                    events
-                }
-            };
-        }
         if self.page() == Page::HdrCalibration
             && let Some(c) = &mut self.calibration
         {
@@ -3399,11 +3677,13 @@ impl OptionsUi {
         if self.page() == Page::ControllerRadialName {
             return self.click_radial_name(s, atlas, (x, y), size, drag || right);
         }
+        // Waiting on a controller button: a click cancels the wait, on a registered
+        // page as on a shell one, and the waiting highlight leaves the layout.
+        if !drag && self.selected_pad_action.take().is_some() {
+            self.relayout();
+            return Vec::new();
+        }
         if self.shell().is_some() {
-            // Waiting on a controller button: a click cancels the wait.
-            if !drag && self.selected_pad_action.take().is_some() {
-                return Vec::new();
-            }
             // Waiting on a key: a mouse button binds, as on Key Binds.
             if self.selected_key.is_some() && !drag {
                 let button = if right {
@@ -3536,6 +3816,12 @@ impl OptionsUi {
             }
         }
         if drag {
+            if self.native_drag
+                && let Some(edit) = self.focused_box()
+            {
+                edit.drag_to(atlas, x);
+                return events;
+            }
             if let Some(previous_y) = self.scrollbar_drag_y {
                 if let Some((_, thumb)) = ui::scrollbar_thumb(top, bottom, content, self.scroll) {
                     let max = content - (bottom - top);
@@ -3598,6 +3884,7 @@ impl OptionsUi {
             }
             // A click focuses the widget for its highlight only: vanilla's wheel
             // steps a keyboard-focused widget from anywhere, not a clicked one.
+            let had_focus = self.focus == Some(focus_id(wd_idx, wd));
             self.focus = Some(focus_id(wd_idx, wd));
             self.focus_from_keyboard = false;
             match &wd.kind {
@@ -3667,7 +3954,10 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
-                        Act::PageRow(p, r) => events.extend(self.page_act(*p, *r, self.shift)),
+                        Act::NativeAdd(..) | Act::NativeRemove(..) => {
+                            events.extend(self.change_list(s, act));
+                        }
+                        Act::NativeField(..) => {}
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods
@@ -3715,6 +4005,23 @@ impl OptionsUi {
                     self.slider_value = Some((*opt, v, Instant::now()));
                     drag_slider(*opt, s, v, &mut events);
                 }
+                WKind::Field { .. } => {
+                    self.can_change_value = false;
+                    if !had_focus {
+                        self.native_box = None;
+                    }
+                    self.sync_field(s);
+                    let shift = self.shift;
+                    if let Some(edit) = self.focused_box() {
+                        [edit.x, edit.y, edit.width, edit.height] = [wd.x, wd.y, wd.w, wd.h];
+                        // An unfocused field shows its start: the press lands in what is shown.
+                        if !had_focus {
+                            edit.key(winit::keyboard::KeyCode::Home, false, false);
+                        }
+                        edit.click(atlas, x, shift, false);
+                        self.native_drag = true;
+                    }
+                }
                 WKind::LanguageRow { code, .. } => {
                     self.can_change_value = false;
                     if self.language_choice.as_deref() == Some(code.as_str()) {
@@ -3740,6 +4047,7 @@ impl OptionsUi {
     }
     pub fn release(&mut self) -> Vec<Event> {
         self.scrollbar_drag_y = None;
+        self.native_drag = false;
         if let Some(p) = &mut self.pack_screen {
             p.release();
         }
@@ -3792,20 +4100,12 @@ impl OptionsUi {
         if opt == Opt::Preset {
             apply_preset(s);
         }
-        if opt == Opt::HighContrast {
-            // Options.highContrast: the built-in pack follows the option.
-            let on = s.resource_packs.iter().any(|id| id == "high_contrast");
-            if on != s.high_contrast {
-                s.resource_packs.retain(|id| id != "high_contrast");
-                if s.high_contrast {
-                    s.resource_packs.push("high_contrast".into());
-                }
-                // PackSelectionScreen reads the repository each time it
-                // opens: the next one starts from this selection.
-                self.pack_selection = s.resource_packs.clone();
-                self.pack_screen = None;
-                events.push(Event::Packs(s.resource_packs.clone()));
-            }
+        if opt == Opt::HighContrast && s.sync_high_contrast_pack() {
+            // PackSelectionScreen reads the repository each time it opens: the
+            // next one starts from this selection.
+            self.pack_selection = s.resource_packs.clone();
+            self.pack_screen = None;
+            events.push(Event::Packs(s.resource_packs.clone()));
         }
         events.push(Event::Changed);
         if opt == Opt::Narrator {
@@ -3859,10 +4159,6 @@ impl OptionsUi {
         if let Some(shell) = self.shell_mut() {
             let outputs = shell.wheel(s, size, cursor, amount);
             return self.shell_events(s, outputs);
-        }
-        if self.page() == Page::Studio {
-            self.studio.wheel(amount);
-            return Vec::new();
         }
         let plain = self.resource_error.is_none()
             && !(self.pack_screen.is_some() && self.stack.last() == Some(&Page::Packs))
@@ -3946,10 +4242,6 @@ impl OptionsUi {
             shell.scroll(s, size, amount);
             return;
         }
-        if self.page() == Page::Studio {
-            self.studio.wheel(amount);
-            return;
-        }
         if self.page() == Page::Mods {
             if let Some(p) = &mut self.mods_screen {
                 p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64);
@@ -3995,9 +4287,14 @@ impl OptionsUi {
     fn mods_page(&mut self, s: &Settings, size: (f32, f32)) -> &mut crate::mods_screen::ModsScreen {
         let (w, h) = (size.0 as i32, size.1 as i32);
         let in_world = self.in_world;
-        let screen = self
-            .mods_screen
-            .get_or_insert_with(|| crate::mods_screen::ModsScreen::new(w, h, in_world, &s.mods));
+        let screen = self.mods_screen.get_or_insert_with(|| {
+            let mut screen = crate::mods_screen::ModsScreen::new(w, h, in_world, &s.mods);
+            let vanilla = self.pack_infos.iter().find(|p| p.id == "vanilla");
+            screen.set_icon("minecraft", vanilla.and_then(|p| p.icon.clone()));
+            let horizon = crate::window::icon_png().and_then(crate::pack_screen::load_icon);
+            screen.set_icon("horizon", horizon);
+            screen
+        });
         if screen.width != w || screen.height != h {
             screen.resize(w, h);
         }
@@ -4029,7 +4326,7 @@ impl OptionsUi {
                     self.pack_infos.clone(),
                     &self.pack_selection,
                 );
-                screen.browsing_allowed = self.pack_browser;
+                screen.browsing_allowed = self.pack_browser && crate::pack_browser::available();
                 screen.changed = std::mem::take(&mut self.pack_reselected);
                 self.pack_screen = Some(screen);
             }
@@ -4096,6 +4393,7 @@ impl OptionsUi {
         self.dragging = None;
         self.slider_value = None;
         self.selected_key = None;
+        self.selected_mod_key = None;
         self.pending_mod_key = None;
         self.selected_pad_action = None;
         self.focus = None;
@@ -4143,6 +4441,13 @@ impl OptionsUi {
                         // The High Contrast option follows this list: a pack
                         // removed here must not leave the option reading on.
                         s.set_resource_packs(ids.clone());
+                        // `Options.updateResourcePacks`' second list, so vanilla
+                        // keeps a confirmed incompatible pack on the next launch
+                        // instead of stripping it from `resourcePacks`.
+                        s.file.set(
+                            "incompatibleResourcePacks",
+                            crate::options_file::V::List(p.model.incompatible_committed()),
+                        );
                         self.pack_selection = ids.clone();
                         events.push(Event::Packs(ids));
                     }
@@ -4173,7 +4478,10 @@ impl OptionsUi {
             p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
             return;
         }
-        if self.page() == Page::Language {
+        if let Some(edit) = self.focused_box() {
+            edit.insert_text(text);
+            self.native_typed = true;
+        } else if self.page() == Page::Language {
             self.language_search.insert_text(text);
             self.scroll = 0.0;
             self.relayout();
@@ -4213,6 +4521,11 @@ impl OptionsUi {
         {
             let m = crate::screen_draw::Measure(&atlas.font);
             return p.shortcut(&m, shortcut, clipboard);
+        }
+        if let Some(edit) = self.focused_box() {
+            edit.shortcut(shortcut, clipboard);
+            self.native_typed = true;
+            return true;
         }
         if self.page() == Page::Language {
             if self.language_search.shortcut(shortcut, clipboard) {
@@ -4439,6 +4752,27 @@ impl OptionsUi {
             return self.back(s);
         }
 
+        // A focused mod text field takes every key but the ones that leave it.
+        if self.focused_field().is_some() && !matches!(key, K::Tab | K::ArrowUp | K::ArrowDown) {
+            if matches!(key, K::Enter | K::NumpadEnter) {
+                self.focus = None;
+                return Vec::new();
+            }
+            self.sync_field(s);
+            if let Some(edit) = self.focused_box() {
+                if !edit.key(key, false, shift)
+                    && let Some(t) = text
+                {
+                    let typed: String = t.chars().filter(|c| !c.is_control()).collect();
+                    if !typed.is_empty() {
+                        edit.insert_text(&typed);
+                    }
+                }
+                self.native_typed = true;
+            }
+            return self.take_typed(s);
+        }
+
         // Search field text entry when search box is focused
         if self.focus == Some(FocusId::Search) {
             if key != K::Tab && key != K::ArrowDown {
@@ -4505,7 +4839,8 @@ impl OptionsUi {
                 WKind::Button { active: true, .. }
                 | WKind::Slider { .. }
                 | WKind::Header { .. }
-                | WKind::LanguageRow { .. } => {
+                | WKind::LanguageRow { .. }
+                | WKind::Field { .. } => {
                     focusables.push((focus_id(i, wd), [wd.x, wd.y, wd.w, wd.h], wd.list));
                 }
                 _ => {}
@@ -4541,6 +4876,7 @@ impl OptionsUi {
             self.focus = Some(next_id.clone());
             self.focus_from_keyboard = true;
             self.can_change_value = matches!(next_id, FocusId::Slider(_));
+            self.sync_field(s);
             if *in_list {
                 if rect[1] < top {
                     self.scroll -= (top - rect[1]) + 4.0;
@@ -4595,6 +4931,7 @@ impl OptionsUi {
                 self.focus_from_keyboard = true;
                 self.can_change_value = false;
             }
+            self.sync_field(s);
             return Vec::new();
         }
 
@@ -4636,6 +4973,7 @@ impl OptionsUi {
                 self.focus_from_keyboard = true;
                 self.can_change_value = false;
             }
+            self.sync_field(s);
             return Vec::new();
         }
 
@@ -4734,7 +5072,11 @@ impl OptionsUi {
                                 events.push(Event::Changed);
                             }
                         }
-                        Act::PageRow(p, r) => events.extend(self.page_act(p, r, shift)),
+                        Act::NativeAdd(..) | Act::NativeRemove(..) => {
+                            events.extend(self.change_list(s, &act));
+                            self.relayout();
+                        }
+                        Act::NativeField(..) => {}
                         Act::NativeSetting(i, j) => {
                             let setting = s
                                 .mods
@@ -4796,11 +5138,116 @@ impl OptionsUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundled_text::bundled;
     use crate::extras_ui::ExtraRow;
     use crate::gfx::EffectiveOutput;
+    use crate::{
+        mod_list::{NativeSetting, NativeSettingValue as V},
+        widgets::{Cursor, take_cursor},
+    };
+    use winit::keyboard::KeyCode;
 
     /// A renderer whose destination offers nothing and whose display reports nothing.
     const NONE: EffectiveOutput = EffectiveOutput::NONE;
+
+    #[test]
+    fn a_mods_text_fields_take_typing_and_its_lists_add_and_remove_rows() {
+        use winit::keyboard::KeyCode as K;
+        let setting = |key: &str, value: V| NativeSetting {
+            key: key.into(),
+            label: key.into(),
+            tooltip: None,
+            category: None,
+            value,
+            show_when: None,
+        };
+        let mut s = Settings::default();
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "native".into(),
+            title: "Native 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                settings: vec![
+                    setting(
+                        "prefix",
+                        V::Text {
+                            value: "a".into(),
+                            max_len: 3,
+                        },
+                    ),
+                    setting(
+                        "skip",
+                        V::TextList {
+                            values: Vec::new(),
+                            max_len: 16,
+                            most: 2,
+                        },
+                    ),
+                ],
+                ..Default::default()
+            }),
+        });
+        let atlas = HudAtlas::build(&crate::resource_source::ResourceSource::directory(
+            std::path::PathBuf::from("/nonexistent/horizon-test-assets"),
+        ))
+        .unwrap();
+        let value = |s: &Settings, j: usize| {
+            s.mods.installed[0].native.as_ref().unwrap().settings[j]
+                .value
+                .clone()
+        };
+        let entries = |s: &Settings| match value(s, 1) {
+            V::TextList { values, .. } => values,
+            other => panic!("{other:?}"),
+        };
+        let mut ui = OptionsUi::default();
+        ui.show(Page::NativeMod(0));
+        assert!(!ui.typing());
+
+        ui.focus = Some(FocusId::Act(Act::NativeField(0, 0, 0)));
+        assert!(ui.typing());
+        let events = ui.key(&mut s, &atlas, K::KeyB, Some("b"));
+        assert_eq!(events, [Event::NativeSetting(0, 0)]);
+        ui.key(&mut s, &atlas, K::KeyC, Some("cd"));
+        ui.key(&mut s, &atlas, K::Backspace, None);
+        assert!(matches!(value(&s, 0), V::Text { value, .. } if value == "ab"));
+
+        ui.focus = Some(FocusId::Act(Act::NativeAdd(0, 1)));
+        let events = ui.key(&mut s, &atlas, K::Enter, None);
+        assert!(events.contains(&Event::NativeSetting(0, 1)), "{events:?}");
+        ui.type_text(&atlas, "stone");
+        assert_eq!(ui.take_typed(&mut s), [Event::NativeSetting(0, 1)]);
+        assert_eq!(entries(&s), ["stone"]);
+
+        for _ in 0..2 {
+            ui.focus = Some(FocusId::Act(Act::NativeAdd(0, 1)));
+            ui.key(&mut s, &atlas, K::Enter, None);
+        }
+        assert_eq!(entries(&s), ["stone", ""], "the list stops at its most");
+
+        ui.focus = Some(FocusId::Act(Act::NativeRemove(0, 1, 0)));
+        ui.key(&mut s, &atlas, K::Enter, None);
+        assert_eq!(entries(&s), [""]);
+
+        // An arrow that reaches a field readies it for pasted and composed text.
+        ui.focus = Some(FocusId::Act(Act::NativeAdd(0, 1)));
+        ui.key(&mut s, &atlas, K::ArrowUp, None);
+        assert!(ui.focused_field().is_some());
+        assert!(ui.focused_box().is_some());
+
+        // A character typing cannot enter stays through focus and a cursor key.
+        let V::Text { value: held, .. } =
+            &mut s.mods.installed[0].native.as_mut().unwrap().settings[0].value
+        else {
+            panic!("a text setting");
+        };
+        *held = "\u{a7}a".into();
+        ui.focus = Some(FocusId::Act(Act::NativeField(0, 0, 0)));
+        ui.key(&mut s, &atlas, K::ArrowLeft, None);
+        assert!(matches!(value(&s, 0), V::Text { value, .. } if value == "\u{a7}a"));
+    }
 
     #[test]
     fn pack_options_leave_with_a_change_and_with_nothing_after_its_undo() {
@@ -5085,6 +5532,7 @@ mod tests {
             Opt::TextBackground,
             Opt::HideLightningFlashes,
             Opt::HideSplashTexts,
+            Opt::AllowModScreenReplacement,
             Opt::MonochromeLogo,
         ] {
             let key = opt.file_key().unwrap();
@@ -5269,7 +5717,7 @@ mod tests {
         let mut expected = vanilla_control_options();
         // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
         // rows on macOS, off by default.
-        if cfg!(target_os = "macos") {
+        if horizon_extras() && cfg!(target_os = "macos") {
             expected.push(Opt::MacosShiftHotbarScrollFix);
         }
         assert_eq!(options, expected);
@@ -5323,7 +5771,6 @@ mod tests {
             Opt::RealmsNotifications,
             Opt::InGameNotification,
             Opt::SharePresence,
-            Opt::DirectionalAudio,
             Opt::ChunkBuilder,
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
@@ -5434,7 +5881,6 @@ mod tests {
 
     #[test]
     fn resource_reload_error_blocks_options_until_dismissed() {
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut settings = Settings::default();
         let mut ui = OptionsUi {
@@ -5542,15 +5988,17 @@ mod tests {
     #[test]
     fn horizon_option_pages_follow_the_language() {
         let (texts, missed) = page_texts("de_de", &[Page::Horizon, Page::Extras, Page::PadBinds]);
+        let de = |key| bundled("de_de", key);
+        let label = |name, value| format!("{}: {}", de(name), de(value));
         for want in [
-            "Splitscreen …",
-            "Weicher Chat: Aus",
-            "Nachrichtenmarkierung: An",
-            "Kanäle für UI-Töne: Aus",
-            "Schnellzugriffsleiste: Vorheriger Platz",
-            "Schnellzugriffsleiste: Nächster Platz",
+            de("horizon.pages.open.split_setup"),
+            label("horizon.extras.chat_animation", "Off"),
+            label("horizon.extras.chat_indicator", "On"),
+            label("horizon.extras.ui_sound_reserve", "Off"),
+            de("Hotbar: Previous Slot"),
+            de("Hotbar: Next Slot"),
         ] {
-            assert!(texts.iter().any(|t| t == want), "{want:?} not in {texts:?}");
+            assert!(texts.contains(&want), "{want:?} not in {texts:?}");
         }
         // Every key these pages ask for is in the table; vanilla's own keys (`options.*`,
         // `key.*`: dotted ids without spaces) come from the prepared resources, which this
@@ -5561,11 +6009,12 @@ mod tests {
             .collect();
         assert_eq!(missed, Vec::<String>::new());
         let (texts, _) = page_texts("pl_pl", &[Page::Extras, Page::PadBinds]);
+        let pl = |key| bundled("pl_pl", key);
         for want in [
-            "Płynny czat: Wył.",
-            "Pasek szybkiego wyboru: poprzednie pole",
+            format!("{}: {}", pl("horizon.extras.chat_animation"), pl("Off")),
+            pl("Hotbar: Previous Slot"),
         ] {
-            assert!(texts.iter().any(|t| t == want), "{want:?} not in {texts:?}");
+            assert!(texts.contains(&want), "{want:?} not in {texts:?}");
         }
     }
 
@@ -5630,8 +6079,37 @@ mod tests {
     }
 
     #[test]
+    fn range_captions_round_decimal_ties_up_before_trimming_zeroes() {
+        use crate::mod_list::NativeSettingValue;
+        for (value, expected) in [
+            (1.005_f64.next_down(), "Speed: 1"),
+            (1.005, "Speed: 1.01"),
+            (1.005_f64.next_up(), "Speed: 1.01"),
+            (1.125, "Speed: 1.13"),
+            (100_000_000_000_000.0 + 0.125, "Speed: 100000000000000.12"),
+            (-1.125, "Speed: -1.13"),
+            (1.995, "Speed: 2"),
+            (1.2, "Speed: 1.2"),
+        ] {
+            let setting = NativeSetting {
+                key: "speed".into(),
+                label: "Speed".into(),
+                tooltip: None,
+                category: None,
+                show_when: None,
+                value: NativeSettingValue::Range {
+                    min: -2.0,
+                    max: 200_000_000_000_000.0,
+                    step: 0.001,
+                    value,
+                },
+            };
+            assert_eq!(mod_setting_label(&setting).plain(), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn a_mod_page_draws_its_settings_and_a_change_reaches_the_game() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -5771,7 +6249,6 @@ mod tests {
 
     #[test]
     fn an_uncategorized_mod_page_has_no_headings() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
         let mut s = Settings::default();
         let ui = OptionsUi::default();
         let setting = |key: &str, value: V| NativeSetting {
@@ -5815,8 +6292,210 @@ mod tests {
     }
 
     #[test]
+    fn keybind_only_native_mod_page_supports_capture_reset_conflicts_and_live_refresh() {
+        use winit::keyboard::KeyCode as K;
+
+        let atlas = atlas();
+        let size = (480.0, 240.0);
+        let mut s = Settings::default();
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "zoom".into(),
+            title: "Zoom 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                mappings: vec![crate::mod_list::KeyMapping {
+                    id: "hold".into(),
+                    label: "key.zoom.hold".into(),
+                    category: "key.categories.misc".into(),
+                    key: "key.keyboard.c".into(),
+                    ..Default::default()
+                }],
+                settings: Vec::new(),
+            }),
+        });
+        let mut ui = OptionsUi::default();
+        ui.show(Page::NativeMod(0));
+
+        // Title + keybind row, no settings headings.
+        let rows = ui.native_rows(&s, 0);
+        assert_eq!(rows.len(), 2, "title note + one keybind row");
+        assert!(matches!(&rows[0], Row::Note(t) if t == "Zoom 1.0"));
+        assert!(matches!(
+            &rows[1],
+            Row::Key {
+                change: Widget {
+                    kind: WKind::Button {
+                        act: Act::ModKey(0, 0),
+                        active: true,
+                        ..
+                    },
+                    ..
+                },
+                reset: Widget {
+                    kind: WKind::Button {
+                        act: Act::ResetModKey(0, 0),
+                        active: false,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let find_button = |ui: &mut OptionsUi, s: &Settings, target: Act| {
+            let (widgets, ..) = ui.layout(s, size.0, size.1);
+            widgets
+                .into_iter()
+                .find(|w| matches!(&w.kind, WKind::Button { act, .. } if *act == target))
+                .expect("expected button on native mod page")
+        };
+
+        // Clicking the ModKey button starts capture and highlights the button.
+        let change = find_button(&mut ui, &s, Act::ModKey(0, 0));
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            change.x + 1.0,
+            change.y + 1.0,
+            size,
+            [480, 240],
+            false,
+            false,
+        );
+        assert!(events.contains(&Event::ButtonClick));
+        assert_eq!(ui.selected_key, Some(MOD_KEY));
+        assert_eq!(ui.selected_mod_key, Some((0, 0)));
+        let capturing = find_button(&mut ui, &s, Act::ModKey(0, 0));
+        let WKind::Button { label, .. } = &capturing.kind else {
+            unreachable!();
+        };
+        assert!(
+            label.plain().starts_with("> ") && label.plain().ends_with(" <"),
+            "capture prompt shown: {:?}",
+            label.plain()
+        );
+
+        // Binding to W (collides with vanilla key.forward) updates the binding,
+        // activates Reset, brackets the label, and exposes the conflict tooltip.
+        let events = ui.key(&mut s, &atlas, K::KeyW, None);
+        assert!(events.contains(&Event::Changed));
+        assert_eq!(ui.selected_key, None);
+        assert_eq!(
+            s.mods.binding("zoom", "hold", ("key.keyboard.c", 0)),
+            ("key.keyboard.w".into(), 0)
+        );
+        let conflicted = find_button(&mut ui, &s, Act::ModKey(0, 0));
+        let WKind::Button { label, .. } = &conflicted.kind else {
+            unreachable!();
+        };
+        assert!(
+            label.plain().starts_with("[ ") && label.plain().ends_with(" ]"),
+            "conflict highlight shown: {:?}",
+            label.plain()
+        );
+        assert!(
+            tooltip_text(&ui, &s, &conflicted).is_some(),
+            "conflicting ModKey exposes duplicate keybind tooltip"
+        );
+        let reset = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
+        assert!(matches!(reset.kind, WKind::Button { active: true, .. }));
+
+        // Clicking Reset restores the default and disables Reset.
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            reset.x + 1.0,
+            reset.y + 1.0,
+            size,
+            [480, 240],
+            false,
+            false,
+        );
+        assert!(events.contains(&Event::Changed));
+        assert_eq!(
+            s.mods.binding("zoom", "hold", ("key.keyboard.c", 0)),
+            ("key.keyboard.c".into(), 0)
+        );
+        let reset_after = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
+        assert!(matches!(
+            reset_after.kind,
+            WKind::Button { active: false, .. }
+        ));
+
+        // External rebind (as from Controls) reflects immediately on the next draw/layout.
+        s.mods.set_binding("zoom", "hold", "key.keyboard.k", 0);
+        let refreshed = find_button(&mut ui, &s, Act::ModKey(0, 0));
+        let WKind::Button { label, .. } = &refreshed.kind else {
+            unreachable!();
+        };
+        assert_eq!(label.plain(), binding_text("key.keyboard.k", 0).plain());
+        let reset_refreshed = find_button(&mut ui, &s, Act::ResetModKey(0, 0));
+        assert!(matches!(
+            reset_refreshed.kind,
+            WKind::Button { active: true, .. }
+        ));
+    }
+
+    #[test]
+    fn native_mod_with_keys_and_settings_draws_keys_before_grouped_settings() {
+        use crate::mod_list::KeyMapping;
+
+        let mut s = Settings::default();
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "combo".into(),
+            title: "Combo 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                mappings: vec![KeyMapping {
+                    id: "toggle".into(),
+                    label: "key.combo.toggle".into(),
+                    category: "key.categories.misc".into(),
+                    key: "key.keyboard.v".into(),
+                    ..Default::default()
+                }],
+                settings: vec![
+                    NativeSetting {
+                        key: "smooth".into(),
+                        label: "smooth".into(),
+                        tooltip: None,
+                        category: Some("test.camera".into()),
+                        value: V::Toggle(true),
+                        show_when: None,
+                    },
+                    NativeSetting {
+                        key: "fov".into(),
+                        label: "fov".into(),
+                        tooltip: None,
+                        category: Some("test.camera".into()),
+                        value: V::Toggle(false),
+                        show_when: None,
+                    },
+                ],
+            }),
+        });
+        let ui = OptionsUi::default();
+        let rows = ui.native_rows(&s, 0);
+        let summary: Vec<&str> = rows
+            .iter()
+            .map(|row| match row {
+                Row::Note(_) => "note",
+                Row::Key { .. } => "key",
+                Row::Heading(_) => "heading",
+                Row::Buttons(..) => "setting",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(summary, ["note", "key", "heading", "setting", "setting"]);
+    }
+
+    #[test]
     fn a_mod_page_shows_only_matching_conditional_settings() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
+        use crate::mod_list::NativeSettingVisibility;
         use mod_api::SettingValue;
         let atlas = atlas();
         let mut s = Settings::default();
@@ -5960,7 +6639,7 @@ mod tests {
 
     #[test]
     fn hiding_a_mod_setting_drops_its_keyboard_focus_and_slider_drag() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
+        use crate::mod_list::NativeSettingVisibility;
         use mod_api::SettingValue;
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -6056,7 +6735,6 @@ mod tests {
 
     #[test]
     fn toggle_choice_and_colour_buttons_carry_their_settings_tooltips() {
-        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
         // Real bundled tooltip keys stand in for the ones a mod registers.
         const TOGGLE: &str = "horizon.pages.mods.tooltip";
         const CHOICE: &str = "horizon.pages.music.tooltip";
@@ -6127,13 +6805,13 @@ mod tests {
             assert!(!lang::has(MISSING), "{MISSING} stays untranslated");
             let hint = |widget: &Widget| {
                 let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(&mut narration, &s, widget, false, 0, [480, 240]);
+                narrate_widget(&ui, &mut narration, &s, widget, false, 0, [480, 240]);
                 narration.hint
             };
             for (j, key) in [(0, TOGGLE), (1, CHOICE), (2, COLOUR)] {
                 let expected = lang::get(key);
                 assert_eq!(
-                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
                     Some(expected.clone()),
                     "setting {j} shows its tooltip"
                 );
@@ -6146,7 +6824,7 @@ mod tests {
             // No tooltip registered, or none in this language: nothing shows or narrates.
             for j in [3, 4] {
                 assert_eq!(
-                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
                     None,
                     "setting {j} has no tooltip to show"
                 );
@@ -6155,7 +6833,7 @@ mod tests {
             // The slider beside them keeps its tooltip.
             let expected = lang::get(RANGE);
             assert_eq!(
-                tooltip_text(&s, widgets[5]).map(|tip| tip.plain()),
+                tooltip_text(&ui, &s, widgets[5]).map(|tip| tip.plain()),
                 Some(expected)
             );
         });
@@ -6229,7 +6907,15 @@ mod tests {
                 let reset = matches!(act, Act::ResetModKey(..));
                 let widget = button(0.0, 0.0, 75.0, Text::literal("Z"), act);
                 let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(&mut narration, &settings, &widget, false, 0, [480, 240]);
+                narrate_widget(
+                    &ui,
+                    &mut narration,
+                    &settings,
+                    &widget,
+                    false,
+                    0,
+                    [480, 240],
+                );
                 let name = tr("controls.reset");
                 let expected = if reset {
                     Text::translate("narrator.controls.reset", &[name])
@@ -6253,7 +6939,7 @@ mod tests {
                 );
                 assert_eq!(
                     narration.hint,
-                    tooltip_text(&settings, &widget).map(|tip| tip.plain())
+                    tooltip_text(&ui, &settings, &widget).map(|tip| tip.plain())
                 );
             }
         }
@@ -6402,7 +7088,6 @@ mod tests {
             Page::Packs,
             Page::SplitSetup,
             Page::SplitProfiles,
-            Page::Studio,
         ] {
             let mut ui = OptionsUi::default();
             ui.show(page);
@@ -6538,7 +7223,9 @@ mod tests {
             ui.key(&mut s, &atlas, winit::keyboard::KeyCode::KeyR, Some("r")),
             vec![Event::Changed]
         );
-        assert_eq!(key_label(&mut ui, &s).unwrap().0, "R");
+        // 26.4 binds R by default (key.repeatRecipeOrTrade), so the binding
+        // conflicts and Controls shows it bracketed, as vanilla does.
+        assert_eq!(key_label(&mut ui, &s).unwrap().0, "[ R ]");
         let saved = crate::mod_list::ModList::parse(&s.mods.serialize());
         assert_eq!(saved.keys_of("zoom"), vec![("zoom", "key.keyboard.r")]);
     }
@@ -6609,7 +7296,6 @@ mod tests {
 
     #[test]
     fn pointer_cursor_leaves_a_clicked_option_while_its_focus_stays() {
-        use crate::widgets::{Cursor, take_cursor};
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -6705,7 +7391,6 @@ mod tests {
 
     #[test]
     fn pointer_cursor_on_the_list_scrollbar_points_then_resizes_while_dragged() {
-        use crate::widgets::{Cursor, take_cursor};
         let atlas = atlas();
         let s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -6752,7 +7437,6 @@ mod tests {
 
     #[test]
     fn pointer_cursor_leaves_a_disabled_option_without_focusing_it() {
-        use crate::widgets::{Cursor, take_cursor};
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -7040,7 +7724,7 @@ mod tests {
         );
         lang::scoped(lang::Language::load(&[&root], "en_us"), || {
             let mut s = Settings::default();
-            assert_eq!(Opt::ExclusiveMode.label(&s).plain(), "Setting unavailable");
+            assert_eq!(Opt::ExclusiveMode.label(&s).plain(), "Setting Unavailable");
             s.video_modes = vec![mode(1280, 60.0), mode(1920, 144.0), mode(2560, 59.94)];
             assert_eq!(
                 Opt::ExclusiveMode.label(&s).plain(),
@@ -7049,17 +7733,17 @@ mod tests {
             Opt::ExclusiveMode.set_slider(&mut s, 2.0 / 3.0);
             assert_eq!(
                 Opt::ExclusiveMode.label(&s).plain(),
-                "Exclusive Fullscreen Mode: 1920x1080@144 (24bit)"
+                "Exclusive Fullscreen Mode: 1920x1080@144 (24-bit)"
             );
             Opt::ExclusiveMode.set_slider(&mut s, 1.0);
             assert_eq!(
                 Opt::ExclusiveMode.label(&s).plain(),
-                "Exclusive Fullscreen Mode: 2560x1440@59.94 (24bit)"
+                "Exclusive Fullscreen Mode: 2560x1440@59.94 (24-bit)"
             );
             s.horizon.api = GraphicsApi::Vulkan;
             assert_eq!(
                 Opt::GraphicsBackend.label(&s).plain(),
-                "Graphics API: Prefer Vulkan (Experimental)"
+                "Graphics API: Prefer Vulkan"
             );
             assert!(
                 graphics_api_tooltip(&s)
@@ -7139,7 +7823,7 @@ mod tests {
             s.improved_transparency = enabled;
             assert_eq!(
                 Opt::ImprovedTransparency.tooltip_key(&s),
-                "options.improvedTransparency.oit.tooltip",
+                "options.improvedTransparency.oitWithCloudsInFog.tooltip",
                 "{enabled}"
             );
             s.file
@@ -7375,25 +8059,15 @@ mod tests {
             ui.click(s, &atlas, at.0, at.1, size, [960, 960], false, false)
         };
         assert_eq!(
-            press(&mut ui, &mut s, crate::extras::Item::Sort),
+            press(&mut ui, &mut s, crate::extras::Item::AutoReconnect),
             vec![Event::ButtonClick, Event::Changed]
         );
-        assert!(s.extras.sort);
+        assert!(s.extras.auto_reconnect);
         assert_eq!(
             press(&mut ui, &mut s, crate::extras::Item::ChatAnimation),
             vec![Event::ButtonClick, Event::Changed]
         );
         assert!(s.extras.chat_animation);
-        assert_eq!(
-            press(&mut ui, &mut s, crate::extras::Item::SortKey),
-            vec![Event::ButtonClick]
-        );
-        assert_eq!(ui.selected_key, Some(crate::extras::SORT_KEY));
-        assert_eq!(
-            ui.key(&mut s, &atlas, winit::keyboard::KeyCode::KeyC, None),
-            vec![Event::Changed]
-        );
-        assert_eq!(s.extras.sort_key, "key.keyboard.c");
         assert_eq!(
             crate::extras::Extras::parse(&s.extras.serialize()),
             s.extras
@@ -7441,8 +8115,7 @@ mod tests {
         assert_eq!(ui.page(), Page::PadBinds);
     }
 
-    /// Every way a pad or a wheel scrolls a page on the shell moves the same list: Replay Studio's
-    /// took the wheel and missed `scroll_at`, so a stick couldn't scroll it.
+    /// Every way a pad or a wheel scrolls a page on the shell moves the same list.
     #[test]
     fn the_wheel_and_the_stick_scroll_a_page_on_the_shell_alike() {
         let mut s = Settings::default();
@@ -7787,7 +8460,6 @@ mod tests {
     /// page is gone after Enter and the language is already applied.
     #[test]
     fn the_selection_key_picks_a_language_and_finishes_the_page() {
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let rows = languages();
         let code = {
@@ -8081,7 +8753,8 @@ mod tests {
 
     #[test]
     fn extras_and_vanilla_bindings_accept_mouse_buttons() {
-        use crate::extras::{Extras, SORT_KEY};
+        use crate::extras::Extras;
+        use crate::pvp::HUD_EDITOR_KEY;
         use winit::event::MouseButton;
         for button in [
             MouseButton::Left,
@@ -8090,7 +8763,7 @@ mod tests {
             MouseButton::Back,
             MouseButton::Forward,
         ] {
-            for name in [SORT_KEY, "key.jump"] {
+            for name in [HUD_EDITOR_KEY, "key.jump"] {
                 let mut ui = OptionsUi::default();
                 let mut s = Settings::default();
                 ui.selected_key = Some(name);
@@ -8098,7 +8771,7 @@ mod tests {
                 assert_eq!(ui.selected_key, None);
                 let value = keybinds::mouse_name(button);
                 match name {
-                    SORT_KEY => assert_eq!(s.extras.sort_key, value),
+                    HUD_EDITOR_KEY => assert_eq!(s.extras.pvp.editor_key, value),
                     _ => assert_eq!(s.keys.get(name), value),
                 }
                 assert_eq!(Extras::parse(&s.extras.serialize()), s.extras);
@@ -8117,7 +8790,7 @@ mod tests {
         let mut ui = OptionsUi::default();
         ui.show(Page::Extras);
         for (right, expected) in [(false, "key.mouse.left"), (true, "key.mouse.right")] {
-            ui.selected_key = Some(crate::extras::SORT_KEY);
+            ui.selected_key = Some(crate::pvp::HUD_EDITOR_KEY);
             assert_eq!(
                 ui.click(
                     &mut s,
@@ -8131,7 +8804,7 @@ mod tests {
                 ),
                 vec![Event::Changed]
             );
-            assert_eq!(s.extras.sort_key, expected);
+            assert_eq!(s.extras.pvp.editor_key, expected);
             assert_eq!(ui.selected_key, None);
             assert_eq!(ui.page(), Page::Extras);
         }
@@ -8372,7 +9045,6 @@ mod tests {
     fn enter_does_not_redispatch_a_reset_all_made_inactive() {
         // The first Enter resets and disables Reset All but keeps its
         // focus; a second Enter must not dispatch the inactive button.
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut s = Settings::default();
         s.keys.set("key.jump", "key.keyboard.z");
@@ -8397,7 +9069,6 @@ mod tests {
     fn tab_reaches_a_section_header() {
         // `OptionsList.addHeader`'s `FocusableTextWidget` is a child of the
         // list entry: keyboard focus lands on it between the options.
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -8430,7 +9101,6 @@ mod tests {
         // bottom-aligned in the content box (`getContentBottom()` is
         // entryY+18), so the 17-tall widget sits at entry y+1 (its text,
         // 4 down, at y+5).
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -8487,6 +9157,15 @@ mod tests {
                     && (t.rect[1] - header_y).abs() < 0.5),
             "a header target at the header's row: {targets:?}"
         );
+        let rect = targets
+            .iter()
+            .find(|t| t.rect[3] == 17.0 && (t.rect[1] - header_y).abs() < 0.5)
+            .unwrap()
+            .rect;
+        let at = (rect[0] + 1.0, rect[1] + 1.0);
+        let mut hovered = HudBatch::scratch([854, 480]);
+        ui.draw_test_frame(&s, NONE, &mut hovered, &atlas, at, &mut |_, _| {});
+        assert_eq!(hovered.vertices.len(), unfocused, "hover draws no box");
         ui.focus = Some(FocusId::Index(header));
         let mut focused = HudBatch::scratch([854, 480]);
         ui.draw_test_frame(&s, NONE, &mut focused, &atlas, (-1.0, -1.0), &mut |_, _| {});
@@ -8494,6 +9173,21 @@ mod tests {
             focused.vertices.len() > unfocused,
             "focused header draws its fill ({} vs {unfocused})",
             focused.vertices.len()
+        );
+        ui.focus = None;
+        ui.nav_focus = Some(rect);
+        let mut navigated = HudBatch::scratch([854, 480]);
+        ui.draw_test_frame(
+            &s,
+            NONE,
+            &mut navigated,
+            &atlas,
+            (-1.0, -1.0),
+            &mut |_, _| {},
+        );
+        assert!(
+            navigated.vertices.len() > unfocused,
+            "a header under the shared nav focus draws its fill"
         );
     }
 
@@ -8702,7 +9396,6 @@ mod tests {
         // Vanilla's own: the same option on two of its screens.
         let vanilla_repeats: BTreeMap<&str, &[&str]> = [
             ("MenuBlur", &["Accessibility", "Graphics"][..]),
-            ("FovEffects", &["Accessibility", "Graphics"][..]),
             ("ShowSubtitles", &["Accessibility", "Sound"][..]),
             ("Narrator", &["Accessibility", "Chat"][..]),
             ("ChatOpacity", &["Accessibility", "Chat"][..]),
@@ -8745,6 +9438,8 @@ mod tests {
             for o in opts {
                 let id = match o {
                     Opt::GraphicsBackend => "graphics-api".to_owned(),
+                    // One row there for vanilla's two switches, and Horizon's presets for its.
+                    Opt::Fullscreen | Opt::ExclusiveFullscreen | Opt::Preset => continue,
                     o => format!("{o:?}"),
                 };
                 // macOS has one graphics API: the graphics screen leaves the row out.
@@ -8793,9 +9488,8 @@ mod tests {
                 Page::Extras,
                 Page::Pvp,
                 Page::SplitSetup,
-                Page::Studio,
-                Page::Agent,
                 Page::ModBrowser,
+                Page::Agent,
             ]
         );
         // No AI greys AI Agent... out and moves neither it nor the switch (#18635).
@@ -8852,6 +9546,65 @@ mod tests {
     }
 
     #[test]
+    fn directional_audio_cycles_and_persists() {
+        let mut s = Settings::parse("");
+        assert!(!s.directional_audio());
+        Opt::DirectionalAudio.cycle(&mut s, false, [854, 480]);
+        let mut reloaded = Settings::parse(&s.serialize());
+        assert!(reloaded.directional_audio());
+        Opt::DirectionalAudio.cycle(&mut reloaded, true, [854, 480]);
+        assert!(!Settings::parse(&reloaded.serialize()).directional_audio());
+    }
+
+    #[test]
+    fn guest_directional_audio_label_tooltip_and_narration_follow_the_host() {
+        let language = lang::Language::of(
+            "en_us",
+            [
+                ("options.generic_value", "%s: %s"),
+                ("options.directionalAudio", "Headphones"),
+                ("options.on", "On"),
+                ("options.off", "Off"),
+                ("options.directionalAudio.on.tooltip", "Spatial"),
+                ("options.directionalAudio.off.tooltip", "Plain"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+        );
+        lang::scoped(language, || {
+            let mut ui = OptionsUi {
+                split_guest: true,
+                ..Default::default()
+            };
+            ui.show(Page::Sound);
+            for (host, label, tip) in [
+                (true, "Headphones: On", "Spatial"),
+                (false, "Headphones: Off", "Plain"),
+            ] {
+                let s = Settings::parse(&format!("directionalAudio:{}\n", !host));
+                ui.set_split_output("", host);
+                let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
+                let (wd, shown) = widgets
+                    .iter()
+                    .find_map(|wd| match &wd.kind {
+                        WKind::Button {
+                            act: Act::Cycle(Opt::DirectionalAudio),
+                            label,
+                            active: false,
+                        } => Some((wd, label.plain())),
+                        _ => None,
+                    })
+                    .expect("guest's read-only headphone setting");
+                assert_eq!(shown, label);
+                assert_eq!(tooltip_text(&ui, &s, wd).unwrap().plain(), tip);
+                let mut narration = crate::widgets::Narratable::button("", [0.; 4], false);
+                narrate_widget(&ui, &mut narration, &s, wd, true, 0, [480, 480]);
+                assert_eq!(narration.hint.as_deref(), Some(tip));
+                assert_eq!(s.directional_audio(), !host);
+            }
+        });
+    }
+
+    #[test]
     fn sound_device_button_in_sound_page_and_cycles() {
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -8864,7 +9617,7 @@ mod tests {
         // The output is P1's: another splitscreen player's row is greyed.
         for guest in [false, true] {
             ui.split_guest = guest;
-            ui.set_split_output("P1's Speakers");
+            ui.set_split_output("P1's Speakers", true);
             s.sound_device = "Own Headphones".into();
             let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
             let row = widgets.iter().find_map(|widget| match &widget.kind {
@@ -8877,6 +9630,15 @@ mod tests {
                 _ => None,
             });
             assert_eq!(row, Some((!guest, guest)));
+            let directional = widgets.iter().find_map(|widget| match &widget.kind {
+                WKind::Button {
+                    act: Act::Cycle(Opt::DirectionalAudio),
+                    active,
+                    ..
+                } => Some(*active),
+                _ => None,
+            });
+            assert_eq!(directional, Some(!guest));
         }
         s.sound_device.clear();
         assert_eq!(s.sound_device, "");
@@ -8896,7 +9658,6 @@ mod tests {
 
     #[test]
     fn slider_keyboard_navigation_and_selection_toggle_parity() {
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -8969,7 +9730,6 @@ mod tests {
 
     #[test]
     fn escape_closes_options_with_search_focused() {
-        use winit::keyboard::KeyCode;
         let atlas = atlas();
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -9028,18 +9788,18 @@ mod tests {
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
 
-        // 1. Extras page: with the wheel extra on, the wheel on the Sort switch cycles it
+        // 1. Extras page: with the wheel extra on, the wheel on the ChatAnimation switch cycles it
         s.extras.wheel_cycles_settings = true;
         ui.show(Page::Extras);
         let size = (480.0, 600.0);
-        let cursor = ui
-            .extras
-            .point_at(&s, size, ExtraRow::Item(crate::extras::Item::Sort));
-        assert!(!s.extras.sort);
+        let cursor =
+            ui.extras
+                .point_at(&s, size, ExtraRow::Item(crate::extras::Item::ChatAnimation));
+        assert!(!s.extras.chat_animation);
         ui.wheel(&mut s, size, cursor, [854, 480], 1.0);
-        assert!(s.extras.sort);
+        assert!(s.extras.chat_animation);
         ui.wheel(&mut s, size, cursor, [854, 480], 1.0);
-        assert!(!s.extras.sort);
+        assert!(!s.extras.chat_animation);
 
         // 2. Horizon Graphics page through OptionsUi:
         // Tab onto ChunkUpdates slider, ArrowRight adjusts value, Space toggles can_change_value
@@ -9260,7 +10020,6 @@ mod tests {
 
     #[test]
     fn options_keyboard_space_enter_emits_button_click_for_cycle_and_default_buttons() {
-        use winit::keyboard::KeyCode;
         let mut ui = OptionsUi::default();
         let mut s = Settings::default();
         let atlas = atlas();

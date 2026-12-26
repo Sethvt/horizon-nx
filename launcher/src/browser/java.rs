@@ -128,7 +128,7 @@ pub fn check_project(
     let versions = source.versions(project)?;
     let version = pick(Kind::Mod, &versions, everything)
         .cloned()
-        .ok_or_else(|| match versions.iter().find_map(|v| v.blocked.clone()) {
+        .ok_or_else(|| match versions.iter().find_map(Version::why_blocked) {
             Some(why) => format!("{} can't be downloaded from here: {why}", project.title),
             None => format!(
                 "{} has no Fabric, NeoForge or Forge version Horizon can port.",
@@ -142,10 +142,18 @@ pub fn check_project(
 
 /// Whether mod `id` is on in `horizon-mods.txt`.
 pub fn is_enabled(home: &Path, id: &str) -> bool {
+    is_enabled_in(&mods_list(home), id)
+}
+
+/// The text of `home`'s `horizon-mods.txt`, empty when there is none.
+pub fn mods_list(home: &Path) -> String {
+    fs::read_to_string(home.join(MODS_LIST)).unwrap_or_default()
+}
+
+/// Whether mod `id` is on in `list`, the text of a `horizon-mods.txt` ([`mods_list`]).
+pub fn is_enabled_in(list: &str, id: &str) -> bool {
     let key = format!("mod.{id}");
-    fs::read_to_string(home.join(MODS_LIST))
-        .unwrap_or_default()
-        .lines()
+    list.lines()
         .filter_map(|l| l.split_once(':'))
         .any(|(k, v)| k.trim() == key && v.trim() == "true")
 }
@@ -208,6 +216,36 @@ pub(super) fn settings(home: &Path, ids: &[&str], enable: Option<&str>) -> Resul
         .collect();
     if let Some(id) = enable {
         lines.push(format!("mod.{id}:true"));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Produces the new `horizon-mods.txt` content after applying multiple `(mod_id, enabled)` changes
+/// at once, preserving unrelated lines.
+pub(super) fn settings_many(home: &Path, changes: &[(&str, bool)]) -> Result<String, String> {
+    let path = home.join(MODS_LIST);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let keys: Vec<String> = changes.iter().map(|(id, _)| format!("mod.{id}")).collect();
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| {
+            l.split_once(':')
+                .is_none_or(|(k, _)| !keys.iter().any(|key| k.trim() == key))
+        })
+        .map(str::to_owned)
+        .collect();
+    for &(id, on) in changes {
+        if on {
+            lines.push(format!("mod.{id}:true"));
+        }
     }
     let mut out = lines.join("\n");
     if !out.is_empty() {
@@ -351,6 +389,8 @@ impl Job<'_> {
             verdict: Some(check.verdict.label().to_owned()),
             skipped,
             namespaces: check.namespaces.clone(),
+            required_deps: version.required.clone(),
+            pinned_deps: Default::default(),
         };
         let mut installed = super::installed::Installed::load(home)?;
         installed

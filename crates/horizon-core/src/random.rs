@@ -195,8 +195,87 @@ impl LegacyRandom {
         }
     }
 
+    /// Up to `max` calls of `next_int_bound(bound)`, ending after the first that returns 0:
+    /// how many returned non-zero before it, or `None` when all `max` did. The same stream as
+    /// those calls; only zero is told apart, so no quotient is formed. `bound` is not a power
+    /// of two (those draw differently).
+    // hidden: the random tick loop's shortcut, not part of the mod surface.
+    #[doc(hidden)]
+    #[inline]
+    pub fn skip_nonzero_draws(&mut self, bound: u32, max: u64) -> Option<u64> {
+        debug_assert!(!bound.is_power_of_two() && bound < 1 << 31);
+        if max == 0 {
+            return None;
+        }
+        self.sync();
+        // Java redraws while `bits - value + bound - 1` overflows i32.
+        let limit = (1u32 << 31) - bound;
+        // Four steps at once from one state: none of them needs the one before. A draw
+        // whose low bits are not those of a multiple of `bound`, too small to be redrawn,
+        // is a miss with no remainder taken; `bits` is the state from bit 17 up.
+        let low = u64::from((1u32 << bound.trailing_zeros()) - 1) << 17;
+        let ceiling = (u64::from(limit) + 1) << 17;
+        let mut draws = 0;
+        while draws < max {
+            #[cfg(not(feature = "rng-trace"))]
+            if low != 0 && max - draws >= 4 {
+                let state = self.state;
+                let next: [u64; 4] = std::array::from_fn(|i| {
+                    state
+                        .wrapping_mul(Self::JUMPS[i].0)
+                        .wrapping_add(Self::JUMPS[i].1)
+                        & Self::MASK
+                });
+                if next
+                    .iter()
+                    .fold(true, |miss, &s| miss & (s & low != 0) & (s < ceiling))
+                {
+                    self.state = next[3];
+                    draws += 4;
+                    continue;
+                }
+            }
+            let until = max.min(draws + 4);
+            while draws < until {
+                let bits = self.stepped(31) as u32;
+                let value = bits % bound;
+                if bits - value > limit {
+                    continue;
+                }
+                if value == 0 {
+                    return Some(draws);
+                }
+                draws += 1;
+            }
+        }
+        None
+    }
+
+    /// The multiplier and addend of one to four steps of the generator taken at once.
+    const JUMPS: [(u64, u64); 4] = {
+        let mut jumps = [(Self::MULTIPLIER, 11u64); 4];
+        let mut i = 1;
+        while i < 4 {
+            let (a, c) = jumps[i - 1];
+            jumps[i] = (
+                a.wrapping_mul(Self::MULTIPLIER),
+                c.wrapping_mul(Self::MULTIPLIER).wrapping_add(11),
+            );
+            i += 1;
+        }
+        jumps
+    };
+
     fn bits(&mut self, count: u32) -> i32 {
         self.sync();
+        self.stepped(count)
+    }
+
+    /// One LCG step on an already-synced generator: the top `count` bits of
+    /// the new state. `next_int_bound` syncs once for the whole call, since a
+    /// rejection redraw's sync would be a no-op (the gate is held, or absent).
+    #[inline]
+    fn stepped(&mut self, count: u32) -> i32 {
         self.state = self.state.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
         let value = (self.state >> (48 - count)) as i32;
         #[cfg(feature = "rng-trace")]
@@ -226,15 +305,35 @@ impl RandomSource for LegacyRandom {
         if bound <= 0 {
             return Err(InvalidBound);
         }
+        self.sync();
         if bound & (bound - 1) == 0 {
-            return Ok(((i64::from(bound) * i64::from(self.bits(31))) >> 31) as i32);
+            return Ok(((i64::from(bound) * i64::from(self.stepped(31))) >> 31) as i32);
         }
+        // The quotient comes from a double reciprocal instead of a hardware
+        // div, but the result must be Java's exactly: `bits % bound`, with
+        // Java's rejection rule, so the stream (values and draws consumed)
+        // is unchanged. Each rounding below is at most 2^-53 relative and
+        // the exact quotient is below 2^31, so the truncated estimate is
+        // within one of the true quotient; one exact integer correction
+        // step restores it, hence the true remainder (see the unit test
+        // that replays Java's algorithm over the same stream).
+        let bound64 = i64::from(bound);
+        let inv_bound = 1.0 / bound64 as f64;
+        // Java accepts a draw while `bits - value + bound - 1` does not
+        // overflow i32. That sum lies below 2^32, so as unsigned arithmetic
+        // the accept test is `bits - value <= 2^31 - bound`.
+        let limit = (1i64 << 31) - bound64;
         loop {
-            let bits = self.bits(31);
-            let value = bits % bound;
-            // Java's signed overflow is part of the rejection rule.
-            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
-                return Ok(value);
+            let bits = i64::from(self.stepped(31));
+            let quotient = (bits as f64 * inv_bound) as i64;
+            let mut value = bits - quotient * bound64;
+            if value >= bound64 {
+                value -= bound64;
+            } else if value < 0 {
+                value += bound64;
+            }
+            if bits - value <= limit {
+                return Ok(value as i32);
             }
         }
     }
@@ -394,6 +493,22 @@ pub const fn mix_stafford13(mut value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skipped_draws_are_next_int_bound_draws() {
+        use super::{LegacyRandom, RandomSource};
+        // 3 * 2^28 redraws a quarter of the time.
+        for bound in [3u32, 48, 3 << 28] {
+            let mut skipping = LegacyRandom::new(i64::from(bound));
+            let mut drawing = skipping.clone();
+            for max in (0..200).chain([5000, 100_000]) {
+                let skipped = skipping.skip_nonzero_draws(bound, max);
+                let drawn = (0..max).find(|_| drawing.next_int_bound(bound as i32).unwrap() == 0);
+                assert_eq!(skipped, drawn, "bound {bound}, max {max}");
+                assert_eq!(skipping.state(), drawing.state());
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -417,6 +532,66 @@ mod tests {
     fn invalid_inputs_preserve_both_streams() {
         invalid_bounds_do_not_consume_state(LegacyRandom::new(0));
         invalid_bounds_do_not_consume_state(XoroshiroRandom::new(0));
+    }
+
+    #[test]
+    fn legacy_next_int_bound_matches_java_rejection_stream() {
+        // Oracle: Java's nextInt(bound) replayed over the same bits(31)
+        // stream, drawn as `next_int() >>> 1` (one LCG step apiece, as in
+        // Java), with Java's signed-overflow rejection rule verbatim.
+        fn java_next_int_bound(rng: &mut LegacyRandom, bound: i32) -> i32 {
+            let bits = (rng.next_int() as u32 >> 1) as i32;
+            if bound & (bound - 1) == 0 {
+                return ((i64::from(bound) * i64::from(bits)) >> 31) as i32;
+            }
+            let mut bits = bits;
+            loop {
+                let value = bits % bound;
+                if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                    return value;
+                }
+                bits = (rng.next_int() as u32 >> 1) as i32;
+            }
+        }
+        // (1 << 30) + 1 rejects about half its draws and 715_827_883 about a
+        // third, so the rejection redraws (and the draws they consume) are
+        // exercised, not just the common accept path.
+        for seed in [0, 1, -1, 42, 0x5EED_2026, i64::MIN, i64::MAX] {
+            for bound in [
+                1,
+                2,
+                3,
+                5,
+                6,
+                7,
+                16,
+                17,
+                33,
+                100,
+                129,
+                1000,
+                1 << 30,
+                (1 << 30) + 1,
+                715_827_883,
+                i32::MAX,
+            ] {
+                let mut actual = LegacyRandom::new(seed);
+                let mut expected = LegacyRandom::new(seed);
+                for draw in 0..64 {
+                    assert_eq!(
+                        actual.next_int_bound(bound).unwrap(),
+                        java_next_int_bound(&mut expected, bound),
+                        "seed {seed} bound {bound} draw {draw}",
+                    );
+                }
+                assert_eq!(
+                    actual.state(),
+                    expected.state(),
+                    "seed {seed} bound {bound}"
+                );
+                assert_eq!(actual.next_long(), expected.next_long());
+            }
+        }
     }
 
     #[test]

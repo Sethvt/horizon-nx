@@ -5,6 +5,7 @@ horizon-client game::lan_actions::interaction::provenance_tests::provenance_gues
 horizon-client game::lan_actions::interaction::provenance_tests::provenance_ground_tick_consumes_burn_damage_void_and_despawn lib daily resources
 horizon-client game::block_items::styled_name_model_tests::provenance_same_block_commands_replace_the_shulker_shell lib daily resources
 horizon-client game::block_items::styled_name_model_tests::provenance_two_blasts_move_then_consume_the_shulker_shell lib daily resources
+horizon-client game::block_items::styled_name_model_tests::provenance_rejected_unload_keeps_the_chunk_dirty lib daily resources
 horizon-client game::block_items::styled_name_model_tests::provenance_unload_census_queues_the_removed_chunk_for_saving lib daily resources
 horizon-client game::lan::provenance_vehicle_tests::provenance_login_restores_watched_vehicle_into_a_sealed_empty_chunk lib daily resources
 horizon-client game::lan_actions::interaction::provenance_tests::provenance_unchanged_nested_turn_does_not_allocate lib daily resources
@@ -57,4 +58,4 @@ horizon-client game::lan_actions::interaction::display_provenance_tests::provena
 horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_quarantine_keeps_held_stacks_whole_when_a_trade_closes lib daily resources
 horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_quarantine_keeps_a_held_payment_in_its_slot_when_a_trade_is_chosen lib daily resources
 horizon-client game::lan_actions::interaction::display_provenance_tests::provenance_a_chosen_trade_takes_part_of_a_stack_without_the_stack_identity lib daily resources
-horizon-client game::trident::tests::provenance_a_guest_takes_a_spawners_trident_into_the_ledger lib daily resources
+horizon-client game::trident::tests::provenance_a_guest_cannot_take_a_spawners_trident_but_can_take_an_ownerless_one lib daily resources

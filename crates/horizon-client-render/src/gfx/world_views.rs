@@ -178,8 +178,16 @@ impl Renderer {
     ) {
         let views = self.world_views.sections.take_views();
         let [r, g, b, _] = globals.fog_color.map(f64::from);
+        let view_globals = Globals {
+            sunrise: if frame.celestial_visibility.hide_sunrise {
+                [0.0; 4]
+            } else {
+                globals.sunrise
+            },
+            ..globals
+        };
         let lists = &Lists {
-            globals,
+            globals: view_globals,
             // as the world pass clears, but for a shader pack's own sky
             clear: if frame.end_sky && !frame.underwater && super::sky_open(frame) {
                 wgpu::Color::BLACK
@@ -263,12 +271,8 @@ impl Renderer {
             });
         }
         if !views.views().is_empty() {
-            self.uploads.buffer(
-                encoder,
-                &self.globals,
-                0,
-                bytemuck::bytes_of(&lists.globals),
-            );
+            self.uploads
+                .buffer(encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
         }
         self.world_views.targets = targets;
         self.world_views.capture_target = capture_target;
@@ -352,9 +356,16 @@ impl Renderer {
                 self.static_entity_indices.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
-            for gpu in static_entities {
+            // The blended sections last, as the main pass draws them.
+            let opaque = static_entities.clone().filter(|gpu| !gpu.blended);
+            for gpu in opaque.chain(static_entities.filter(|gpu| gpu.blended)) {
                 let quads = gpu.vertices / 4;
                 if quads > 0 {
+                    pass.set_pipeline(if gpu.blended {
+                        &self.static_text_pipeline
+                    } else {
+                        &self.static_entity_pipeline
+                    });
                     pass.set_vertex_buffer(0, gpu.buffer.slice(..));
                     pass.set_vertex_buffer(1, gpu.origin_buffer.slice(..));
                     pass.draw_indexed(0..quads * 6, 0, 0..1);
@@ -383,6 +394,8 @@ impl Renderer {
                         core_models: None,
                         vertices: &self.entity_buffer,
                         indices: &self.indices,
+                        blocks: self.block_draws.as_ref(),
+                        clipped: view.clip_plane.is_some(),
                     },
                     self.prepared_models.as_ref(),
                     &self.prepared_instance_buffer,
@@ -401,8 +414,7 @@ impl Renderer {
                 pass.set_pipeline(flipped.map_or(&self.translucent, |f| &f.translucent));
                 pass.set_vertex_buffer(1, self.instances.slice(..));
                 let (first, count) = (translucent, end - translucent);
-                // `flipped`'s translucent pipeline takes the vertex buffer.
-                let pulled = flipped.is_none() && self.translucent_pulled();
+                let pulled = self.translucent_pulled();
                 self.draw_sections_from(&mut pass, &self.indirect, 0, first, count, pulled);
             }
         }
@@ -432,6 +444,7 @@ impl Target {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT

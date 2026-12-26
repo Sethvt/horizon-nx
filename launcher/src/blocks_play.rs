@@ -74,8 +74,6 @@ impl Launcher {
                         .max_w(px(560.))
                         .p(px(20.))
                         .rounded(px(16.))
-                        .border_1()
-                        .border_color(t.danger.opacity(0.45))
                         .bg(t.danger.opacity(0.08))
                         .child(
                             div()
@@ -457,7 +455,12 @@ impl Launcher {
             page.child(self.home_tabs(rows, cx))
         };
         if !t.glass {
-            page = page.children(self.client_error.clone().map(|error| notice(error, &t)));
+            page = page.children(self.held_notice(cx));
+            page = page.children(
+                self.client_error
+                    .clone()
+                    .map(|error| notice(tr(&error).into(), &t)),
+            );
         }
         page
     }
@@ -506,7 +509,7 @@ impl Launcher {
             None => None,
         };
         Some(if t.glass {
-            glass_home::play_notice(error).children(action.map(|a| div().child(a)))
+            glass_home::play_notice(error, &t).children(action.map(|a| div().child(a)))
         } else {
             notice(error, &t).children(action.map(|a| a.bg(t.plate)))
         })
@@ -648,8 +651,24 @@ impl Launcher {
     pub(crate) fn crash_notice(&self, crash: Crash, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let mut actions = div().flex().flex_wrap().gap(px(8.)).mt(px(8.));
+        // The game refused its prepared resources: the fix is one press, never a command.
+        if let Some((tag, instance)) = crash.prepare.clone() {
+            actions = actions.child(
+                button("crash-prepare", "Prepare again", Kind::Primary, &t).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.prepare_again(tag.clone(), instance.clone()) && this.preparing {
+                            this.client_error = Some(
+                                tr("Wait for the preparation under way to finish, then press Prepare again.").into(),
+                            );
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
         if let Some(report) = crash.report.clone() {
             let open = report.clone();
+            let home = crash.home;
             actions = actions
                 .child(
                     button("crash-open", "Open report", Kind::Secondary, &t)
@@ -671,12 +690,9 @@ impl Launcher {
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             if let Ok(text) = std::fs::read_to_string(&report) {
-                                copy_to_clipboard(
-                                    cx,
-                                    gpui::ClipboardItem::new_string(
-                                        crate::telemetry::scrub_crash_report(&text),
-                                    ),
-                                );
+                                let text =
+                                    crate::telemetry::scrub_crash_report_for_home(&text, &home);
+                                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(text));
                                 if let Some(c) = &mut this.crash {
                                     c.copied = true;
                                 }

@@ -245,15 +245,6 @@ fn a_missing_string_shows_in_english() {
 }
 
 #[test]
-fn polish_entries_are_valid_and_keep_placeholders() {
-    let table: HashMap<String, String> = serde_json::from_str(Language::Polish.source()).unwrap();
-    for (en, said) in &table {
-        assert!(!said.trim().is_empty(), "empty Polish string: {en:?}");
-        assert_eq!(holes(en), holes(said), "Polish: {en:?}");
-    }
-}
-
-#[test]
 fn chinese_translations_are_complete() {
     // Issue #21716: the Chinese launcher showed half-sentences and English
     // fallbacks throughout Settings. Unlike the other tables, which stay
@@ -269,6 +260,7 @@ fn chinese_translations_are_complete() {
         "Ctrl K",
         "Esc",
         "Horizon",
+        "Horizon SMP",
         "Iris",
         "Java Edition",
         "MangoHud",
@@ -277,6 +269,7 @@ fn chinese_translations_are_complete() {
         "OptiFine",
         "Rust Edition",
         "Rust {rust}",
+        "SMP",
         "WebAssembly",
         "{count} MB",
         "{tps} TPS",

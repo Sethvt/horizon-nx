@@ -66,9 +66,7 @@ impl HiveHost for GameHive<'_, '_> {
         let kind = horizon_client::entity_nbt::kind(tag)?;
         if !self
             .game
-            .res
-            .mob_data()
-            .entity_has("minecraft:beehive_inhabitors", &kind)
+            .entity_type_is("minecraft:beehive_inhabitors", &kind)
         {
             return None;
         }
@@ -381,6 +379,7 @@ impl Game<'_> {
                 "minecraft:harvest/beehive",
                 "minecraft:harvest/beehive",
                 Some(held),
+                pos.map(|c| f64::from(c) + 0.5),
             ) {
                 self.pop_resource(pos, stack);
             }
@@ -399,6 +398,10 @@ impl Game<'_> {
                 1.0,
                 1.0,
             );
+            // `level.playSound(player, BOTTLE_FILL)`: the actor's own client
+            // played it from its prediction, so a guest actor is left out
+            // of the resend (see `keep_guest_actor_sound`).
+            self.keep_guest_actor_sound("minecraft:item.bottle.fill");
             self.edit_block_use_stack(|cell| {
                 if let Some(s) = cell.as_mut() {
                     s.count -= 1;

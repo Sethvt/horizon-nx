@@ -31,9 +31,21 @@ pub const WEBSITE: &str = "https://playhorizon.dev";
 /// registered (a launcher too old to register it).
 pub const LAUNCHER_DOWNLOAD: &str = "https://playhorizon.dev/download";
 
+/// The CurseForge website, where the launcher opens a project's listing.
+pub const CURSEFORGE: &str = "https://www.curseforge.com";
+
+/// Modrinth's public v2 API base URL.
+pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+
+/// Modrinth's website base URL, for project pages and listing validation.
+pub const MODRINTH_SITE: &str = "https://modrinth.com";
+
 /// Minecraft's product links, offered by the official build's Mods screen.
 pub const MINECRAFT_WEBSITE: &str = "https://minecraft.net";
 pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";
+
+/// Microsoft's family settings page, linked when Xbox Live refuses a sign-in as a child account.
+pub const MICROSOFT_FAMILY: &str = "https://account.microsoft.com/family";
 
 /// The GitHub repository whose main branch is trusted for prebuilt native-mod base commits.
 pub const HORIZON_GITHUB_REPO: &str = "horizon-rust/horizon";
@@ -44,6 +56,15 @@ pub const ISSUES: &str = "https://github.com/horizon-rust/horizon/issues";
 /// The launcher's README, linked from its settings.
 pub const LAUNCHER_README: &str =
     "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
+
+/// This repository under its pre-GitHub host, with the separator GitLab puts after the
+/// project (`/-/blob/...`): the signed release list still carries `links.docs` in this
+/// form, and the launcher moves such links to [`GITHUB_REPO_PREFIX`].
+pub const GITLAB_REPO_PREFIX: &str = "https://gitlab.com/horizon-rust/horizon/-/";
+
+/// This repository on GitHub, with scheme and trailing slash: where
+/// [`GITLAB_REPO_PREFIX`] links move to.
+pub const GITHUB_REPO_PREFIX: &str = "https://github.com/horizon-rust/horizon/";
 
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.

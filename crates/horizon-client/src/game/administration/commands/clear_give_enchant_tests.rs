@@ -193,7 +193,10 @@ fn enchant_reaches_a_mobs_main_hand() {
         "enchant @e[type=minecraft:zombie,limit=1] minecraft:protection 1"
     ));
     let after = game.mobs[0].equipment_stacks()[0].clone().unwrap();
-    assert_eq!(after, shown, "the refused enchantment leaves the live stack alone");
+    assert_eq!(
+        after, shown,
+        "the refused enchantment leaves the live stack alone"
+    );
     assert_eq!(after.enchantments().len(), 1);
     // A mob the game equipped from a loot table keeps only its slot's
     // enchantments (`getMainHandItem` builds the stack from them): an exclusive
@@ -359,5 +362,87 @@ fn clear_broadcasts_the_mods_craft_result() {
                 if items[0].as_ref().is_some_and(|s| s.item == diamond)
         )),
         "the menu shows the mod's result"
+    );
+}
+
+#[test]
+fn effect_give_and_clear_reach_an_armor_stand() {
+    let Some(mut game) = game() else { return };
+    assert!(ran(
+        &mut game,
+        "summon minecraft:armor_stand 0 100 0 {NoGravity:1b}"
+    ));
+    assert!(ran(
+        &mut game,
+        "effect give @e[type=minecraft:armor_stand,limit=1] minecraft:weaving 10"
+    ));
+    game.chat_capture = Some(Vec::new());
+    let ok =
+        game.run_command("data get entity @e[type=minecraft:armor_stand,limit=1] active_effects");
+    let said = game.chat_capture.take().unwrap_or_default();
+    assert!(ok, "{said:?}");
+    assert!(
+        said.iter().any(|reply| {
+            reply.translation_key() == Some("commands.data.entity.query")
+                && reply
+                    .source_component()
+                    .and_then(|component| component.pointer("/with/1"))
+                    .is_some_and(|snbt| snbt.to_string().contains("weaving"))
+        }),
+        "{said:?}"
+    );
+    assert!(ran(
+        &mut game,
+        "effect clear @e[type=minecraft:armor_stand,limit=1] minecraft:weaving"
+    ));
+    assert!(
+        !game.run_command("data get entity @e[type=minecraft:armor_stand,limit=1] active_effects")
+    );
+}
+
+#[test]
+fn enchant_reaches_an_armor_stands_main_hand() {
+    let Some(mut game) = game() else { return };
+    assert!(ran(
+        &mut game,
+        "summon minecraft:armor_stand 0 100 0 {equipment:{mainhand:{id:\"minecraft:iron_sword\",count:1}}}"
+    ));
+    assert!(ran(
+        &mut game,
+        "enchant @e[type=minecraft:armor_stand,limit=1] minecraft:sharpness 3"
+    ));
+    let shown = game.armor_stands[0]
+        .equipment
+        .get(horizon_items::equipment::MAINHAND)
+        .cloned()
+        .unwrap();
+    assert_eq!(shown.item.as_ref(), "minecraft:iron_sword");
+    assert_eq!(shown.enchantment_level("minecraft:sharpness"), 3);
+}
+
+#[test]
+fn enchant_an_empty_handed_stand_reports_no_item() {
+    let Some(mut game) = game() else { return };
+    assert!(ran(
+        &mut game,
+        r#"summon minecraft:armor_stand 0 100 0 {CustomName:"Empty Stand"}"#
+    ));
+    game.chat_capture = Some(Vec::new());
+    let ok =
+        game.run_command("enchant @e[type=minecraft:armor_stand,limit=1] minecraft:quick_charge 0");
+    let said = game.chat_capture.take().unwrap_or_default();
+    assert!(!ok, "{said:?}");
+    let itemless = serde_json::json!({
+        "translate": "commands.enchant.failed.itemless",
+        "with": [{"text": "Empty Stand"}],
+    });
+    assert!(
+        said.iter().filter_map(Text::source_component).any(|reply| {
+            reply == &itemless
+                || reply["extra"]
+                    .as_array()
+                    .is_some_and(|siblings| siblings.contains(&itemless))
+        }),
+        "{said:?}"
     );
 }

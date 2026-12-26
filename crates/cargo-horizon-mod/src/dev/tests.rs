@@ -70,6 +70,55 @@ fn classifies_api_and_registry_routes_and_validates_constraints() {
     assert_eq!(reg.route, NativeRoute::Registry);
     assert_eq!(reg.route.inputs(), "engine");
 
+    // So is one of a local crate
+    let sub_dir = tmp.path().join("sub_mod");
+    write_native_project(&sub_dir, "helper = { path = \"src/helper\" }\n", "");
+    let helper = sub_dir.join("src/helper");
+    fs::create_dir_all(&helper).unwrap();
+    fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+    fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+    assert!(
+        NativeProject::read(&sub_dir)
+            .unwrap_err()
+            .contains("E_NATIVE_BUILD_SCRIPT")
+    );
+
+    // Nor one inherited from the workspace, or in a folder only named like the SDK's
+    for (name, dependencies) in [
+        (
+            "ws_mod",
+            "[dependencies]\nhelper = { workspace = true }\n[workspace.dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+        (
+            "named_mod",
+            "[dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+    ] {
+        let mod_dir = tmp.path().join(name);
+        write_native_project(&mod_dir, "", "");
+        let cargo = mod_dir.join("Cargo.toml");
+        let mut text: toml::Table = fs::read_to_string(&cargo).unwrap().parse().unwrap();
+        for (key, value) in dependencies.parse::<toml::Table>().unwrap() {
+            match (
+                text.get_mut(&key).and_then(toml::Value::as_table_mut),
+                value,
+            ) {
+                (Some(into), toml::Value::Table(from)) => into.extend(from),
+                (_, value) => drop(text.insert(key, value)),
+            }
+        }
+        fs::write(&cargo, text.to_string()).unwrap();
+        let helper = mod_dir.join("src/helper.horizon");
+        fs::create_dir_all(&helper).unwrap();
+        fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+        fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+        let refused = NativeProject::read(&mod_dir).unwrap_err();
+        assert!(
+            refused.contains("E_NATIVE_BUILD_SCRIPT"),
+            "{name}: {refused}"
+        );
+    }
+
     // Build script is refused
     let bs_dir = tmp.path().join("bs_mod");
     write_native_project(&bs_dir, "", "");
@@ -168,7 +217,7 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
     fs::create_dir_all(mod_dir.join("assets/greeter")).unwrap();
     fs::write(mod_dir.join("assets/greeter/test.txt"), "hello").unwrap();
 
-    let out_dir = tmp.path().join("out");
+    let out_dir = mod_dir.join("target/out");
     fs::create_dir_all(&out_dir).unwrap();
     let fake_lib = out_dir.join(dylib_name("mod_greeter"));
     fs::write(&fake_lib, b"fake-dylib-bytes").unwrap();
@@ -193,12 +242,18 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
     assert!(plan.program.is_file());
     assert!(plan.run_dir.join("libmod_api.so").is_file());
     assert!(plan.run_dir.join(dylib_name("mod_greeter")).is_file());
-    assert!(
-        plan.run_dir
-            .join(NATIVE_DIR)
-            .join("greeter/assets/greeter/test.txt")
-            .is_file()
+    let packages = horizon_mod_package::packages::adjacent_manifests(&plan.program).unwrap();
+    let [package] = packages.as_slice() else {
+        panic!("expected only the greeter package, got {packages:?}");
+    };
+    assert_eq!(package.manifest.id, "greeter");
+    assert_eq!(
+        fs::read_to_string(package.path.join("src/lib.rs")).unwrap(),
+        "// mod root\n"
     );
+    assert!(package.path.join("assets/greeter/test.txt").is_file());
+    assert!(package.icon.is_none());
+    assert!(!package.path.join("target").exists());
 
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(plan.run_dir.join("native-mods.json")).unwrap()).unwrap();
@@ -229,7 +284,13 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         "--home".into(),
         "/my/home".into(),
     ];
+    // The smallest valid icon, one pixel, is staged too.
+    let icon = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5'\xde\xfc\0\0\0\0IEND\xaeB`\x82";
+    fs::write(mod_dir.join("icon.png"), icon).unwrap();
     let custom = assemble_run_plan(&built, &mod_dir, None, &custom_extra).unwrap();
+    let packages = horizon_mod_package::packages::adjacent_manifests(&custom.program).unwrap();
+    let staged = packages[0].icon.as_ref();
+    assert_eq!(staged.map(|i| i.bytes()), Some(&icon[..]));
     let custom_args: Vec<String> = custom
         .args
         .iter()
@@ -237,6 +298,21 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         .collect();
     assert_eq!(custom_args, custom_extra);
     assert!(custom.envs.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_source_does_not_follow_links_out_of_the_mod() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let outside = tmp.path().join("outside.rs");
+    fs::write(&outside, "not part of this package").unwrap();
+    std::os::unix::fs::symlink(outside, src.join("extra.rs")).unwrap();
+    let dest = tmp.path().join("staged");
+    let error = copy_dir_all(&src, &dest).unwrap_err();
+    assert!(error.contains("extra.rs"), "{error}");
+    assert!(!dest.join("extra.rs").exists());
 }
 
 #[test]

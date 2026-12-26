@@ -31,16 +31,13 @@ pub(super) struct Raiding {
     /// The raids of the dimension the player is in, and that dimension.
     pub(super) raids: Raids,
     loaded: Option<Dim>,
-    /// `ServerPlayer.raidOmenPosition` (`raid_omen_position`), read from the
-    /// player data on first use.
-    omen_position: Option<[i32; 3]>,
-    omen_loaded: bool,
     /// Raids read before their first raid tick, whose randoms that tick seeds
     /// (their ids and positions in the file).
     unseeded: Option<Vec<(i32, usize)>>,
     /// The last raider hurt each raid's bar has seen (`Raider.hurtServer`).
     bar_hurts: HashMap<i32, u64>,
-    attributes: Option<std::sync::Arc<GameplayAttributes>>,
+    /// Standalone levels without world registries use the prepared patrol tracks.
+    attributes: std::sync::OnceLock<Box<GameplayAttributes>>,
     /// Beds near each raid's centre, rescanned now and then (`HOME` points
     /// of interest for `RaiderMoveThroughVillageGoal`).
     homes: HashMap<i32, (i64, std::sync::Arc<Vec<[i32; 3]>>)>,
@@ -245,22 +242,42 @@ impl Game<'_> {
             .find(|&y| !self.res.facts().is_air(self.world.block(x, y, z)))
             .map_or(self.world.bottom_y(), |y| y + 1)
     }
+    /// Process POI removals before either omens or raids look up the village.
+    /// The mob pass already logs every block edit for navigation, including
+    /// intermediate states when a block is removed and replaced in one tick.
+    fn release_removed_village_pois(&mut self) {
+        use horizon_client::mobs::villager_brain::{poi_of_state, release_removed_pois};
+        use horizon_world::registry::BlockStateId;
+        if self.world.path_writes.get_or_insert_default().is_empty() {
+            return;
+        }
+        let removed = {
+            let view = self.mob_world_base_without_teams(&[]);
+            let mut removed = HashSet::new();
+            for &((x, y, z), old, new, _) in self.world.path_writes.as_deref().unwrap_or_default() {
+                if let Some(kind) = poi_of_state(&view, BlockStateId(old))
+                    && poi_of_state(&view, BlockStateId(new)) != Some(kind)
+                {
+                    removed.insert([x, y, z]);
+                }
+            }
+            removed
+        };
+        if !removed.is_empty() {
+            for m in &mut self.mobs {
+                release_removed_pois(m, &removed);
+            }
+        }
+    }
+
     /// Every claimed village point of interest (job sites, beds, bells).
     fn village_pois(&self) -> Vec<[i32; 3]> {
         let mut out: Vec<[i32; 3]> = Vec::new();
-        for m in &self.mobs {
-            if m.species() != Species::Villager || !m.alive() {
-                continue;
+        self.for_each_village_poi(&self.world, &self.mobs, |p| {
+            if !out.contains(&p) {
+                out.push(p);
             }
-            for p in [m.extra.home, m.extra.bed, m.extra.meeting]
-                .into_iter()
-                .flatten()
-            {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
+        });
         out
     }
     pub(super) fn difficulty_id(&self) -> i32 {
@@ -301,7 +318,7 @@ impl Game<'_> {
         // Marked not read: a game lent again for another level reads that level's.
         w.raiding.loaded = None;
     }
-    fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
+    pub(super) fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
         horizon_client::save::dimension_dir(&self.world_root, dim.id())
             .join("data/minecraft/raids.dat")
     }
@@ -342,7 +359,7 @@ impl Game<'_> {
         let Some(dim) = self.raiding.loaded else {
             return;
         };
-        if !self.raiding.raids.dirty || self.remote.is_some() {
+        if !self.raiding.raids.dirty || self.remote.is_some() || !self.region_write_allowed() {
             return;
         }
         // With regions on, the file holds every game's raids (game/runtime/region_level_data.rs).
@@ -351,101 +368,88 @@ impl Game<'_> {
             if self.write_shared_raids(&path) {
                 self.raiding.raids.dirty = false;
             }
-            self.save_raid_omen_position();
             return;
         }
         let tag = horizon_core::nbt::Tag::compound([
             ("data", self.raiding.raids.to_nbt()),
             (
                 "DataVersion",
-                horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
+                horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
             ),
         ]);
-        if horizon_client::save::write_dat(&self.raids_path(dim), tag).is_ok() {
+        if self.region_write_allowed()
+            && horizon_client::save::write_dat(&self.raids_path(dim), tag).is_ok()
+        {
             self.raiding.raids.dirty = false;
         }
-        self.save_raid_omen_position();
     }
-    /// `ServerPlayer.raidOmenPosition` from the player data.
-    fn load_raid_omen_position(&mut self) {
-        if self.raiding.omen_loaded {
-            return;
-        }
-        self.raiding.omen_loaded = true;
-        self.raiding.omen_position = match self
-            .level
-            .player_extra
-            .as_ref()
-            .and_then(|p| p.get("raid_omen_position"))
-        {
-            Some(horizon_core::nbt::Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
-            _ => None,
-        };
-    }
-    /// Writes `raid_omen_position` into the player data being saved.
-    fn save_raid_omen_position(&mut self) {
-        if !self.raiding.omen_loaded {
-            return;
-        }
+
+    /// `ServerPlayer.raidOmenPosition` belongs to the acting player's data.
+    /// Guest turns swap this record in, and it travels with the guest between regions.
+    fn remember_raid_omen(&mut self, pos: [i32; 3]) {
         let extra = self
             .level
             .player_extra
-            .get_or_insert_with(|| horizon_core::nbt::Tag::Compound(Default::default()));
-        if let horizon_core::nbt::Tag::Compound(map) = extra {
-            match self.raiding.omen_position {
-                Some(p) => {
-                    map.insert(
-                        "raid_omen_position".into(),
-                        horizon_core::nbt::Tag::IntArray(p.to_vec()),
-                    );
-                }
-                None => {
-                    map.remove(&"raid_omen_position".into());
-                }
-            }
+            .get_or_insert_with(|| Tag::Compound(Default::default()));
+        if let Tag::Compound(map) = extra {
+            map.insert("raid_omen_position".into(), Tag::IntArray(pos.to_vec()));
         }
     }
-    fn gameplay_attributes(&mut self) -> std::sync::Arc<GameplayAttributes> {
-        if self.raiding.attributes.is_none() {
-            self.raiding.attributes = Some(std::sync::Arc::new(GameplayAttributes::load(
-                &self.options.resources,
-            )));
-        }
-        self.raiding.attributes.clone().unwrap_or_default()
+
+    fn take_raid_omen(&mut self) -> Option<[i32; 3]> {
+        let Tag::Compound(map) = self.level.player_extra.as_mut()? else {
+            return None;
+        };
+        let Tag::IntArray(pos) = map.remove(&"raid_omen_position".into())? else {
+            return None;
+        };
+        pos.try_into().ok()
     }
-    /// A boolean gameplay attribute at a position (dimension, biome, then
-    /// the timelines at the overworld clock).
-    fn gameplay_attribute(&mut self, key: &str, at: [i32; 3]) -> bool {
-        let attributes = self.gameplay_attributes();
+
+    fn gameplay_attributes(&self) -> &GameplayAttributes {
+        self.raiding
+            .attributes
+            .get_or_init(|| Box::new(GameplayAttributes::load(&self.options.resources)))
+    }
+
+    /// `EnvironmentAttributeSystem.getValue`: the dimension, biome and
+    /// ordered tracks, each on its own world clock.
+    fn gameplay_attribute(&self, key: &str, at: [i32; 3]) -> bool {
         let biome = self
             .world
             .chunks
             .get(&(at[0] >> 4, at[2] >> 4))
-            .map(|c| {
-                self.res
-                    .biomes()
-                    .get(c.biome(at[0], at[1], at[2]))
-                    .name
-                    .clone()
-            })
-            .unwrap_or_default();
-        attributes.value(key, &self.dimension_type().id, &biome, self.world.day_time)
+            .map(|column| world_biomes!(self).get(column.biome(at[0], at[1], at[2])));
+        let Some(env) = self.bound_environment(self.dim) else {
+            return self.gameplay_attributes().value(
+                key,
+                &self.dimension_type().id,
+                biome.map_or("", |b| &b.name),
+                self.world.day_time,
+            );
+        };
+        let biome = biome.map(|b| &b.attributes);
+        let clock = |name: &str| self.named_clock_time(name);
+        !matches!(
+            env.value_at(key, &clock, self.weather_levels(1.0), biome, biome),
+            Some(horizon_world::environment_attributes::Value::Bool(false))
+        )
     }
 
     /// `BadOmenMobEffect` and `RaidOmenMobEffect.applyEffectTick` for the
     /// player's effect tick: Bad Omen inside a village becomes Raid Omen,
     /// whose last tick starts or extends a raid where it began.
     pub(super) fn omen_tick(&mut self, e: &EffectInstance) -> OmenTick {
-        if self.spectator() || self.player.is_none() {
+        if self.spectator() || self.current_staff_vanished() || self.player.is_none() {
             return OmenTick::Continue;
         }
         let Some(pos) = self.player_block() else {
             return OmenTick::Continue;
         };
         self.load_raids();
-        self.load_raid_omen_position();
         match e.id {
             "bad_omen" => {
+                self.release_removed_village_pois();
                 if self.difficulty_id() != 0
                     && sections_to_village(&self.village_centers(), section(pos)) <= 1
                     && self
@@ -454,12 +458,12 @@ impl Game<'_> {
                         .nearby(pos)
                         .is_none_or(|(_, r)| r.omen_level < raid::MAX_OMEN_LEVEL)
                 {
-                    self.raiding.omen_position = Some(pos);
+                    self.remember_raid_omen(pos);
                     return OmenTick::Add(EffectInstance::new("raid_omen", 600, e.amplifier));
                 }
                 OmenTick::Continue
             }
-            "raid_omen" => match self.raiding.omen_position.take() {
+            "raid_omen" => match self.take_raid_omen() {
                 Some(at) => {
                     self.create_or_extend_raid(at, Some(e.amplifier));
                     OmenTick::Remove
@@ -488,6 +492,7 @@ impl Game<'_> {
         amplifier: Option<i32>,
     ) -> Option<i32> {
         if self.spectator()
+            || self.current_staff_vanished()
             || !self
                 .ui
                 .rules
@@ -497,6 +502,7 @@ impl Game<'_> {
             return None;
         }
         self.load_raids();
+        self.release_removed_village_pois();
         let center = raid::raid_center(at, &self.village_pois());
         // The new raid's own random: `RandomSource.create()`, not the level's.
         let seed = random_source::unique_seed();
@@ -542,7 +548,23 @@ impl Game<'_> {
         if e.captain.is_some() && !e.has_raid {
             e.has_raid = self.raid_at_mob(m);
         }
+        e.custom_data = Some(self.mob_custom_data(m));
+        e.scores = self.known_scores(crate::game::commands::Target::Mob(m.id));
         e
+    }
+    /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity
+    /// (empty when it has none), as `custom_data_of` answers.
+    pub(super) fn mob_custom_data(&self, m: &Mob) -> horizon_core::nbt::Tag {
+        horizon_core::nbt::Tag::Compound(
+            self.persist
+                .raw
+                .get(&m.id)
+                .and_then(|raw| match raw.get("data") {
+                    Some(horizon_core::nbt::Tag::Compound(data)) => Some(data.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        )
     }
     /// `/raid start`: a raid in the local village at the given omen level.
     /// `RaidCommand.start` reaches it through `Raids.createOrExtendRaid`, so
@@ -692,6 +714,7 @@ impl Game<'_> {
             return;
         }
         self.load_raids();
+        self.release_removed_village_pois();
         self.register_loaded_raiders();
         for id in self.raiding.raids.ids() {
             self.flush_raid_bar(id);
@@ -779,17 +802,22 @@ impl Game<'_> {
     /// for everyone within 64 blocks or in the raid. One seed for every packet
     /// (`SoundSource.NEUTRAL`, volume 64, pitch 1).
     fn raid_horn(&mut self, id: i32, pos: [i32; 3], seed: i64) {
-        let in_raid = self.raiding.raids.get(id).is_some_and(|r| r.bar.player);
+        // `raidEvent.getPlayers()`: every member of the bar is sent the horn,
+        // however far they stand from the wave; everyone else by distance.
+        let members: Vec<u128> = self
+            .raiding
+            .raids
+            .get(id)
+            .map_or_else(Vec::new, |r| r.bar.players.clone());
+        let participating = |uuid: u128| members.contains(&uuid);
         let (rx, rz) = (f64::from(pos[0]) + 0.5, f64::from(pos[2]) + 0.5);
-        // The raid tracks one participant (`bar.player`): the first player in
-        // the level. Everyone else is heard by distance alone.
-        let local_first = self.player.is_some();
+        let local_uuid = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
         if let Some(p) = self.player.as_ref()
             && let Some(at) = raid::horn_at(
                 [p.position.x, p.position.y, p.position.z],
                 rx,
                 rz,
-                in_raid && local_first,
+                participating(local_uuid),
             )
         {
             // This window only. A positioned `play` would be broadcast to
@@ -807,23 +835,21 @@ impl Game<'_> {
             return;
         };
         let dim = host.hub.config.dimension.clone();
-        let spotted: Vec<(u32, [f64; 3], bool)> = host
+        let spotted: Vec<(u32, u128, [f64; 3], bool)> = host
             .hub
             .guests
             .iter()
-            .map(|g| (g.conn, g.position, g.placed && g.dimension == dim))
+            .map(|g| (g.conn, g.uuid, g.position, g.placed && g.dimension == dim))
             .collect();
         let neutral = horizon_client::settings::SOUND_SOURCES
             .iter()
             .position(|s| *s == "neutral")
             .unwrap_or(0) as i32;
-        let mut first_guest = !local_first;
-        for (conn, position, here) in spotted {
+        for (conn, uuid, position, here) in spotted {
             if !here {
                 continue;
             }
-            let participating = std::mem::replace(&mut first_guest, false) && in_raid;
-            let Some(at) = raid::horn_at(position, rx, rz, participating) else {
+            let Some(at) = raid::horn_at(position, rx, rz, participating(uuid)) else {
                 continue;
             };
             let packet =
@@ -1011,8 +1037,11 @@ impl Game<'_> {
             let target_player = m.ai.target == Some(horizon_client::mobs::Who::Player);
             let (health, range) = (m.health, m.attrs.follow_range);
             let raids = &mut self.raiding.raids;
-            let wears_banner = m.extra.head_id() == Some(raider::BANNER);
-            let s = m.extra.raider.get_or_insert_with(Box::default);
+            // `ObtainRaidLeaderBannerGoal.cannotPickUpBanner`: the head
+            // matches the ominous banner instance (a plain white banner a
+            // raider was given does not block the pursuit).
+            let wears_banner = raider::wears_ominous_banner(m);
+            let s = m.extra.raider.get_or_insert_default();
             s.rider = has_rider;
             s.in_village = in_village;
             // `Vindicator.customServerAiStep` and `Raider.hasRaid` read
@@ -1357,10 +1386,10 @@ impl Game<'_> {
     }
     /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
     pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3]) {
-        let drops = self
-            .res
-            .items()
-            .loot_table(table, false, None, &mut self.world.random);
+        let place = self.loot_place_at(from, None);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            world_items!(self).loot_table(table, false, None, &mut self.world.random)
+        });
         let d = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]).normalize();
         for stack in drops {
             self.spawn_item(stack, from, [d.x * 0.3, d.y * 0.3, d.z * 0.3], 10);
@@ -1382,27 +1411,52 @@ impl Game<'_> {
         mobs: &[horizon_client::mobs::Mob],
     ) -> HashSet<(i32, i32, i32)> {
         let mut out = HashSet::new();
+        self.for_each_village_poi(world, mobs, |p| {
+            out.insert(section(p));
+        });
+        out
+    }
+
+    /// A piston can remove a POI before the villager forgets it. Use the same
+    /// loaded sites for the raid's initial mean and its later village checks.
+    /// Outside loaded chunks the block is unknown, so retain the memory.
+    fn for_each_village_poi(
+        &self,
+        world: &horizon_client::world::World,
+        mobs: &[Mob],
+        mut visit: impl FnMut([i32; 3]),
+    ) {
+        use horizon_client::mobs::villager_brain::{poi_at, potential_job_site, ticket_current};
+        use horizon_world::poi::{PoiIdentity, PoiType};
         let mut mob_world = self.mob_world_base_without_teams(&[]);
         mob_world.world = world;
         for m in mobs {
             if m.species() != Species::Villager || !m.alive() {
                 continue;
             }
-            // A remembered HOME is no longer an occupied village POI once its
-            // loaded bed head disappears. An unavailable chunk remains unknown.
-            let bed = m.extra.bed.filter(|&[x, y, z]| {
-                !world.loaded(x, z)
-                    || horizon_client::mobs::villager_brain::poi_at(&mob_world, x, y, z)
-                        == Some(horizon_world::poi::PoiIdentity::Vanilla(
-                            horizon_world::poi::PoiType::Home,
-                        ))
-            });
-            for p in [m.extra.home, bed, m.extra.meeting].into_iter().flatten() {
-                out.insert(section(p));
+            for p @ [x, y, z] in [m.extra.home, potential_job_site(m)].into_iter().flatten() {
+                if ticket_current(m, p)
+                    && (!world.loaded(x, z)
+                        || poi_at(&mob_world, x, y, z).is_some_and(PoiIdentity::is_job))
+                {
+                    visit(p);
+                }
+            }
+            for (pos, kind) in [
+                (m.extra.bed, PoiType::Home),
+                (m.extra.meeting, PoiType::Meeting),
+            ] {
+                if let Some(p @ [x, y, z]) = pos
+                    && ticket_current(m, p)
+                    && (!world.loaded(x, z)
+                        || poi_at(&mob_world, x, y, z) == Some(PoiIdentity::Vanilla(kind)))
+                {
+                    visit(p);
+                }
             }
         }
-        out
     }
+
     /// `PatrolSpawner.tick` (`horizon_client::patrol`) on the game level:
     /// the pillagers it accepts are created after the pass, finalized for a
     /// patrol.
@@ -1418,26 +1472,8 @@ impl Game<'_> {
         if self.dim != Dim::Overworld {
             return;
         }
-        let attributes = self.gameplay_attributes();
         let biome_ok = |game: &Game, at: [i32; 3]| {
-            let biome = game
-                .world
-                .chunks
-                .get(&(at[0] >> 4, at[2] >> 4))
-                .map(|c| {
-                    game.res
-                        .biomes()
-                        .get(c.biome(at[0], at[1], at[2]))
-                        .name
-                        .clone()
-                })
-                .unwrap_or_default();
-            attributes.value(
-                horizon_client::patrol::CAN_PILLAGER_PATROL_SPAWN,
-                game.dim.id(),
-                &biome,
-                game.world.day_time,
-            )
+            game.gameplay_attribute(horizon_client::patrol::CAN_PILLAGER_PATROL_SPAWN, at)
         };
         let enemies = self
             .ui
@@ -1525,10 +1561,11 @@ impl Game<'_> {
     fn run_siege_night(&mut self, region: u64) {
         let dim = self.dim;
         let global = std::sync::Arc::clone(&self.regions.global);
-        let mut claim = || global.claim_night(dim, region);
+        let abandoned = self.regions.abandoned.clone();
+        let mut claim = || global.claim_night(dim, region, abandoned.as_deref());
         horizon_gameplay::village_siege::run_claiming(self, &mut claim);
         if self.raiding.siege.is_over() {
-            global.finish_night(dim);
+            global.finish_night(dim, abandoned.as_deref());
         }
     }
     /// `ServerLevel.isVillage`: within one section of a village.
@@ -1797,3 +1834,7 @@ mod entity_ticking_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests/omen.rs"]
+mod omen_tests;

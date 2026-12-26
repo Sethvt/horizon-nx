@@ -23,7 +23,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.pickItem", "key.mouse.middle", "gameplay"),
     ("key.command", "key.keyboard.slash", "multiplayer"),
     ("key.friends", "key.keyboard.o", "multiplayer"),
-    ("key.socialInteractions", "key.keyboard.p", "multiplayer"),
+    ("key.otherPlayers", "key.keyboard.p", "multiplayer"),
     ("key.toggleGui", "key.keyboard.f1", "misc"),
     (
         "key.toggleSpectatorShaderEffects",
@@ -37,6 +37,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.spectatorOutlines", "key.keyboard.unknown", "spectator"),
     ("key.spectatorHotbar", "key.mouse.middle", "spectator"),
     ("key.swapOffhand", "key.keyboard.f", "inventory"),
+    ("key.repeatRecipeOrTrade", "key.keyboard.r", "inventory"),
     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
     ("key.advancements", "key.keyboard.l", "misc"),
@@ -314,7 +315,14 @@ pub fn mouse_button(name: &str) -> Option<MouseButton> {
         "key.mouse.middle" => MouseButton::Middle,
         "key.mouse.4" => MouseButton::Back,
         "key.mouse.5" => MouseButton::Forward,
-        _ => return None,
+        other => {
+            let n: u16 = other.strip_prefix("key.mouse.")?.parse().ok()?;
+            if n >= 6 {
+                MouseButton::Other(n - 1)
+            } else {
+                return None;
+            }
+        }
     })
 }
 pub use horizon_client_core::key_display::{
@@ -328,6 +336,7 @@ pub use horizon_client_core::key_display::{
 #[cfg(not(target_os = "android"))]
 pub fn learn_layout(event: &winit::event::KeyEvent) {
     use winit::keyboard::{Key, PhysicalKey};
+    #[cfg(not(target_os = "ios"))]
     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
     let PhysicalKey::Code(code) = event.physical_key else {
         return;
@@ -336,7 +345,12 @@ pub fn learn_layout(event: &winit::event::KeyEvent) {
         return;
     };
     let learn = horizon_client_core::key_display::learn_layout;
-    match event.key_without_modifiers() {
+    // winit has no modifier supplement on iOS: the logical key there.
+    #[cfg(target_os = "ios")]
+    let key = event.logical_key.clone();
+    #[cfg(not(target_os = "ios"))]
+    let key = event.key_without_modifiers();
+    match key {
         Key::Character(text) => learn(name, &text),
         Key::Dead(Some(c)) => learn(name, c.encode_utf8(&mut [0; 4])),
         _ => {}
@@ -391,13 +405,13 @@ pub fn raw_key_code(physical: winit::keyboard::PhysicalKey) -> u32 {
             NativeKeyCode::MacOS(c) | NativeKeyCode::Windows(c) => c.into(),
             NativeKeyCode::Unidentified => 0,
         },
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         PhysicalKey::Code(_) => {
             use winit::platform::scancode::PhysicalKeyExtScancode;
             physical.to_scancode().unwrap_or(0)
         }
-        // Android does not expose winit's platform scancode extension.
-        #[cfg(target_os = "android")]
+        // Android and iOS do not expose winit's platform scancode extension.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         PhysicalKey::Code(_) => 0,
     }
 }

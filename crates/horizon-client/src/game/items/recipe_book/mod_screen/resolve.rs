@@ -1,12 +1,18 @@
 //! Resource-backed resolution of mod recipe displays.
 use crate::game::{Game, api_values::TryIntoEngine};
-use horizon_client::{crafting::Ingredient, items::ItemStack, menu::place::Stacked};
+use horizon_client::{
+    crafting::Ingredient,
+    items::ItemStack,
+    menu::place::{CraftScratch, Stacked},
+};
 use mod_api::{RecipeBookDisplay as Display, RecipeSlotDisplay as Slot};
+use std::cell::RefCell;
 
 pub(super) struct Resolver<'a, 'w> {
     game: &'a Game<'w>,
     stocks: &'a Stacked,
     placement_stocks: &'a [(ItemStack, i32)],
+    scratch: RefCell<CraftScratch>,
 }
 
 impl<'a, 'w> Resolver<'a, 'w> {
@@ -19,6 +25,7 @@ impl<'a, 'w> Resolver<'a, 'w> {
             game,
             stocks,
             placement_stocks,
+            scratch: RefCell::new(CraftScratch::default()),
         }
     }
 
@@ -54,9 +61,8 @@ impl<'a, 'w> Resolver<'a, 'w> {
                 .resolve(source)
                 .into_iter()
                 .flat_map(|stack| {
-                    horizon_client::brewing::POTIONS
-                        .iter()
-                        .map(move |p| stack.clone().with_potion(&format!("minecraft:{}", p.id)))
+                    horizon_client::brewing::all_potions()
+                        .map(move |p| stack.clone().with_potion(&p.namespaced_id()))
                 })
                 .collect(),
             Slot::OnlyWithComponent { source, component } => self
@@ -121,7 +127,7 @@ impl<'a, 'w> Resolver<'a, 'w> {
 
     pub(super) fn craftable(&self, ingredients: &[Ingredient]) -> bool {
         self.stocks
-            .can_craft(&ingredients.iter().collect::<Vec<_>>())
+            .can_craft_with(ingredients, &mut self.scratch.borrow_mut())
     }
 
     pub(super) fn search_text(&self, stacks: &[ItemStack]) -> String {

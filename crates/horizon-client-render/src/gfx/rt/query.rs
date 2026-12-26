@@ -90,7 +90,7 @@ pub(in crate::gfx) fn written_quad_indices(
     buffer
 }
 
-fn quad_index_data(quads: u32) -> Vec<u32> {
+pub(in crate::gfx) fn quad_index_data(quads: u32) -> Vec<u32> {
     (0..quads)
         .flat_map(|q| {
             let b = q * 4;
@@ -103,7 +103,7 @@ fn quad_index_data(quads: u32) -> Vec<u32> {
 /// size rounded up to `COPY_BUFFER_ALIGNMENT`, the data written through the mapping the
 /// creation takes. `None` when the device refuses the buffer, which `create_buffer_init`
 /// reports by panicking on the mapped range instead.
-fn filled(
+pub(in crate::gfx) fn filled(
     device: &wgpu::Device,
     label: &str,
     contents: &[u8],
@@ -374,9 +374,7 @@ mod tests {
     #[test]
     fn a_quad_index_buffer_the_device_will_not_take_is_reported_not_panicked_on() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default())).ok()
-        else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
@@ -391,8 +389,7 @@ mod tests {
             required_limits: limits,
             ..Default::default()
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&desc)) else {
-            eprintln!("no GPU device: skipped");
+        let Some((device, _queue)) = crate::gfx::test_gpu::request_device(&adapter, &desc) else {
             return;
         };
         // 65,536 quads at 6 indices of 4 bytes each: 1.5 MiB, past the device's 1 MiB.

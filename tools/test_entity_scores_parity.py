@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Named entity_scores predicates against actual target holders."""
+"""Named entity_scores predicates against actual target holders, and tick criteria on the
+player's scores and known movement."""
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,47 @@ PREDICATES = {
     'h270:always': {'type': 'minecraft:all_of', 'terms': []},
     'h270:pig': {'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': {'minecraft:entity_type': 'minecraft:pig'}},
 }
+# Tick criteria on the player (#24863, #24864): its scores, and its known movement while it stands.
+def _tick(player):
+    return {'criteria': {'c': {'trigger': 'minecraft:tick', 'conditions': {'player': player}}}}
+def _movement(movement):
+    return _tick({'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': {'minecraft:movement': movement}})
+ADVANCEMENTS = {
+    'h270:player_min2': _tick(PREDICATES['h270:min2']),
+    # The same condition named by the predicate file's bare id, alone on its trigger: LOCATION, read
+    # when the player's own tick count is a multiple of 20.
+    'h270:player_by_id': {'criteria': {'c': {'trigger': 'minecraft:location', 'conditions': {'player': 'h270:min2'}}}},
+    'h270:player_missing': _tick({'type': 'minecraft:entity_scores', 'entity': 'this', 'scores': {'absent': {'min': 0}}}),
+    'h270:still': _movement({'speed': {'max': 0}, 'horizontal_speed': {'max': 0}, 'fall_distance': {'max': 0}}),
+    'h270:moving': _movement({'speed': {'min': 0.1}}),
+    'h270:any_movement': _movement({}),
+}
+
+# Separate item types make each condition observable in the same death, without depending on order.
+DROPS = [
+    ('diamond', 'this', {'pts': 3}, True),
+    ('emerald', 'attacking_player', {'pts': {'min': 5}}, True),
+    ('gold_ingot', 'attacker', {'pts': 7}, True),
+    ('copper_ingot', 'direct_attacker', {'pts': 7}, True),
+    ('coal', 'this', {'pts': {'min': 4}}, False),
+    ('brick', 'attacking_player', {'pts': {'max': 6}}, False),
+    ('iron_ingot', 'this', {'h270': 0}, False),
+    ('redstone', 'attacking_player', {'absent': 0}, False),
+]
+SPLIT_DROPS = [
+    ('lapis_lazuli', 'attacker', {'pts': 7}, True),
+    ('amethyst_shard', 'direct_attacker', {'pts': 9}, True),
+    ('quartz', 'direct_attacker', {'pts': 7}, False),
+]
+
+
+def loot(drops):
+    return {'type': 'minecraft:entity', 'pools': [
+        {'rolls': 1, 'condition': {'type': 'minecraft:entity_scores', 'entity': entity, 'scores': scores},
+         'entries': [{'type': 'minecraft:item', 'name': 'minecraft:' + item}]}
+        for item, entity, scores, _ in drops
+    ]}
+
 
 def uuid_string(words):
     import uuid
@@ -71,6 +113,53 @@ def program():
     cmd('/execute store result score end h270 run time query gametime', 'clock-end', diagnostic=True)
     cmd('/scoreboard players operation end h270 -= start h270', 'clock-delta-operation', 0)
     cmd('/scoreboard players get end h270', 'clock-delta', 0)
+    # Tick criteria read the player's own scores (by its name) and its known movement.
+    def loop(label):
+        ops.append(dict(op='player_loop', label=label, n=2, expect_result=2, admission=True))
+    def criteria(label):
+        for advancement in ADVANCEMENTS:
+            for sign in ['if', 'unless']:
+                # Two ticks at score 2 hold the every-20-ticks LOCATION read or not, by when the player joined:
+                # only `player-location`, which always holds one, records what that read finds.
+                by_chance = (label, advancement) == ('player-score2', 'h270:player_by_id')
+                cmd(f'/execute {sign} entity @s[advancements={{{advancement}=true}}]', f'{label}-{advancement}-{sign}',
+                    diagnostic=by_chance)
+    cmd('/execute if entity @s[type=player,nbt={Pos:[14.5d,200d,14.5d]}]', 'player-standing', 1)
+    for value, label in [(None, 'unscored'), (1, 'score1'), (2, 'score2')]:
+        if value is not None:
+            cmd(f'/scoreboard players set @s pts {value}', f'player-{label}-set', value)
+        for advancement in ADVANCEMENTS:
+            # Unrecorded: whether the criterion was already met before this section is not its subject.
+            cmd(f'/advancement revoke @s only {advancement}', f'player-{label}-revoke-{advancement}', diagnostic=True)
+        loop(f'player-{label}')
+        criteria(f'player-{label}')
+    # Twenty more ticks: one LOCATION read, with the score at 2.
+    ops.append(dict(op='player_loop', label='player-location', n=20, expect_result=20, admission=True))
+    criteria('player-location')
+    cmd('/scoreboard players reset @s pts', 'player-score-reset')
+    for advancement in ADVANCEMENTS:
+        cmd(f'/advancement revoke @s only {advancement}', f'player-cleanup-{advancement}', diagnostic=True)
+    # Use the game’s normal death and scoreboard paths for both the player and the pig (#28936).
+    victim = '@e[type=pig,tag=h28936,limit=1]'
+    cmd('/summon pig 4.5 200 9.5 {Tags:["h28936"],NoAI:1b,DeathLootTable:"h270:scores"}', 'loot-victim', 1)
+    cmd(f'/scoreboard players set {victim} pts 3', 'loot-mob-score', 3)
+    cmd('/scoreboard players set @s pts 7', 'loot-player-score', 7)
+    cmd(f'/damage {victim} 100 minecraft:player_attack by @s', 'loot-kill', 1)
+    def check_drops(label, cases):
+        cmd('/tick step 1', label + '-step', 1)
+        ops.append({'op': 'tick', 'n': 1})
+        for item, _, _, drops in cases:
+            sign = 'if' if drops else 'unless'
+            cmd(f'/execute {sign} entity @e[type=item,nbt={{Item:{{id:"minecraft:{item}"}}}}]', label + '-' + item, 1)
+    check_drops('loot', DROPS)
+    # The direct and causing entities have the same type, with different score holders.
+    direct = uuid_string('270,1,0,1')
+    cause = uuid_string('270,1,0,2')
+    cmd(f'/scoreboard players set {direct} pts 9', 'direct-score', 9)
+    cmd(f'/scoreboard players set {cause} pts 7', 'cause-score', 7)
+    cmd('/summon pig 7.5 200 9.5 {Tags:["split"],NoAI:1b,DeathLootTable:"h270:split"}', 'split-victim', 1)
+    cmd(f'/damage @e[type=pig,tag=split,limit=1] 100 minecraft:mob_attack by {direct} from {cause}', 'split-kill', 1)
+    check_drops('split', SPLIT_DROPS)
     return ops
 
 
@@ -85,7 +174,7 @@ def main():
     build = Path(sys.argv[sys.argv.index('--work-dir')+1]).resolve()
     assert not build.exists(), 'preserve attempts; choose a fresh directory'
     build.mkdir(parents=True)
-    ops = program(); recorded = [op for op in ops if op['op']=='cmd' and op.get('record', True)]
+    ops = program(); recorded = [op for op in ops if op['op'] in ('cmd', 'player_loop') and op.get('record', True)]
     (build/'declaration.json').write_text(json.dumps(dict(
         script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), records=len(recorded),
         cases=CASES, labels=[op['label'] for op in recorded],
@@ -93,6 +182,8 @@ def main():
         comparison='complete records, no masks/tolerances; bodies and absolute clocks are separate raw traces'), indent=2)+'\n')
     expected_bytes = reference.read_bytes() if reference else None
     driver.corpus_module.predicate_selector_fixtures = lambda names: PREDICATES
+    driver.corpus_module.advancement_reward_fixtures = lambda names: ADVANCEMENTS
+    driver.corpus_module.advancement_loot_fixtures = lambda names: ({}, {'h270:scores': loot(DROPS), 'h270:split': loot(SPLIT_DROPS)})
     driver.corpus_module.groups = lambda: [('Named entity scores', ops)]
     sys.argv.append('--allow-gaps'); driver.main()
     java_bytes = (build/'vanilla.jsonl').read_bytes()

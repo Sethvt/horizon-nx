@@ -8,6 +8,7 @@ use crate::resource_source::ResourceSource;
 use std::sync::Arc;
 
 use crate::core_shader::{CoreProgram, Glue};
+use crate::gfx::core_text::uniforms::{self as text_uniforms, Bindings, Modifiers};
 
 use super::{HudBatch, HudVertex};
 use crate::gfx::hud_coverage::Pipeline;
@@ -62,9 +63,59 @@ const GUI: Glue = Glue {
     finish: "",
     vertex_id: GLUE.vertex_id,
 };
-/// The packs' text shader, when a pack replaces either stage.
-pub(super) fn load(root: &ResourceSource, defaults: &ResourceSource) -> Option<Arc<CoreProgram>> {
-    load_core(root, defaults, "text", &["IS_GUI"], &TEXT_GLUE)
+fn load_text(
+    root: &ResourceSource,
+    defaults: &ResourceSource,
+    defines: &[&str],
+    glue: &Glue,
+    modifiers: &mut Modifiers,
+) -> Option<Arc<CoreProgram>> {
+    let used = std::cell::RefCell::new(Vec::new());
+    let mut program = load_core_with(root, defaults, "text", defines, glue, &|name| {
+        if !modifiers.provides(name) {
+            return false;
+        }
+        used.borrow_mut().push(name.to_owned());
+        true
+    })?;
+    let core = Arc::get_mut(&mut program).unwrap();
+    if let Err(error) = modifiers.register(core, &used.into_inner()) {
+        log::warn!("the resource pack's text shader is not used: {error}");
+        return None;
+    }
+    Some(program)
+}
+
+/// What `RenderPipelines.text` defines for text the world lights and fogs. The programs for the
+/// GUI and for see-through text get `IS_GUI` and `IS_SEE_THROUGH` instead, 26.3's names for them:
+/// 26.4 has none, and packs made for either version read what they expect.
+const IN_WORLD: &str = "AFFECTED_BY_FOG_AND_LIGHT";
+
+/// The improved transparency's three programs. Its targets are Horizon's own (`oit.wgsl`), so the
+/// pack's ordinary shader runs in every stage and `core_text/oit.glsl` ends it: a pack needs no
+/// transparency code, and vanilla's in its includes stays out behind `#ifdef OIT`.
+/// A partial set cannot work: never mix a pack's fragment coverage with native accumulation.
+fn load_oit(
+    root: &ResourceSource,
+    defaults: &ResourceSource,
+    grayscale: bool,
+    modifiers: &mut Modifiers,
+) -> Option<[Arc<CoreProgram>; 3]> {
+    let mut stage = |stage| {
+        let mut defines = vec![IN_WORLD, stage];
+        if grayscale {
+            defines.push("IS_GRAYSCALE");
+        }
+        load_text(
+            root,
+            defaults,
+            &defines,
+            &crate::gfx::core_text::WORLD_GLUE,
+            modifiers,
+        )
+    };
+    let [bounds, transmittance, accumulate] = crate::gfx::core_text::STAGE_DEFINES;
+    Some([stage(bounds)?, stage(transmittance)?, stage(accumulate)?])
 }
 
 /// The packs' core shader `name` (`shaders/core/<name>.vsh` and `.fsh`) over `defaults` (the
@@ -111,10 +162,22 @@ pub(super) fn load_core_with(
     let include = |id: &str| {
         let (namespace, path) = id.split_once(':')?;
         let path = format!("assets/{namespace}/{path}");
-        read(root, &path).or_else(|| read(defaults, &path))
+        read(root, &path)
+            .or_else(|| read(defaults, &path))
+            .or_else(|| {
+                (name == "text" && id == "minecraft:shaders/include/polytone_globals.glsl")
+                    .then(|| horizon_polytone::shaders::GLOBALS.to_owned())
+            })
     };
-    match crate::core_shader::translate_core_with(
-        &vertex, &fragment, defines, &include, glue, provided,
+    let world_color = name == "text" && !defines.contains(&"IS_GUI");
+    match crate::core_shader::translate_core_mapped(
+        &vertex,
+        &fragment,
+        defines,
+        &include,
+        glue,
+        provided,
+        world_color.then_some(&crate::gfx::core_text::WORLD_COLOR),
     ) {
         Ok(program) => {
             log::info!("the resource pack's {name} shader is used");
@@ -133,7 +196,10 @@ pub(super) fn load_shaders(
     root: &ResourceSource,
     defaults: &ResourceSource,
 ) {
-    atlas.text_shaders.gui = load(root, defaults);
+    let mut modifiers = Modifiers::read(root);
+    let mut text =
+        |defines: &[&str], glue| load_text(root, defaults, defines, glue, &mut modifiers);
+    atlas.text_shaders.gui = text(&["IS_GUI"], &TEXT_GLUE);
     atlas.gui_shader = load_core(root, defaults, "gui", &[], &GUI);
     atlas.blit_shader = load_core(root, defaults, "position_tex_color", &[], &GUI_TEXTURED);
     atlas.lines_shader = load_core(
@@ -153,36 +219,67 @@ pub(super) fn load_shaders(
         &[],
         &crate::gfx::core_sky::SUNRISE_GLUE,
     );
-    let world = |defines: &[&str], glue| load_core(root, defaults, "text", defines, glue);
-    atlas.text_shaders.world = world(&[], &crate::gfx::core_text::WORLD_GLUE);
-    atlas.text_shaders.see_through = world(
+    // `RenderPipelines.BLOCK_SCREEN_EFFECT`: the underwater overlay, in GL's window space.
+    atlas.water_shader = crate::gfx::core_models::load(
+        root,
+        defaults,
+        "position_tex_color",
+        &[],
+        &crate::gfx::core_water::GLUE,
+        Some(&crate::gfx::core_water::OUTPUT),
+    )
+    .map(Arc::new);
+    atlas.text_shaders.world = text(&[IN_WORLD], &crate::gfx::core_text::WORLD_GLUE);
+    atlas.text_shaders.see_through = text(
         &["IS_SEE_THROUGH"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
     );
-    atlas.text_shaders.gui_grayscale = load_core(
-        root,
-        defaults,
-        "text",
-        &["IS_GUI", "IS_GRAYSCALE"],
-        &TEXT_GLUE,
+    atlas.text_shaders.gui_grayscale = text(&["IS_GUI", "IS_GRAYSCALE"], &TEXT_GLUE);
+    atlas.text_shaders.world_grayscale = text(
+        &[IN_WORLD, "IS_GRAYSCALE"],
+        &crate::gfx::core_text::WORLD_GLUE,
     );
-    atlas.text_shaders.world_grayscale =
-        world(&["IS_GRAYSCALE"], &crate::gfx::core_text::WORLD_GLUE);
-    atlas.text_shaders.see_through_grayscale = world(
+    atlas.text_shaders.see_through_grayscale = text(
         &["IS_SEE_THROUGH", "IS_GRAYSCALE"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
     );
+    atlas.text_shaders.oit =
+        [false, true].map(|gray| load_oit(root, defaults, gray, &mut modifiers));
+    atlas.text_shaders.modifiers = modifiers.finish();
     if atlas.text_shaders.any() {
-        atlas.text_shaders.pages = Some(atlas.font.enable_pages(atlas.text_shaders.has_gui()));
+        atlas.text_shaders.pages = Some(atlas.font.enable_pages(
+            atlas.text_shaders.has_gui(),
+            atlas.text_shaders.has_normal(),
+        ));
     }
     // `LightmapInfo` is the lightmap pipeline's own uniform block, none of vanilla's shared ones.
     atlas.lightmap_shader = load_lightmap(root, defaults);
 }
 
+impl super::HudRenderer {
+    /// Install an atlas's sprite animations and pack core GUI shaders (`core/text`,
+    /// `core/gui`, `core/position_tex_color`). Shared by the startup loading renderer
+    /// and the world renderer so startup menus render with the pack's shaders before
+    /// the world handoff.
+    pub fn install_atlas(&mut self, device: &wgpu::Device, atlas: &super::HudAtlas) {
+        self.sprite_animations = atlas
+            .sprite_animations
+            .iter()
+            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+            .collect();
+        self.gpu_animator = self.atlas_texture.as_ref().and_then(|texture| {
+            super::animate::HudGpuAnimator::new(device, texture, &self.sprite_animations)
+        });
+        self.set_text_shaders(device, &atlas.text_shaders);
+        self.set_gui_shader(device, atlas.gui_shader.as_deref());
+        self.set_blit_shader(device, atlas.blit_shader.as_deref());
+    }
+}
+
 /// The packs' `core/lightmap` shader, when a pack replaces either stage. The pipeline's vertex
-/// stage is `core/screenquad.vsh` (`RenderPipelines.LIGHTMAP`): there is no `lightmap.vsh` for
+/// stage is `core/screentriangle.vsh` (`RenderPipelines.LIGHTMAP`): there is no `lightmap.vsh` for
 /// the defaults to fall back to, so a pack that ships only the fragment stage — how fullbright
-/// packs work — still loads, over the game's own screenquad vertex shader.
+/// packs work — still loads, over the game's own screentriangle vertex shader.
 fn load_lightmap(root: &ResourceSource, defaults: &ResourceSource) -> Option<Arc<CoreProgram>> {
     // The game passes the packs' resolved source as both: a shader is the pack's own when it
     // differs from the layer the packs were resolved over.
@@ -200,10 +297,11 @@ fn load_lightmap(root: &ResourceSource, defaults: &ResourceSource) -> Option<Arc
     if own_vertex.is_none() && own_fragment.is_none() {
         return None;
     }
-    let screenquad = "assets/minecraft/shaders/core/screenquad.vsh";
+    let screen_triangle = "assets/minecraft/shaders/core/screentriangle.vsh";
     let vertex = own_vertex
         .or_else(|| read(defaults, vertex_path))
-        .or_else(|| read(defaults, screenquad))?;
+        .or_else(|| read(defaults, screen_triangle))
+        .or_else(|| read(defaults, "assets/minecraft/shaders/core/screenquad.vsh"))?;
     let fragment = own_fragment.or_else(|| read(defaults, fragment_path))?;
     let include = |id: &str| {
         let (namespace, path) = id.split_once(':')?;
@@ -241,6 +339,7 @@ pub(super) struct PackText {
     fills: Option<[Pipeline; 2]>,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
+    modifiers: Option<Bindings>,
     kind: Kind,
 }
 
@@ -278,6 +377,7 @@ impl PackText {
         program: &CoreProgram,
         coverage: bool,
         kind: Kind,
+        modifiers: Option<&Modifiers>,
     ) -> Option<Self> {
         let name = kind.name();
         let gui = kind == Kind::Fill;
@@ -299,7 +399,7 @@ impl PackText {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: None,
+                    min_binding_size: wgpu::BufferSize::new(BLOCK_SIZES[binding as usize]),
                 },
                 count: None,
             })
@@ -329,7 +429,7 @@ impl PackText {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("{label} uniforms")),
-            size: 1024,
+            size: modifiers.map_or(1024, text_uniforms::buffer_size),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -339,9 +439,10 @@ impl PackText {
             ..Default::default()
         });
         let group = bind_group(device, &layout, &uniform, atlas, &sampler, samplers);
+        let modifiers = modifiers.and_then(|m| Bindings::new(device, program, m, &uniform));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&label),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), modifiers.as_ref().map(|m| &m.layout)],
             ..Default::default()
         });
         let [pos, uv, color] = wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4];
@@ -413,6 +514,7 @@ impl PackText {
             fills,
             layout,
             uniform,
+            modifiers,
             kind,
         })
     }
@@ -445,6 +547,11 @@ impl PackText {
     ) {
         let data = uniforms(batch, size, scale, self.kind);
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::cast_slice(&data));
+        if self.modifiers.is_some() {
+            text_uniforms::upload(batch, &self.uniform, |offset, bytes| {
+                uploads.buffer(encoder, &self.uniform, offset, bytes);
+            });
+        }
     }
 
     pub(super) fn draw_fill(
@@ -476,6 +583,9 @@ impl PackText {
     ) {
         pass.set_pipeline(self.pipeline.get(coverage));
         pass.set_bind_group(0, group, &[]);
+        if let Some(modifiers) = &self.modifiers {
+            pass.set_bind_group(1, &modifiers.group, &[]);
+        }
         pass.draw(range.clone(), range.start..range.start + 1);
     }
 }
@@ -615,6 +725,15 @@ mod tests {
             ResourceSource::layered(files, base.clone())
         };
         let resolved = resolve();
+        let load = |root, defaults| {
+            load_text(
+                root,
+                defaults,
+                &["IS_GUI"],
+                &TEXT_GLUE,
+                &mut Modifiers::default(),
+            )
+        };
         assert!(load(&resolved, &resolved).is_some(), "the pack's shader");
         assert!(load(&base, &base).is_none(), "vanilla's own draws natively");
         // Its own top layer holds the pack's shader; the vanilla one is only underneath.
@@ -656,6 +775,7 @@ mod tests {
             color: 0,
             depth: 0.0,
             glint_uv: [0.0; 2],
+            cit_tint: u32::MAX,
             text,
         };
         let vertices: Vec<HudVertex> = [0, 0, 2, 2, 3, 0].into_iter().map(vertex).collect();

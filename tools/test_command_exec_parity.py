@@ -33,6 +33,7 @@ try:
     from . import fast_bins, lab, test_rust_parity as base
     from .integration_env import run_game
     from . import command_exec_corpus as corpus_module
+    from .command_exec_groups import mob_damage_protection, template_sources
     from . import seed_agent
 except ImportError:
     import fast_bins
@@ -41,6 +42,7 @@ except ImportError:
     from integration_env import run_game
     import test_rust_parity as base
     import command_exec_corpus as corpus_module
+    from command_exec_groups import mob_damage_protection, template_sources
 
 SEED = 1
 
@@ -214,13 +216,6 @@ def main():
     if args.loaded_fixture:
         for name in ['client_config.json', 'rust-client-config.json']:
             (build / name).unlink(missing_ok=True)
-    if args.prepare:
-        lab.prepare()
-    lock, jars, libraries = base.verify_artifacts()
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
-    classes = build / 'classes'
-    classes.mkdir(exist_ok=True)
-    dependency_path = os.pathsep.join(map(str, libraries))
 
     def run(command, name, **kw):
         with (build / (name + '.log')).open('w', encoding='utf-8') as log:
@@ -231,6 +226,10 @@ def main():
             sys.exit(f'{name} failed ({result.returncode}):\n{tail}')
 
     groups = corpus_module.groups()
+    # This group's filter hides built-in templates. Never install it in a
+    # shared corpus world, even for a substring such as --only template.
+    if args.only != template_sources.GROUP:
+        groups = [g for g in groups if g[0] != template_sources.GROUP]
     if not args.only:
         groups = [g for g in groups if g[0] not in corpus_module.ISOLATED_BOAT_TREE]
     if not args.only:
@@ -529,6 +528,16 @@ def main():
         groups = [('setup', corpus_module.group_setup()),
                   *[(name, ops) for name, ops in json.loads(args.groups_file.read_text(encoding='utf-8'))]]
     script = assemble(groups, args.unsynced_randoms)
+    if not any(records(op) for op in script):
+        parser.error('no recorded operations in the selected script; check --only or --groups-file')
+    if args.prepare:
+        lab.prepare()
+    lock, jars, libraries = base.verify_artifacts()
+    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
+    classes = build / 'classes'
+    classes.mkdir(exist_ok=True)
+    dependency_path = os.pathsep.join(map(str, libraries))
+
     # docs/parity-workflow.md "Randoms that repeat": both engines' unseeded randoms repeat for a script that syncs them.
     synced = any(op['op'] == 'sync_randoms' for op in script)
     script_path = build / 'script.jsonl'
@@ -559,23 +568,40 @@ def main():
         advancements.update(contact_advancements())
 
     try:
+        from .command_exec_groups import enchantment_short_names, loot_command_context
         from .command_exec_groups.crossbow_effects import ENCHANTMENT, GROUP
     except ImportError:
+        from command_exec_groups import enchantment_short_names, loot_command_context
         from command_exec_groups.crossbow_effects import ENCHANTMENT, GROUP
+    loot_context_group = any(name == loot_command_context.GROUP for name, _ in groups)
+    if loot_context_group:
+        predicates.update(loot_command_context.PREDICATES)
+        loot_tables.update(loot_command_context.LOOT_TABLES)
 
-    def install_world_fixtures(world):
+    def install_world_fixtures(world, saved_folder):
+        if any(name == mob_damage_protection.GROUP for name, _ in groups):
+            functions['mob_protection:ready'] = 'return 1\n'
+            mob_damage_protection.install(world)
+        if any(name == template_sources.GROUP for name, _ in groups):
+            template_sources.install(world, jars['server'], saved_folder)
         if any(name == GROUP for name, _ in groups):
             functions['crossbow_test:ready'] = 'return 1\n'
             path = world / 'datapacks/command-selector-fixture/data/crossbow_test/enchantment/volley.json'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(ENCHANTMENT), encoding='utf-8')
+        if any(name == enchantment_short_names.GROUP for name, _ in groups):
+            functions['short_names:ready'] = 'return 1\n'
+            enchantment_short_names.install(world)
         install_datapack_fixtures(world, predicates, functions, jars['server'], advancements, loot_tables, recipes=recipes)
+        if loot_context_group:
+            loot_command_context.install(world)
 
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp', str(jars['server']) + os.pathsep + dependency_path, '-d', classes, oracle], 'compile-java')
     vanilla_dir = build / 'vanilla'
     shutil.rmtree(vanilla_dir, ignore_errors=True)
     vanilla_dir.mkdir()
-    install_world_fixtures(vanilla_dir / 'universe/harness')
+    # Use each engine's world-save directory, independent of the data pack path.
+    install_world_fixtures(vanilla_dir / 'universe/harness', 'structure')
     java_options = ['-DMC_DEBUG_ENABLED=true', '-DMC_DEBUG_DEV_COMMANDS=true'] if args.raid_village_fixture else []
     if args.merchant_gate_fixture:
         java_options.append('-Dhorizon.merchantFixture=true')
@@ -606,7 +632,8 @@ def main():
                     any(re.fullmatch(r'[0-9a-f]{1,16}', b) is None for b in r['bits']) for r in direct)):
             sys.exit('Java direct underwater reference prerequisite failed')
     if args.reference_only:
-        reference = [json.loads(line) for line in (build / 'vanilla.jsonl').read_text().splitlines()]
+        with (build / 'vanilla.jsonl').open(encoding='utf-8') as output:
+            reference = [json.loads(line) for line in output]
         recorded = [op for op in script if records(op)]
         if len(recorded) != len(reference):
             sys.exit('reference-only record count differs')
@@ -634,7 +661,7 @@ def main():
     rust_dir = build / 'rust'
     shutil.rmtree(rust_dir, ignore_errors=True)
     rust_dir.mkdir()
-    install_world_fixtures(rust_dir / 'saves/harness')
+    install_world_fixtures(rust_dir / 'saves/harness', 'structures')
     if any(op['op'] == 'crafter_max_map_fixture' for op in script):
         source = vanilla_dir / 'universe/harness/data/minecraft/maps/31.dat'
         target = rust_dir / 'saves/harness/data/minecraft/maps/31.dat'
@@ -718,7 +745,7 @@ def main():
     failed_positions = set()
     for position, (v, r) in enumerate(zip(vanilla, rust)):
         assert v['cmd'] == r['cmd'], (v['cmd'], r['cmd'])
-        kind = ('strict_record' if v != r else None) if args.merchant_gate_fixture or args.merchant_crafted_fixture or args.merchant_restock_fixture else compare(v, r, recorded_ops[position].get('comparison'))
+        kind = compare_strict(v, r) if args.merchant_gate_fixture or args.merchant_crafted_fixture or args.merchant_restock_fixture else compare(v, r, recorded_ops[position].get('comparison'))
         if kind:
             failed_positions.add(position)
             mismatches.append({'kind': kind, 'cmd': v['cmd'], 'vanilla': v, 'rust': r})
@@ -740,7 +767,7 @@ def main():
               'commands': total, 'mismatches': len(mismatches), 'groups': summary,
               'comparison_overrides': [
                   {'cmd': op['cmd'], 'comparison': op['comparison'],
-                   'vanilla_results': v['results'], 'rust_results': r['results']}
+                   'vanilla_results': v.get('results'), 'rust_results': r.get('results')}
                   for op, v, r in zip(recorded_ops, vanilla, rust) if op.get('comparison')],
               'vanilla_help_projection': {
                   'excluded_native_roots': sorted(HORIZON_ONLY_COMMAND_ROOTS),
@@ -759,8 +786,8 @@ def main():
 ALWAYS_RECORDED_OPS = frozenset({
     'falling', 'destroy_progress', 'weather_state', 'chunk_ready',
     'server_distances', 'map_state', 'frame_map_state', 'light',
-    'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type',
-    'raid_state', 'menu_state', 'craft_menu_state', 'map_files',
+    'player_state', 'player_loop', 'mob_anger', 'mob_repellent', 'projectile_saved_type',
+    'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'block_states',
     'merchant_state', 'merchant_saved_stats',
 })
 
@@ -978,6 +1005,30 @@ def vanilla_help(record):
     return {**record, 'messages': kept, 'results': [[True, results[0][1] - len(excluded)]]}
 
 
+def json_values_equal(left, right):
+    """JSON booleans differ from numbers, but equivalent numeric spellings still match."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_values_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_values_equal(a, b) for a, b in zip(left, right))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def valid_callbacks(results):
+    """The oracle's callback records are pairs of (boolean success, integer value)."""
+    return isinstance(results, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is bool and type(pair[1]) is int
+        for pair in results
+    )
+
+
+def compare_strict(v, r):
+    """Merchant fixtures compare whole raw records, without the default message masks."""
+    if not valid_callbacks(v.get('results')) or not valid_callbacks(r.get('results')) or not json_values_equal(v, r):
+        return 'strict_record'
+    return None
+
+
 def compare(v, r, comparison=None):
     # Explicit per-operation scope retains all raw feedback/results in the JSON
     # and report. The default still compares exact feedback, styles and results.
@@ -992,12 +1043,18 @@ def compare(v, r, comparison=None):
             return 'vanilla_help'
     elif comparison is not None:
         raise ValueError(f'unknown command comparison: {comparison}')
-    if v.get("state") != r.get("state"):
+    if not json_values_equal(v.get("state"), r.get("state")):
         return "state"
     if masked(v) != masked(r):
         return 'messages'
-    if v['results'] != r['results']:
-        if v['cmd'].startswith('/debug stop'):
+    left, right = v.get('results'), r.get('results')
+    if not valid_callbacks(left) or not valid_callbacks(right):
+        return 'results'
+    if left != right:
+        # Debug stop reports a wall-clock-dependent value, not different callback
+        # success flags or a different number of callbacks.
+        if v['cmd'].startswith('/debug stop') and len(left) == len(right) and all(
+                a[0] and b[0] for a, b in zip(left, right)):
             return None
         return 'results'
     return None
@@ -1005,7 +1062,9 @@ def compare(v, r, comparison=None):
 
 def render(record):
     lines = [''.join(span[0] for span in m) for m in record['messages']]
-    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record['results']}, ensure_ascii=False)
+    # Missing callback fields are already mismatches; keep reporting them. The
+    # untouched raw rows in mismatches.jsonl retain missing versus explicit null.
+    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record.get('results')}, ensure_ascii=False)
 
 
 if __name__ == '__main__':

@@ -1,3 +1,4 @@
+import queue
 import socket
 import sys
 import threading
@@ -26,15 +27,16 @@ def server_sending(payload):
 
 def read_all(port):
     """What a client reads from the port, and when its first and last byte came."""
+    # The backend can send while create_connection is still returning.
+    start = time.perf_counter()
     client = socket.create_connection(('127.0.0.1', port))
-    start = time.monotonic()
     first = None
     got = 0
     while data := client.recv(65536):
-        first = first or time.monotonic() - start
+        first = first or time.perf_counter() - start
         got += len(data)
     client.close()
-    return got, first, time.monotonic() - start
+    return got, first, time.perf_counter() - start
 
 
 class FarLinkTests(unittest.TestCase):
@@ -97,6 +99,91 @@ class FarLinkTests(unittest.TestCase):
         self.assertEqual(got, 100_000)
         self.assertGreaterEqual(first, 0.05)
         self.assertLess(last, 0.5)
+
+    def check_half_close(self, client_first):
+        # Both directions have more bytes than the link's normal 64 KiB queue room.
+        # An orderly EOF must follow its queued bytes, and must not end the other direction.
+        first = bytes(range(256)) * 400
+        second = bytes(reversed(range(256))) * 400
+        result = queue.Queue()
+
+        def read_to_eof(conn):
+            chunks = []
+            while chunk := conn.recv(65536):
+                chunks.append(chunk)
+            return b''.join(chunks)
+
+        with socket.socket() as backend:
+            backend.settimeout(3)
+            backend.bind(('127.0.0.1', 0))
+            backend.listen(1)
+
+            def handle():
+                try:
+                    conn, _ = backend.accept()
+                    with conn:
+                        conn.settimeout(3)
+                        if client_first:
+                            received = read_to_eof(conn)
+                            conn.sendall(second)
+                            conn.shutdown(socket.SHUT_WR)
+                        else:
+                            conn.sendall(first)
+                            conn.shutdown(socket.SHUT_WR)
+                            received = read_to_eof(conn)
+                    result.put(received)
+                except OSError as error:
+                    result.put(error)
+
+            thread = threading.Thread(target=handle, daemon=True)
+            thread.start()
+            proxy = far_link.serve(0, backend.getsockname()[1], 800_000, 0.02)
+            try:
+                with socket.create_connection(('127.0.0.1', proxy.sock.getsockname()[1]), timeout=3) as client:
+                    if client_first:
+                        client.sendall(first)
+                        client.shutdown(socket.SHUT_WR)
+                        received = read_to_eof(client)
+                    else:
+                        received = read_to_eof(client)
+                        client.sendall(second)
+                        client.shutdown(socket.SHUT_WR)
+                thread.join(timeout=4)
+                self.assertFalse(thread.is_alive(), 'backend did not receive EOF')
+                backend_received = result.get_nowait()
+                self.assertEqual(len(received), len(second if client_first else first))
+                self.assertEqual(received, second if client_first else first)
+                self.assertEqual(backend_received, first if client_first else second)
+            finally:
+                proxy.close()
+                thread.join(timeout=4)
+
+    def test_client_half_close_preserves_the_delayed_server_reply(self):
+        self.check_half_close(client_first=True)
+
+    def test_server_half_close_preserves_the_client_reply(self):
+        self.check_half_close(client_first=False)
+
+    def test_a_second_byte_waits_for_its_own_delay(self):
+        sender, src = socket.socketpair()
+        dst, receiver = socket.socketpair()
+        with sender, src, dst, receiver:
+            receiver.settimeout(2)
+            pipe = far_link.Pipe(src, dst, rate=0, delay=0.05)
+            pipe.start()
+            try:
+                sender.sendall(b'a')
+                # Two writes less than one Windows tick apart can share a coarse timestamp.
+                time.sleep(0.008)
+                sent = time.perf_counter()
+                sender.sendall(b'b')
+                self.assertEqual(receiver.recv(1), b'a')
+                self.assertEqual(receiver.recv(1), b'b')
+                self.assertGreaterEqual(time.perf_counter() - sent, 0.05)
+            finally:
+                sender.shutdown(socket.SHUT_WR)
+                pipe.join(timeout=2)
+            self.assertFalse(pipe.is_alive())
 
 
 if __name__ == '__main__':

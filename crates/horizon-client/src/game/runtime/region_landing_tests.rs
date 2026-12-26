@@ -199,11 +199,78 @@ fn an_end_gateway_jump_out_of_a_regions_ground_hands_the_player_off_with_no_land
             let handed = a.regions.tasks.take_handoffs(|_| true);
             assert_eq!(handed.len(), 1);
             assert_eq!(handed[0].kit.guest.conn, 12);
+            // The jump's hold travels in the kit: wherever this game (or the
+            // server game, while the player is a stray) next places them at
+            // the tentative spot, none of their moves is heard there until
+            // the adopted trip lands them at the found exit.
+            assert!(
+                handed[0].kit.guest.landing && handed[0].kit.guest.tp_held,
+                "the handed-off player carries the jump's hold"
+            );
             assert_eq!(handed[0].arrival.dim, dim);
             assert_eq!(handed[0].arrival.position, [-3999.5, 64.0, 0.5]);
             // Where they arrive, the game holding them finishes the jump: a trip that waits for the exit's chunks.
             let kit = handed.into_iter().next().unwrap().kit;
             a.lan.as_mut().unwrap().give_player_kit(kit, dim);
+            // Until a region owns the tentative spot the player waits as a
+            // stray: held by a game, not placed in its level, so their jump's
+            // note is not adopted yet. The carried hold must survive that
+            // game's travel ticks, and end when the note expires.
+            a.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| g.placed = false)
+                .unwrap();
+            let hold = |a: &Game<'_>| {
+                let g = a.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                (g.landing, g.tp_held)
+            };
+            a.tick_server_travel();
+            assert_eq!(
+                hold(a),
+                (true, true),
+                "the carried hold survives a travel tick while the jump's note is pending"
+            );
+            assert!(
+                a.regions.tasks.has_gateway(12, dim),
+                "the pending note holds in its own dimension"
+            );
+            assert!(
+                !a.regions.tasks.has_gateway(12, crate::game::Dim::Nether),
+                "the note does not hold in another dimension: an operator teleport there releases the player"
+            );
+            for _ in 0..1201 {
+                a.regions.tasks.tick(false);
+            }
+            a.tick_server_travel();
+            assert_eq!(
+                hold(a),
+                (false, false),
+                "an expired note releases the carried hold"
+            );
+            // Placed in the level again with the jump noted anew, the game
+            // holding them makes the trip that waits for the exit's chunks.
+            a.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| g.placed = true)
+                .unwrap();
+            a.regions.tasks.note_gateway(
+                super::region_tasks::GatewayHandoff {
+                    conn: 12,
+                    dim,
+                    job: super::end::GatewayJob::Known {
+                        exit: [-4000, 64, 0],
+                        exact: false,
+                    },
+                    destination: [-3999.5, 64.0, 0.5],
+                    origin: [3.5, 64.0, 5.5],
+                    since: a.regions.tasks.now(),
+                },
+                None,
+            );
             a.bind_lan_residents();
             assert!(!a.on_server_trip(12));
             a.adopt_gateway_trips();
@@ -285,6 +352,222 @@ fn a_region_born_of_a_spare_game_has_a_host_shell() {
             let report = a.region_topology();
             let born = report.born.into_iter().next().expect("a new region");
             assert!(born.game.lan.is_some());
+        });
+    });
+}
+
+/// In-flight `server_trips` follow their players across a region split (`carve_into`) and come back on merge
+/// (`absorb_region`), so neither side drops the other's pending trip on its next travel pass.
+#[test]
+#[ignore = "daily"]
+fn server_trips_survive_region_split_and_merge() {
+    use horizon_core::geometry::Vec3;
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let p12 = a.lan.as_ref().unwrap().hub.guest(12).unwrap().position;
+            let p13 = a.lan.as_ref().unwrap().hub.guest(13).unwrap().position;
+            a.hold_for_chunks(12, Vec3::new(p12[0], p12[1], p12[2]));
+            a.hold_for_chunks(13, Vec3::new(p13[0], p13[1], p13[2]));
+            assert!(a.on_server_trip(12));
+            assert!(a.on_server_trip(13));
+            let report = a.region_topology();
+            let mut born = report.born.into_iter().next().expect("a split region");
+            let stayed = guest_conns(a);
+            let moved = guest_conns(&born.game);
+            assert_eq!(stayed.len(), 1);
+            assert_eq!(moved.len(), 1);
+            let kept_conn = stayed[0];
+            let moved_conn = moved[0];
+            assert!(
+                a.on_server_trip(kept_conn) && !a.on_server_trip(moved_conn),
+                "parent region keeps only its own player's trip"
+            );
+            assert!(
+                born.game.on_server_trip(moved_conn) && !born.game.on_server_trip(kept_conn),
+                "carved region receives its player's trip"
+            );
+            a.tick_server_travel();
+            born.game.tick_server_travel();
+            assert!(
+                a.on_server_trip(kept_conn),
+                "parent trip survives travel tick"
+            );
+            assert!(
+                born.game.on_server_trip(moved_conn),
+                "carved trip survives travel tick"
+            );
+            a.absorb_region(&mut born.game);
+            assert!(
+                a.on_server_trip(12) && a.on_server_trip(13),
+                "both trips survive merge"
+            );
+        });
+    });
+}
+
+/// A region holding pending entity portal arrivals or player trips is not considered spent, so it is never
+/// recycled into the spare pool while entities or players are still waiting to land.
+#[test]
+#[ignore = "daily"]
+fn a_region_with_pending_portal_arrivals_or_trips_is_not_spent() {
+    use horizon_core::geometry::Vec3;
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            // Clear players, chunks and entities so only arrivals or trips distinguish spent state.
+            let p12 = a.lan.as_ref().unwrap().hub.guest(12).unwrap().position;
+            a.send_mob_to_exit(101, horizon_core::position::BlockPos::new(8, 70, 8));
+            a.lan = None;
+            a.world.chunks.clear();
+            a.mobs.clear();
+            a.dropped.clear();
+            a.boats.clear();
+            a.carts.clear();
+            assert!(
+                !super::regions::region_is_spent(a),
+                "pending portal arrivals keep region alive"
+            );
+            let _ = a.take_arrivals_by(|_, _| Some(()));
+            assert!(
+                super::regions::region_is_spent(a),
+                "empty region without arrivals or trips is spent"
+            );
+            a.hold_for_chunks(12, Vec3::new(p12[0], p12[1], p12[2]));
+            assert!(
+                !super::regions::region_is_spent(a),
+                "pending server trips keep region alive"
+            );
+        });
+    });
+}
+
+/// A command held for another region's answer runs with the level its player has when it runs again.
+#[test]
+#[ignore = "daily"]
+fn a_held_command_runs_with_no_more_than_the_players_level_now() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let before = level_of(a, 12);
+            a.regions.tasks.tick(false);
+            // Submitted while its player was an operator, who no longer is one.
+            let command = super::lan_actions::GuestCommand {
+                conn: 12,
+                command: "xp add @s 5 levels".to_owned(),
+                permission: 4,
+                integrated: false,
+                quiet: false,
+            };
+            a.lan
+                .as_mut()
+                .unwrap()
+                .deferred_commands
+                .push((command, 0, 0));
+            a.run_guest_commands();
+            assert!(a.lan.as_ref().unwrap().deferred_commands.is_empty(), "ran");
+            assert_eq!(level_of(a, 12), before);
+        });
+    });
+}
+
+/// What a player's client sent behind the packet that takes them to another game (here a respawn in another level)
+/// is done by the game that has them then: the client does not say it again.
+#[test]
+#[ignore = "daily"]
+fn packets_behind_the_one_that_hands_a_player_off_are_handled_where_they_went() {
+    use horizon_client::lan::guest::InboxItem;
+    use horizon_protocol::packets::play::{self, Serverbound as S};
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, mut b, _shared, _spares| {
+            let dim = a.dim;
+            let sent = [
+                S::ClientCommand(play::ClientCommand { action: 0 }),
+                S::SetCarriedItem(play::SetCarriedItem { slot: 5 }),
+                S::SetCarriedItem(play::SetCarriedItem { slot: 3 }),
+            ];
+            a.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| {
+                    g.dead = true;
+                    g.respawn_elsewhere =
+                        Some(("minecraft:the_nether".into(), [40, 70, -8], 0.0, 0.0, true));
+                    g.inbox
+                        .extend(sent.map(|packet| InboxItem::Packet(packet, None)));
+                })
+                .unwrap();
+            region_packet_step(a);
+            assert_eq!(guest_conns(a), [13]);
+            let mut kit = a.regions.tasks.take_handoffs(|_| true).pop().unwrap().kit;
+            assert_eq!(kit.guest.selected, 0, "nothing of it was done here");
+            // Newer input, read only once the older is done.
+            let newer = S::SetCarriedItem(play::SetCarriedItem { slot: 7 });
+            kit.guest.inbox.push_back(InboxItem::Packet(newer, None));
+            b.lan = Some(a.lan.as_ref().unwrap().region_shell());
+            b.give_player_kit(kit, dim);
+            region_packet_step(&mut b);
+            assert_eq!(
+                b.lan.as_ref().unwrap().hub.guest(12).unwrap().selected,
+                3,
+                "both slots, in order"
+            );
+            region_packet_step(&mut b);
+            assert_eq!(b.lan.as_ref().unwrap().hub.guest(12).unwrap().selected, 7);
+        });
+    });
+}
+
+/// A command held for another region's answer runs after its region merges into another, instead of being
+/// dropped with the merged shell.
+#[test]
+#[ignore = "daily"]
+fn a_held_command_runs_after_its_region_merges_into_another() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, shared, spares| {
+            spares.give(spare);
+            let mut born = a
+                .region_topology()
+                .born
+                .into_iter()
+                .next()
+                .expect("a split region");
+            let link = a.regions.link.clone().unwrap();
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.permission = 4)
+                .unwrap();
+            let before = level_of(&born.game, 13);
+            a.regions.tasks.tick(false);
+            // The moved player's command, held on the split region while it waits for another region.
+            let command = super::lan_actions::GuestCommand {
+                conn: 13,
+                command: "xp add @s 5 levels".to_owned(),
+                permission: 4,
+                integrated: false,
+                quiet: false,
+            };
+            born.game
+                .lan
+                .as_mut()
+                .unwrap()
+                .deferred_commands
+                .push((command, 0, 0));
+            // The split region merges back into the first one.
+            a.absorb_region(&mut born.game);
+            shared.map.reassign(born.id, link.id);
+            assert_eq!(
+                a.lan.as_ref().unwrap().deferred_commands.len(),
+                1,
+                "the merge keeps the held command"
+            );
+            a.run_guest_commands();
+            assert!(a.lan.as_ref().unwrap().deferred_commands.is_empty(), "ran");
+            assert_eq!(level_of(a, 13), before + 5);
         });
     });
 }

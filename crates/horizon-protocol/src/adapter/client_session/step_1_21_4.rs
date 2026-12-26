@@ -11,7 +11,7 @@
 //! TODO(step3): the hashes of a stack with a component that names a registry entry are incomplete (`Hashed::of`
 //! hashes without registry names), and 1.21.5's item components are not written in 1.21.4's layout (see the
 //! TODOs in `translate::v1_21_4`).
-use super::text_down as text;
+use super::{text_down as text, texts};
 use crate::{
     Result, State,
     adapter::{
@@ -41,7 +41,8 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
     if state == State::Configuration {
         return match id {
             packet_ids::configuration::clientbound::DISCONNECT
-            | packet_ids::configuration::clientbound::RESOURCE_PACK_PUSH => {
+            | packet_ids::configuration::clientbound::RESOURCE_PACK_PUSH
+            | packet_ids::configuration::clientbound::SERVER_LINKS => {
                 // A packet this step can't read goes on as it is, as in the play state.
                 Ok(configuration_text_down(id, payload).ok().flatten())
             }
@@ -74,12 +75,21 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             None => return Ok(None),
         },
         // A packet this step can't read goes on as it is, as a chat line does (see PLAYER_CHAT).
-        cb::BOSS_EVENT | cb::PLAYER_INFO_UPDATE | cb::SET_SCORE | cb::RESOURCE_PACK_PUSH => {
-            match text_packet_down(id, payload).ok().flatten() {
-                Some(p) => p,
-                None => return Ok(None),
-            }
-        }
+        cb::BOSS_EVENT
+        | cb::PLAYER_INFO_UPDATE
+        | cb::SET_SCORE
+        | cb::RESOURCE_PACK_PUSH
+        | cb::MAP_ITEM_DATA
+        | cb::SERVER_LINKS
+        | cb::TAG_QUERY
+        | cb::SERVER_DATA => match text_packet_down(id, payload).ok().flatten() {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+        cb::COMMAND_SUGGESTIONS => match command_suggestions_down(payload) {
+            Ok(down) => down,
+            Err(_) => return Ok(None),
+        },
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none. (The display text was
         // already converted by `layout_26_2::advancements`, which rewrites this packet
@@ -92,78 +102,62 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
     }))
 }
 
-/// An inline chat type's decoration styles in 1.21.4's event spelling (a registry holder
-/// carries no inline styles).
-fn chat_type_styles_down(holder: &mut play::ChatTypeHolder) {
-    if let play::ChatTypeHolder::Direct(inline) = holder {
-        text::component_down(&mut inline.chat.style);
-        text::component_down(&mut inline.narration.style);
-    }
-}
-
 // An advancement update in 1.21.4's form: display titles and descriptions in its event
 // spelling, and no trailing show flag (1.21.4 has none). A packet this step cannot read
 // keeps the raw flag strip.
 
+/// A command-suggestions packet in 1.21.4's form: transaction id, range, texts and any
+/// trailing bytes copied, each tooltip in 1.21.4's event spelling. The packet has no pinned
+/// struct, so its fields are copied one by one. An unreadable packet is left as it is by the caller.
+fn command_suggestions_down(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    w.varint(r.varint()?); // transaction id
+    w.varint(r.varint()?); // range start
+    w.varint(r.varint()?); // range length
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.string(&r.string(32767)?);
+        let tooltip = r.bool()?;
+        w.bool(tooltip);
+        if tooltip {
+            let mut tip = r.nbt()?;
+            text::component_down(&mut tip);
+            w.nbt(&tip);
+        }
+    }
+    w.bytes(r.rest());
+    Ok(w.data)
+}
+
 /// A packet that carries text components, with their click and hover events in 1.21.4's form: `None` for any
-/// other packet. Not converted yet: books, server links and the item components of a `show_item` hover.
+/// other packet. Not converted yet: books and the item components of a `show_item` hover.
 fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use play::Clientbound as P;
     let mut p = P::decode(id, payload)?;
-    let down = text::component_down;
-    match &mut p {
-        P::SystemChat(c) => down(&mut c.content),
-        P::DisguisedChat(c) => {
-            down(&mut c.message);
-            down(&mut c.chat_type.name);
-            c.chat_type.target.as_mut().map(down);
-            chat_type_styles_down(&mut c.chat_type.chat_type);
+    if let P::TagQuery(q) = &mut p {
+        text::block_entity_text_down(&mut q.tag);
+        // A converted reply the writer cannot serialize (a JSON expansion past the
+        // NBT string limit) goes as it was instead of losing the whole tag to `End`.
+        if horizon_core::nbt::write_network_into(
+            &q.tag,
+            horizon_core::nbt::Limits::default(),
+            &mut Vec::new(),
+        )
+        .is_err()
+        {
+            return Ok(None);
         }
-        P::PlayerChat(c) => {
-            c.unsigned_content.as_mut().map(down);
-            down(&mut c.chat_type.name);
-            c.chat_type.target.as_mut().map(down);
-            chat_type_styles_down(&mut c.chat_type.chat_type);
+    } else {
+        let mut any = false;
+        texts::play_texts(&mut p, &mut |tag| {
+            text::component_down(tag);
+            any = true;
+        });
+        if !any {
+            return Ok(None);
         }
-        P::TabList(t) => {
-            down(&mut t.header);
-            down(&mut t.footer);
-        }
-        P::SetTitleText(t) | P::SetSubtitleText(t) | P::SetActionBarText(t) => down(&mut t.text),
-        P::Disconnect(d) => down(&mut d.reason),
-        P::OpenScreen(o) => down(&mut o.title),
-        P::PlayerCombatKill(k) => down(&mut k.message),
-        P::SetObjective(o) => {
-            if let Some((name, _, format)) = &mut o.display {
-                down(name);
-                number_format_down(format);
-            }
-        }
-        P::BossEvent(b) => match &mut b.action {
-            play::BossAction::Add { name, .. } | play::BossAction::UpdateName { name } => {
-                down(name)
-            }
-            _ => return Ok(None),
-        },
-        P::PlayerInfoUpdate(u) => {
-            for entry in &mut u.entries {
-                if let Some(Some(name)) = &mut entry.display_name {
-                    down(name);
-                }
-            }
-        }
-        P::SetScore(s) => {
-            if let Some(display) = &mut s.display {
-                down(display);
-            }
-            number_format_down(&mut s.number_format);
-        }
-        P::ResourcePackPush(push) => {
-            if let Some(prompt) = &mut push.prompt {
-                down(prompt);
-            }
-        }
-        _ => return Ok(None),
     }
     let encoded = p.encode();
     let mut r = Reader::new(&encoded);
@@ -171,27 +165,12 @@ fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Some(r.rest().to_vec()))
 }
 
-/// A score's number format: the style of `styled` and the text of `fixed`, with 1.21.4's event spelling.
-fn number_format_down(format: &mut Option<play::NumberFormat>) {
-    if let Some(play::NumberFormat::Styled(tag) | play::NumberFormat::Fixed(tag)) = format {
-        text::component_down(tag);
-    }
-}
-
-/// The configuration packets with text components (the disconnect's reason, a resource pack's prompt), with their
-/// click and hover events in 1.21.4's form: `None` for any other packet.
+/// The configuration packets with text components (the disconnect's reason, a resource pack's prompt, and
+/// server links' custom labels), with their click and hover events in 1.21.4's form: `None` for any other packet.
 fn configuration_text_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use configuration::Clientbound as C;
     let mut p = C::decode(id, payload)?;
-    match &mut p {
-        C::Disconnect(d) => text::component_down(&mut d.reason),
-        C::ResourcePackPush(push) => {
-            if let Some(prompt) = &mut push.prompt {
-                text::component_down(prompt);
-            }
-        }
-        _ => return Ok(None),
-    }
+    texts::configuration_texts(&mut p, &mut text::component_down);
     let encoded = p.encode();
     let mut r = Reader::new(&encoded);
     r.varint()?;
@@ -227,9 +206,27 @@ pub(super) fn serverbound(
 
 /// Entity data in 1.21.4's indexes, from 1.21.5's (`translate::client_layout_v1_21_4::remap_entity_data`, back). `kind` is the
 /// entity's type in the pinned ids, `None` when unknown, which leaves the data as it is.
-pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
+pub(super) fn entity_data(
+    kind: Option<i32>,
+    data: &mut play::SetEntityData,
+    ids: Option<&crate::adapter::ids::Ids>,
+) {
     if let Some(kind) = kind {
         translate::client_layout_v1_21_4::remap_entity_data(kind, data, false);
+        // The minecart display state the remap created as a bare INT is still in the
+        // pinned numbering: renumber it like every other block state written down.
+        if translate::client_layout_v1_21_4::MINECARTS.contains(&kind)
+            && let Some(ids) = ids
+        {
+            for (index, ser, value) in &mut data.values {
+                if *index == 8
+                    && *ser == crate::entity_data::serializer::INT
+                    && let Value::Int(state) = value
+                {
+                    *state = super::state_down(ids, *state);
+                }
+            }
+        }
     }
     // A text component of any entry (a custom name, a text display's text) takes 1.21.4's event spelling.
     for (_, _, value) in &mut data.values {
@@ -489,8 +486,7 @@ fn hashed(stack: Option<Stack>) -> Option<Hashed> {
 mod tests {
     //! Each change is written here and read back with `translate`'s 1.21.4 reader: the round trip.
     use super::*;
-    use crate::adapter::{ServerVersion, session::Session, translate};
-    use crate::entity_data::{Value, serializer};
+    use crate::adapter::{ServerVersion, session::Session};
 
     /// An empty compound: a text component (network NBT, no root name) with no text.
     const EMPTY_TEXT: [u8; 2] = [0x0a, 0x00];
@@ -734,6 +730,53 @@ mod tests {
         assert_eq!(r.remaining(), 0);
     }
 
+    /// The sign conversion is its own mirror: a pinned sign written down (JSON-string
+    /// lines) and brought back up for each 1.20.6-1.21.4 keeps its meaning.
+    #[test]
+    fn a_sign_round_trips_down_and_back_up() {
+        let (new, _old) = signs();
+        let mut w = Writer::new();
+        w.i64(crate::buf::pack_block_pos([4, 70, -9]));
+        w.varint(7);
+        w.nbt(&new);
+        let id = packet_ids::play::clientbound::BLOCK_ENTITY_DATA;
+        let down = clientbound(State::Play, id, &w.data).unwrap().unwrap();
+        for version in [
+            ServerVersion::V1_20_6,
+            ServerVersion::V1_21_1,
+            ServerVersion::V1_21_3,
+            ServerVersion::V1_21_4,
+        ] {
+            let session = crate::adapter::session::Session::new(version);
+            let (_, body) = translate::clientbound(&session, State::Play, id, &down)
+                .unwrap()
+                .unwrap();
+            let Ok(play::Clientbound::BlockEntityData(b)) =
+                play::Clientbound::decode(id, &body.unwrap())
+            else {
+                panic!("block entity data {version:?}");
+            };
+            let Tag::List(lines) = b.tag.get("back_text").unwrap().get("messages").unwrap() else {
+                panic!("messages {version:?}");
+            };
+            let styled = lines[1].clone();
+            assert_eq!(
+                styled.get("text"),
+                Some(&string("Hi")),
+                "{version:?}: {styled:?}"
+            );
+            assert!(
+                matches!(styled.get("bold"), Some(Tag::Byte(1))),
+                "{version:?}: {styled:?}"
+            );
+            assert_eq!(
+                styled.get("color"),
+                Some(&string("red")),
+                "{version:?}: {styled:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_signs_lines_are_json_strings_in_a_level_chunk() {
         let (new, old) = signs();
@@ -966,6 +1009,193 @@ mod tests {
     }
 
     #[test]
+    fn a_command_suggestion_tooltip_takes_the_old_event_spelling() {
+        let id = packet_ids::play::clientbound::COMMAND_SUGGESTIONS;
+        let mut pinned = Writer::new();
+        pinned.varint(7); // transaction id
+        pinned.varint(5); // range start
+        pinned.varint(3); // range length
+        pinned.varint(2);
+        pinned.string("heal");
+        pinned.bool(true);
+        pinned.nbt(&click_new());
+        pinned.string("help");
+        pinned.bool(false);
+        let down = clientbound(State::Play, id, &pinned.data).unwrap().unwrap();
+        let mut r = Reader::new(&down);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.string(32767).unwrap(), "heal");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.nbt().unwrap(), click_old());
+        assert_eq!(r.string(32767).unwrap(), "help");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0, "entries end the packet");
+    }
+
+    #[test]
+    fn a_map_decoration_name_takes_the_old_event_spelling() {
+        let packet = play::Clientbound::MapItemData(play::MapItemData {
+            map_id: 3,
+            scale: 1,
+            locked: false,
+            decorations: Some(vec![
+                play::MapDecoration {
+                    kind: 1,
+                    x: 1,
+                    y: 2,
+                    rot: 3,
+                    name: Some(click_new()),
+                },
+                play::MapDecoration {
+                    kind: 2,
+                    x: 0,
+                    y: 0,
+                    rot: 0,
+                    name: None,
+                },
+            ]),
+            patch: None,
+        })
+        .encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::MapItemData(d)) = play::Clientbound::decode(id, &down) else {
+            panic!("map item data");
+        };
+        assert_eq!(d.map_id, 3);
+        let decorations = d.decorations.unwrap();
+        assert_eq!(decorations[0].name, Some(click_old()));
+        assert_eq!(decorations[0].kind, 1);
+        assert!(decorations[1].name.is_none());
+    }
+
+    #[test]
+    fn a_server_links_custom_label_takes_the_old_event_spelling() {
+        let links = configuration::ServerLinks {
+            links: vec![
+                configuration::ServerLink {
+                    kind: configuration::ServerLinkKind::Known(1),
+                    link: "https://example.com/known".into(),
+                },
+                configuration::ServerLink {
+                    kind: configuration::ServerLinkKind::Custom(click_new()),
+                    link: "https://example.com/custom".into(),
+                },
+            ],
+        };
+        // Play.
+        let packet = play::Clientbound::ServerLinks(links.clone()).encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::ServerLinks(p)) = play::Clientbound::decode(id, &down) else {
+            panic!("server links");
+        };
+        assert_eq!(p.links[0].kind, configuration::ServerLinkKind::Known(1));
+        assert_eq!(
+            p.links[1].kind,
+            configuration::ServerLinkKind::Custom(click_old())
+        );
+        // Configuration.
+        let packet = configuration::Clientbound::ServerLinks(links).encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Configuration, id, r.rest())
+            .unwrap()
+            .unwrap();
+        let Ok(configuration::Clientbound::ServerLinks(p)) =
+            configuration::Clientbound::decode(id, &down)
+        else {
+            panic!("server links");
+        };
+        assert_eq!(
+            p.links[1].kind,
+            configuration::ServerLinkKind::Custom(click_old())
+        );
+    }
+
+    #[test]
+    fn a_tag_query_answer_takes_the_old_text_form() {
+        let packet = play::Clientbound::TagQuery(play::TagQuery {
+            transaction: 7,
+            tag: Tag::compound([(
+                "front_text",
+                Tag::compound([("messages", Tag::List(vec![click_new()]))]),
+            )]),
+        })
+        .encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::TagQuery(q)) = play::Clientbound::decode(id, &down) else {
+            panic!("tag query");
+        };
+        assert_eq!(q.transaction, 7);
+        let line = q.tag.get("front_text").unwrap().get("messages").unwrap();
+        let Tag::List(lines) = line else {
+            panic!("messages")
+        };
+        let Tag::String(json) = &lines[0] else {
+            panic!("a JSON string line: {:?}", lines[0]);
+        };
+        assert!(json.to_string_lossy().contains("clickEvent"), "{json:?}");
+    }
+
+    /// A CustomName whose JSON form would pass the NBT string limit leaves the whole
+    /// tag_query reply untouched instead of replacing the tag with `End`.
+    #[test]
+    fn an_oversized_tag_query_custom_name_leaves_the_reply_untouched() {
+        // {"CustomName":{"text":"<40000 quotes>"}} by hand: writing it through
+        // `Writer::nbt` would already refuse the string.
+        let mut payload = Writer::new();
+        payload.varint(7);
+        payload.u8(10);
+        payload.u8(10);
+        payload.u16(10);
+        payload.bytes(b"CustomName");
+        payload.u8(8);
+        payload.u16(4);
+        payload.bytes(b"text");
+        payload.u16(40000);
+        payload.bytes(&vec![b'"'; 40000]);
+        payload.u8(0);
+        payload.u8(0);
+        let id = packet_ids::play::clientbound::TAG_QUERY;
+        // The input really is the oversized reply (not a decode failure):
+        let decoded = play::TagQuery::read(&mut Reader::new(&payload.data)).unwrap();
+        let Tag::String(text) = decoded.tag.get("CustomName").unwrap().get("text").unwrap() else {
+            panic!("decoded CustomName text");
+        };
+        assert_eq!(text.to_string_lossy().len(), 40000);
+        assert_eq!(
+            clientbound(State::Play, id, &payload.data).unwrap(),
+            None,
+            "the reply passes as it was"
+        );
+    }
+
+    #[test]
+    fn a_server_data_motd_takes_the_old_event_spelling() {
+        let packet = play::Clientbound::ServerData(play::ServerData {
+            motd: click_new(),
+            icon: Some(vec![1, 2, 3, 4]),
+        })
+        .encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::ServerData(d)) = play::Clientbound::decode(id, &down) else {
+            panic!("server data");
+        };
+        assert_eq!(d.motd, click_old());
+        assert_eq!(d.icon.as_deref(), Some(&[1, 2, 3, 4][..]));
+    }
+
+    #[test]
     fn a_signs_styled_line_has_the_old_event_spelling() {
         let mut tag = Tag::compound([(
             "front_text",
@@ -1080,7 +1310,7 @@ mod tests {
         };
         translate::client_layout_v1_21_4::remap_entity_data(kind, &mut d, true);
         let newer = d.values.clone();
-        entity_data(Some(kind), &mut d);
+        entity_data(Some(kind), &mut d, None);
         (newer, d.values)
     }
 
@@ -1278,6 +1508,7 @@ mod tests {
         entity_data(
             Some(translate::client_layout_v1_21_4::EXPERIENCE_ORB),
             &mut d,
+            None,
         );
         assert!(d.values.is_empty());
     }
@@ -1310,6 +1541,7 @@ mod tests {
         entity_data(
             Some(translate::client_layout_v1_21_4::CHICKEN),
             &mut chicken,
+            None,
         );
         assert!(chicken.values.is_empty());
         let mut wolf = play::SetEntityData {
@@ -1319,7 +1551,11 @@ mod tests {
                 (23, serializer::WOLF_SOUND_VARIANT, Value::Id(2)),
             ],
         };
-        entity_data(Some(translate::client_layout_v1_21_4::WOLF), &mut wolf);
+        entity_data(
+            Some(translate::client_layout_v1_21_4::WOLF),
+            &mut wolf,
+            None,
+        );
         assert_eq!(
             wolf.values,
             vec![(22, serializer::WOLF_VARIANT, Value::Id(1))]
@@ -1336,31 +1572,37 @@ mod tests {
             id: 1,
             values: values.clone(),
         };
-        entity_data(Some(1), &mut d);
+        entity_data(Some(1), &mut d, None);
         assert_eq!(d.values, values);
         let mut unknown = play::SetEntityData {
             id: 1,
             values: values.clone(),
         };
-        entity_data(None, &mut unknown);
+        entity_data(None, &mut unknown, None);
         assert_eq!(unknown.values, values);
     }
 
-    #[test]
-    fn a_container_click_of_empty_slots_is_hashed_and_back() {
-        let id = packet_ids::play::serverbound::CONTAINER_CLICK;
-        let ids = ServerVersion::V1_21_4.ids().unwrap();
+    fn empty_click(changed: i32) -> Vec<u8> {
         let mut w = Writer::new();
         w.varint(1); // window
         w.varint(2); // state
         w.i16(36);
         w.i8(0);
         w.varint(0); // mode
-        w.varint(1); // one changed slot
-        w.i16(36);
-        w.varint(0); // empty
+        w.varint(changed);
+        for _ in 0..changed {
+            w.i16(36);
+            w.varint(0); // empty
+        }
         w.varint(0); // carried: empty
-        let older = w.data;
+        w.data
+    }
+
+    #[test]
+    fn a_container_click_of_empty_slots_is_hashed_and_back() {
+        let id = packet_ids::play::serverbound::CONTAINER_CLICK;
+        let ids = ServerVersion::V1_21_4.ids().unwrap();
+        let older = empty_click(1);
         let Out::Rewritten(pinned) = serverbound(State::Play, id, &older, Some(ids)).unwrap()
         else {
             panic!("a container click is rewritten");
@@ -1373,18 +1615,6 @@ mod tests {
     fn a_container_click_with_more_than_128_changed_slots_is_refused() {
         let id = packet_ids::play::serverbound::CONTAINER_CLICK;
         let ids = ServerVersion::V1_21_4.ids().unwrap();
-        let mut w = Writer::new();
-        w.varint(1); // window
-        w.varint(2); // state
-        w.i16(36);
-        w.i8(0);
-        w.varint(0); // mode
-        w.varint(129);
-        for _ in 0..129 {
-            w.i16(36);
-            w.varint(0); // empty
-        }
-        w.varint(0); // carried: empty
-        assert!(serverbound(State::Play, id, &w.data, Some(ids)).is_err());
+        assert!(serverbound(State::Play, id, &empty_click(129), Some(ids)).is_err());
     }
 }

@@ -72,6 +72,24 @@ fn a_thrown_item_takes_the_throwers_random_not_the_levels() {
     assert_eq!(game.world.random.state(), level);
 }
 
+/// `ServerPlayer.drop` ends `resetAttackStrengthTicker`: a drop right after
+/// a full-strength swing leaves the next attack at no strength, and an
+/// empty selected slot (nothing to throw) resets it too.
+#[test]
+#[ignore = "daily"]
+fn a_drop_resets_the_attack_strength() {
+    let mut resources = None;
+    let mut game = standing_game(&mut resources);
+    game.inventory[game.selected] = Some(ItemStack::new("minecraft:stone", 4));
+    game.attack_ticks = 100;
+    game.drop_held(false);
+    assert_eq!(game.attack_ticks, 0, "the throw resets the ticker");
+    game.attack_ticks = 100;
+    game.inventory[game.selected] = None;
+    game.drop_held(false);
+    assert_eq!(game.attack_ticks, 0, "an empty slot resets it too");
+}
+
 /// `Player.dropEquipment` -> `Inventory.dropAll(randomly)`: each stack a dying
 /// player lets go rises 0.2, scattered by the thrower's own random.
 #[test]
@@ -227,6 +245,34 @@ fn a_client_pickup_sound_takes_the_listeners_random() {
     });
 }
 
+/// `ClientPacketListener.handleTakeItemEntity` shrinks a dropped item by the packet's amount and
+/// removes it only when it is empty.
+#[test]
+#[ignore = "daily"]
+fn a_client_shrinks_the_drop_by_the_amount_taken() {
+    with_remote_game(|game| {
+        game.dropped.push(ItemEntity::new(
+            9,
+            ItemStack::new("minecraft:stone", 5),
+            Vec3::new(2.5, 64.0, 2.5),
+            Vec3::ZERO,
+            0.0,
+        ));
+        let take = |amount: i32| {
+            C::TakeItemEntity(play::TakeItemEntity {
+                item: 9,
+                player: 1,
+                amount,
+            })
+        };
+        game.handle_packet(take(2)).unwrap();
+        assert_eq!(game.dropped.len(), 1, "a smaller amount removed the drop");
+        assert_eq!(game.dropped[0].stack.count, 3);
+        game.handle_packet(take(3)).unwrap();
+        assert!(game.dropped.is_empty(), "the last of the stack stays");
+    });
+}
+
 /// `Entity.lavaHurt` pitches the burn sound from the item's own random, the
 /// one its constructor drew from.
 #[test]
@@ -261,4 +307,29 @@ fn a_burning_items_sound_is_not_drawn_from_the_levels_random() {
         level,
         "the burn sound drew from the level's random"
     );
+}
+
+/// `WindChargeItem.use` plays the throw at the player's feet
+/// (`level.playSound(null, player.getX/Y/Z, WIND_CHARGE_THROW, NEUTRAL, ...)`)
+/// even though the charge itself spawns at the eye.
+#[test]
+#[ignore = "daily"]
+fn a_thrown_wind_charge_sounds_at_the_throwers_feet() {
+    let mut resources = None;
+    let mut game = standing_game(&mut resources);
+    game.yaw = 0.0;
+    game.pitch = 0.0;
+    game.inventory[game.selected] = Some(ItemStack::new("minecraft:wind_charge", 1));
+    assert!(game.use_hand(None).unwrap(), "the charge is thrown");
+    let heard = game.audio.capture.take().unwrap_or_default();
+    let thrown = heard
+        .iter()
+        .find(|s| s.event == "minecraft:entity.wind_charge.throw")
+        .unwrap_or_else(|| panic!("no throw sound among {heard:?}"));
+    assert_eq!(
+        thrown.position,
+        [8.5, 70.0, 8.5],
+        "the throw sounds at the feet (8.5, 70, 8.5), not at the eye above them"
+    );
+    assert_eq!(thrown.source, mod_api::SoundSource::Neutral.index());
 }

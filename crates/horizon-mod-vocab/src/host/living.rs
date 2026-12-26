@@ -57,10 +57,10 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_is_gliding(&self, living: LivingRef) -> Option<bool>;
     /// Side: both.
-    /// Whether the entity sleeps in a bed (`LivingEntity.isSleeping`): the
-    /// player in place, a guest, or a villager or wandering trader asleep in
-    /// its bed. Other mobs never sleep. None for an armor stand or the
-    /// dragon.
+    /// Whether the entity sleeps (`LivingEntity.isSleeping`): the player in
+    /// place, a guest, or a villager or wandering trader asleep in its bed,
+    /// and a fox asleep, which has none. Other mobs never sleep. None for an
+    /// armor stand or the dragon.
     #[access(WorldOnly)]
     fn living_is_sleeping(&self, living: LivingRef) -> Option<bool>;
     /// Side: both.
@@ -83,14 +83,18 @@ pub trait LivingBackend {
     /// (`LivingEntity.onClimbable`; Paper's `LivingEntity#isClimbing`), by
     /// the block at its feet: a ladder, a vine, a scaffold or an open
     /// trapdoor above a ladder. A spectator never climbs; a gliding entity
-    /// ignores blocks tagged to glide through, such as vines. None for an
-    /// armor stand or the dragon.
+    /// ignores blocks tagged to glide through, such as vines. A spider answers
+    /// whether it climbs a wall, whatever the block; a horse and its kin, a
+    /// ghast, a happy ghast and a phantom never climb. None for an armor stand
+    /// or the dragon.
     #[access(WorldOnly)]
     fn living_is_climbing(&self, living: LivingRef) -> Option<bool>;
     /// Side: both.
     /// Whether the entity is a baby (`LivingEntity.isBaby`): a mob answers
-    /// from its age, negative until it grows up. A player, an armor stand
-    /// and the dragon are never babies.
+    /// from its type and its age, negative until it grows up. A content type
+    /// with `"baby": true` always is one, and a type with no baby form, such
+    /// as a frog, never is. A small armor stand is one (`ArmorStand.isBaby`).
+    /// A player and the dragon are never babies.
     #[access(WorldOnly)]
     fn living_baby(&self, living: LivingRef) -> Option<bool>;
     /// Side: both.
@@ -122,27 +126,42 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_alive(&self, living: LivingRef) -> Option<bool>;
     /// Side: server.
+    /// `LivingEntity.getLastHurtMob` and `getLastHurtMobTimestamp`: the
+    /// last living target and this attacker's tick count at the attack.
+    /// An arrow or wind charge records contact even when damage is refused.
+    /// Unlike `last_attacker`, this has no timeout. None for no target,
+    /// a stale handle, an unavailable target, an armor stand or dragon
+    /// as the attacker, or a client.
+    #[access(WorldOnly)]
+    fn living_last_hurt_mob(&self, living: LivingRef) -> Option<(EntityRef, i32)>;
+    /// Side: server.
     /// `LivingEntity.getKillCredit`: the remembered player takes precedence,
-    /// even if the player cannot be resolved; otherwise the last hurting mob.
-    /// Unlike vanilla, a mob that changed dimension cannot be resolved.
+    /// even if the player cannot be resolved; otherwise the last hurting mob,
+    /// following it across loaded dimensions. A handle for an attacker now
+    /// in another dimension carries only its new entity id: the entity
+    /// reads resolve the current level only and answer None for it while
+    /// it is away.
     #[access(WorldOnly)]
     fn living_kill_credit(&self, living: LivingRef) -> Option<EntityRef>;
     /// Side: server.
     /// `LivingEntity.getLastHurtByMob`: the entity that last hurt this one,
     /// within a hundred ticks of the hurt (the window of
     /// `CombatTracker.getKiller`'s credit and a mob's hurt-by memory, as
-    /// `armadillo.rs` reads it). None for a stale handle, a window that has
-    /// passed, an attacker that is gone, an armor stand, the dragon or a
-    /// client.
+    /// `armadillo.rs` reads it). An attacker followed into another loaded
+    /// dimension answers with its new entity id; that handle carries only
+    /// the id, as the entity reads resolve the current level only and
+    /// answer None for it while it is away. None for a stale handle, a
+    /// window that has passed, an attacker that is gone, an armor stand,
+    /// the dragon or a client.
     #[access(WorldOnly)]
     fn living_last_attacker(&self, living: LivingRef) -> Option<EntityRef>;
     /// Side: server.
     /// `LivingEntity.hasLineOfSight(Entity)`: whether nothing that collides
     /// (`ClipContext.Block.COLLIDER`, fluids ignored) lies between the
     /// living entity's eyes and `target`'s eye height, within 128 blocks.
-    /// False for a target in another level. None for a stale or unavailable
-    /// living entity or target, one outside the level in place, or on a
-    /// client.
+    /// False for a target in another level, and for a stunned or roaring
+    /// ravager. None for a stale or unavailable living entity or target, one
+    /// outside the level in place, or on a client.
     #[access(WorldOnly)]
     fn living_has_line_of_sight(&self, living: LivingRef, target: EntityRef) -> Option<bool>;
     /// Side: both.
@@ -193,6 +212,20 @@ pub trait LivingBackend {
     /// body or saddle slot), or the handle is stale. API 382.
     #[access(WorldOnly)]
     fn living_equipment(&self, living: LivingRef, slot: EquipmentSlot) -> Option<ItemStack>;
+    /// Side: both.
+    /// The level of `enchantment` (`minecraft:frost_walker`) on the stack in `slot` as gameplay
+    /// sees it (`EnchantmentHelper.getItemEnchantmentLevel` on `getItemBySlot(slot)`, after the
+    /// mods' `get_enchantment_level`): 0 for an empty slot, a slot the entity does not have or an
+    /// enchantment the stack does not carry. Players, guests, mobs, armor stands and the dragon.
+    /// None for a stale handle, and for a player another region of the same server holds (its gear is
+    /// not read from here).
+    #[access(WorldOnly)]
+    fn living_enchantment_level(
+        &self,
+        living: LivingRef,
+        slot: EquipmentSlot,
+        enchantment: &str,
+    ) -> Option<u32>;
     /// Side: both.
     /// The stack in hand `hand` (`LivingEntity.getItemInHand`). API 382.
     #[access(WorldOnly)]
@@ -277,9 +310,10 @@ pub trait LivingBackend {
     fn living_in_melee_range(&self, living: LivingRef, target: EntityRef) -> Option<bool>;
     /// Side: server.
     /// `LivingEntity.canFreeze`: the decision the freeze tick itself runs —
-    /// a mob's (`ai::can_freeze`: not `#freeze_immune_entity_types`, no
+    /// a mob's (`ai::can_freeze`: not `#immune_to_freezing`, no
     /// `#freeze_immune_wearables` worn), a player's
-    /// (`PlayerMotion::can_freeze`: not a spectator, no immune armor).
+    /// (`PlayerMotion::can_freeze`: not a spectator, no immune armor, not on
+    /// fire).
     /// None for a stale handle, an armor stand or the dragon.
     #[access(WorldOnly)]
     fn living_can_freeze(&self, living: LivingRef) -> Option<bool>;
@@ -287,7 +321,8 @@ pub trait LivingBackend {
     /// `LivingEntity.canBreatheUnderwater`: `is(#can_breathe_under_water)`,
     /// the world's loaded tag with its data packs' changes (by default a
     /// squid's true, a dolphin's false, a player's false: vanilla's tag
-    /// doesn't list the player). This is the tag read only, not the whole drown
+    /// doesn't list the player). A baby happy ghast and a sulfur cube with a
+    /// block in its body breathe under water too. This is not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor

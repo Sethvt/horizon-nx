@@ -3,7 +3,7 @@
 //! `ProjectileDeflection.AIM_DEFLECT` instead of hurting anything. It flies on
 //! along the player's view and is the player's now (`Projectile.deflect`
 //! sets the owner), so a ghast it meets dies of it (`Ghast.isReflectedFireball`).
-use super::{Game, ray_box, view_vector};
+use super::{Game, ray_box};
 use horizon_client::{
     mobs::Who,
     projectiles::{Projectile, ProjectileKind, Turn},
@@ -12,8 +12,8 @@ use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::configuration::UpdateTags;
 use std::collections::HashSet;
 
-/// `AbstractHurtingProjectile.getPickRadius`: the crosshair finds it a block
-/// round its box.
+/// `Projectile.getPickRadius`: a pickable projectile is found a block round
+/// its box.
 const PICK_RADIUS: f64 = 1.0;
 
 /// `#minecraft:redirectable_projectile` (`EntityTypeTags.REDIRECTABLE_PROJECTILE`):
@@ -79,21 +79,18 @@ pub(super) fn aim_deflect(
     )
 }
 
-/// `Entity.getPickRadius`: only `AbstractHurtingProjectile` has one (1); a shulker
-/// bullet's is 0.
-fn pick_radius(p: &Projectile) -> f64 {
-    if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
-        0.0
-    } else {
-        PICK_RADIUS
-    }
+/// `Projectile.getPickRadius`: 1 when the projectile is pickable, else 0.
+/// Pickable here are the `#minecraft:redirectable_projectile` kinds and the
+/// shulker bullet (`ShulkerBullet.isPickable` unconditionally, no
+/// `getPickRadius` override), so every kind this helper is asked about has 1.
+fn pick_radius(_p: &Projectile) -> f64 {
+    PICK_RADIUS
 }
 
 /// Its box for the crosshair: the entity's (a fireball 1 x 1, a wind charge or a
 /// shulker bullet 0.3125, a wind charge's 0.15 below its feet) grown by the pick
-/// radius, which only `AbstractHurtingProjectile` has (`getPickRadius`: 1; a
-/// shulker bullet's is 0).
-fn pick_box(p: &Projectile) -> Aabb {
+/// radius (`Projectile.getPickRadius`: 1 for a pickable projectile).
+pub(in crate::game) fn pick_box(p: &Projectile) -> Aabb {
     let radius = pick_radius(p);
     p.bounds().inflate(Vec3::new(radius, radius, radius))
 }
@@ -107,10 +104,9 @@ impl Game<'_> {
     pub(in crate::game) fn is_redirectable_type(&self, type_name: &str) -> bool {
         if let Some(host) = &self.lan {
             let sync = host.hub.lan.shared.sync();
-            if let Some(in_tag) = redirectable_in_sent(
-                &sync.tags,
-                sync.id("minecraft:entity_type", type_name),
-            ) {
+            if let Some(in_tag) =
+                redirectable_in_sent(&sync.tags, sync.id("minecraft:entity_type", type_name))
+            {
                 return in_tag;
             }
         }
@@ -132,10 +128,7 @@ impl Game<'_> {
             return false;
         };
         let sync = host.hub.lan.shared.sync();
-        redirectable_in_sent(
-            &sync.tags,
-            sync.id("minecraft:entity_type", type_name),
-        ) == Some(false)
+        redirectable_in_sent(&sync.tags, sync.id("minecraft:entity_type", type_name)) == Some(false)
     }
 
     /// The member type names of `#minecraft:redirectable_projectile` in this
@@ -187,13 +180,19 @@ impl Game<'_> {
     /// reach, and how far along the view it is.
     pub(super) fn redirectable_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         self.creatures
             .projectiles
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.attackable_projectile(p))
-            .filter_map(|(i, p)| ray_box(eye, dir, reach, pick_box(p)).map(|t| (i, t)))
+            .filter(|(_, p)| self.attackable_projectile(p) && !self.same_camera_vehicle_chain(p.id))
+            .filter_map(|(i, p)| {
+                let radius = pick_radius(p);
+                let bounds = self
+                    .client_projectile_bounds(p)
+                    .inflate(Vec3::new(radius, radius, radius));
+                ray_box(eye, dir, reach, bounds).map(|t| (i, t))
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
@@ -258,6 +257,7 @@ impl Game<'_> {
         }
         self.shulker_bullet_destroyed(&p);
         self.vehicle_attack_sounds(p.aabb(), sweep, magic.then_some(p.id as i32));
+        self.set_player_hurt_target(None);
         self.reset_attack_strength();
         self.swing_arm();
     }
@@ -284,10 +284,8 @@ impl Game<'_> {
             [lo.x + r, lo.y + r, lo.z + r],
             [hi.x - r, hi.y - r, hi.z - r],
         );
-        let d2: f64 = (0..3)
-            .map(|a| (eye[a] - eye[a].clamp(lo[a], hi[a])).powi(2))
-            .sum();
-        let range = self.entity_reach + 3.0;
+        let d2 = horizon_client::lan::guest::eye_to_box_distance_squared(eye, lo, hi);
+        let range = self.entity_interaction_range() + 3.0;
         d2 < range * range
     }
 
@@ -331,19 +329,17 @@ impl Game<'_> {
         turned
     }
 
-    /// The deflection itself: the view as the new movement, the player as
+    /// `ProjectileDeflection.AIM_DEFLECT`: the view as the new movement, the player as
     /// owner. False, and nothing changes, when the projectile refuses.
-    fn turn_projectile(&mut self, i: usize) -> bool {
-        let dir = view_vector(self.yaw, self.pitch);
+    pub(super) fn turn_projectile(&mut self, i: usize) -> bool {
+        let look = horizon_world::view_direction::view_vector(self.pitch, self.yaw);
         let (guest, owner_uuid) = (self.lan_acting, Some(self.acting_player_uuid()));
         self.creatures.projectiles.update(i, |p| {
-            let owner = (Some(Who::Player), owner_uuid, guest);
-            let look = Vec3::new(dir[0], dir[1], dir[2]);
-            if !p.deflect(Turn::Direction(Some(look)), [1.0; 3], owner, true) {
+            // AIM_DEFLECT sets velocity only. The next projectile tick turns
+            // from the old angles, not from an already snapped rotation.
+            if !aim_deflect(p, Some(look), Some(Who::Player), owner_uuid, guest) {
                 return false;
             }
-            p.yaw = dir[0].atan2(dir[2]).to_degrees() as f32;
-            p.pitch = dir[1].atan2(dir[0].hypot(dir[2])).to_degrees() as f32;
             // Not into the one who turned it on its way out.
             p.left_owner = false;
             true
@@ -399,7 +395,10 @@ mod tests {
         );
         let mut stuck_arrow = arrow.clone();
         stuck_arrow.stuck = true;
-        assert!(!redirectable_in(&stuck_arrow, &packed), "stuck is no target");
+        assert!(
+            !redirectable_in(&stuck_arrow, &packed),
+            "stuck is no target"
+        );
 
         // A spectral arrow is its own entity type, not an arrow's: the tag
         // is asked by entity type, so each answers independently.
@@ -426,8 +425,9 @@ mod tests {
             "nor the other way round"
         );
 
-        // A shulker bullet takes a blow whatever the tag holds, with no pick
-        // radius round its box; a small fireball takes none.
+        // A shulker bullet takes a blow whatever the tag holds, and is
+        // pickable with a pick radius of 1 round its box like the redirectable
+        // projectiles; a small fireball takes none.
         let bullet = Projectile::new(
             ProjectileKind::ShulkerBullet {
                 target: Some(Who::Player),
@@ -442,7 +442,7 @@ mod tests {
         assert!(attackable_in(&bullet, &packed) && !redirectable_in(&bullet, &packed));
         assert!(!attackable_in(&small, &packed));
         let b = pick_box(&bullet);
-        assert_eq!(b.max_position().y, 64.3125);
+        assert_eq!(b.max_position().y, 65.3125);
         // The pick box: a block round the fireball's 1 x 1 box.
         let b = pick_box(&large);
         assert_eq!(b.min_position().x, -1.5);
@@ -460,6 +460,24 @@ mod tests {
         // Past `WindCharge.noDeflectTicks`.
         p.no_deflect_ticks = 0;
         p
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_player_redirect_sets_the_table_velocity_without_snapping_rotation() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let mut p = wind_charge();
+        (p.yaw, p.pitch) = (70.0, -30.0);
+        game.creatures.projectiles.push(p);
+        (game.yaw, game.pitch) = (37.42, -16.72);
+        assert!(game.turn_projectile(0));
+        let p = &game.creatures.projectiles[0];
+        assert_eq!((p.yaw, p.pitch), (70.0, -30.0));
+        assert_eq!(
+            p.velocity,
+            Vec3::new(-0.5819516777992249, 0.28771474957466125, 0.7606263756752014)
+        );
     }
 
     #[test]

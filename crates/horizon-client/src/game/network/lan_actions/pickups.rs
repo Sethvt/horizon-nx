@@ -63,9 +63,9 @@ impl Game<'_> {
             .collect();
         let mut taken = Vec::new();
         for item_id in near.into_iter().rev() {
-            let (_, take_before) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
-            if let Some(before) = take_before {
-                taken.push((item_id, before));
+            let (_, taken_amount) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
+            if let Some(amount) = taken_amount {
+                taken.push((item_id, amount));
             }
         }
         // Entity.take: the clients play the pickup sound themselves
@@ -89,18 +89,21 @@ impl Game<'_> {
         item_id: u32,
     ) -> u32 {
         let listens = mod_api::__private::listened(mod_api::HookId::ItemPickedUp);
-        let (count, take_before) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
-        if let Some(before) = take_before
+        let (count, taken_amount) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
+        if let Some(amount) = taken_amount
             && let Some(host) = self.lan.as_ref()
         {
             host.hub
-                .take_item(item_id as i32, entity_id, before as i32, position);
+                .take_item(item_id as i32, entity_id, amount as i32, position);
         }
         count
     }
 
-    /// One resident item entity pickup for guest `conn`: returns `(count_taken, take_before)`
-    /// where `take_before` is `Some(before)` when the caller should send `TakeItemEntity`.
+    /// One resident item entity pickup for guest `conn`: returns `(count_taken, taken_amount)`
+    /// where `taken_amount` is `Some(amount)` when the caller should send `TakeItemEntity`:
+    /// when the whole stack fit, with the count taken (less than the stack when a mod left
+    /// some). When only part fits, vanilla's `Inventory.add` answers false, so
+    /// `ItemEntity.playerTouch` sends, awards and triggers nothing.
     fn guest_touch_item_inner(
         &mut self,
         conn: u32,
@@ -140,6 +143,7 @@ impl Game<'_> {
         let Some(rest) = self.as_guest_here(conn, |g| g.native_pickup_insert(&stack)) else {
             return (0, None);
         };
+        let partial = rest.is_some();
         // Where the entity is and what it holds once the pickup is told: `None` when a mod
         // removed it.
         let after = match rest {
@@ -199,14 +203,16 @@ impl Game<'_> {
                 picked
             }
         };
-        self.as_guest_here(conn, |g| {
-            // `ItemEntity.playerTouch` awards and tells `orgCount`, the stack
-            // before `Inventory.add`, not the amount that fit.
-            g.award_stat("picked_up", &kind, before as i32);
-            if let Some(thrower) = thrower {
-                g.trigger_thrown_picked_up_by_player(&picked, thrower);
-            }
-        });
+        if !partial {
+            self.as_guest_here(conn, |g| {
+                // `ItemEntity.playerTouch` awards and tells `orgCount`, the stack
+                // before `Inventory.add`.
+                g.award_stat("picked_up", &kind, before as i32);
+                if let Some(thrower) = thrower {
+                    g.trigger_thrown_picked_up_by_player(&picked, thrower);
+                }
+            });
+        }
         if let Some(observation) = observation {
             self.provenance_player_after(
                 observation,
@@ -214,7 +220,7 @@ impl Game<'_> {
                 None,
             );
         }
-        (count, after.is_some().then_some(before))
+        (count, (after.is_some() && !partial).then_some(count))
     }
 
     /// `Player.aiStep` touching arrows in the guest's box grown by (1, 0.5, 1):
@@ -326,14 +332,17 @@ impl Game<'_> {
         if let Some(cooldown) = cooldown {
             self.native_player_exp_cooldown_change(player, &name, cooldown);
         }
-        if unable {
+        if unable || self.staff_vanished(player) {
             return;
         }
         let area = match vehicle.and_then(|v| self.guest_target_box(gi, v as i32)) {
             Some(vehicle) => own.union_bounds(vehicle).inflate(Vec3::new(1.0, 0.0, 1.0)),
             None => own.inflate(Vec3::new(1.0, 0.5, 1.0)),
         };
-        let touching = crate::game::item_entities::touching_orbs(&self.orbs, area);
+        let touching: Vec<usize> = crate::game::item_entities::touching_orbs(&self.orbs, area)
+            .into_iter()
+            .filter(|&i| !self.target_removed(&crate::game::commands::Target::Orb(self.orbs[i].id)))
+            .collect();
         if touching.is_empty() {
             return;
         }
@@ -394,6 +403,9 @@ impl Game<'_> {
             };
             (g.entity_id, g.position, g.uuid, g.name.clone())
         };
+        if self.staff_vanished(player) {
+            return false;
+        }
         let Some(index) = self.orbs.iter().position(|o| o.id == orb_id) else {
             return false;
         };
@@ -409,13 +421,17 @@ impl Game<'_> {
                 game.native_pickup_xp(
                     player,
                     dimension,
-                    orb.id,
+                    orb_id,
                     &mut orb.value,
                     &mut orb.count,
                     &mut canceled,
                 );
             });
-            if called.is_none() || canceled {
+            if called.is_none()
+                || canceled
+                || self.staff_vanished(player)
+                || self.target_removed(&crate::game::commands::Target::Orb(orb_id))
+            {
                 return false;
             }
             let Some(at_idx) = self.orbs.iter().position(|o| o.id == orb_id) else {
@@ -475,6 +491,10 @@ mod pickup_reach_tests;
 #[cfg(test)]
 #[path = "tests/orb_merge_contract_tests.rs"]
 mod orb_merge_contract_tests;
+
+#[cfg(test)]
+#[path = "tests/orb_pickup_recheck_tests.rs"]
+mod orb_pickup_recheck_tests;
 
 #[cfg(test)]
 #[path = "tests/arrow_column_tests.rs"]

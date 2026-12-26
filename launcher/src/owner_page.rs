@@ -45,12 +45,16 @@ impl Launcher {
         let t = self.theme;
         let n = t.night;
         let configured = account::client_id().is_some();
+        let error = match &self.sign_in_state {
+            Some(SignInState::Done(Err(e))) => self.sign_in_error(e),
+            _ => String::new(),
+        };
         let state = match &self.sign_in_state {
             _ if sign_in_preview() => Shown::Idle,
             _ if !configured => Shown::Error(tr(account::NOT_CONFIGURED)),
             Some(SignInState::Starting) => Shown::Starting("Asking Ely.by…"),
             Some(SignInState::Working(phase)) => Shown::Starting(phase.label()),
-            Some(SignInState::Done(Err(e))) => Shown::Error(e),
+            Some(SignInState::Done(Err(_))) => Shown::Error(&error),
             Some(SignInState::Done(Ok(_))) | None => Shown::Idle,
         };
         if crate::glass_ui::on() {
@@ -91,8 +95,6 @@ impl Launcher {
                 .p(px(18.))
                 .rounded(px(theme::night::RADIUS_CONTROL))
                 .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-                .border_1()
-                .border_color(plate::alpha(n.stroke, n.stroke_alpha))
         };
         body = match state {
             Shown::Code(uri, user_code) => {
@@ -207,6 +209,14 @@ impl Launcher {
             }
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                shell::action("owner-restart", shell::Action::Main, &t)
+                    .child(shell::label(tr("Restart now")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restart_for_sign_in(cx);
+                        cx.notify();
+                    })),
+            ),
             _ => Some(
                 microsoft::sign_in_button("owner-sign-in", &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
@@ -241,7 +251,6 @@ impl Launcher {
             theme::night::PIXEL_CORNER,
             2,
             Some(plate::alpha(n.card, 0.98)),
-            Some((plate::alpha(n.stroke, 2. * n.stroke_alpha), 1.)),
         )
         .flex()
         .flex_col()
@@ -448,6 +457,21 @@ impl Launcher {
             }
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                ui::button(
+                    "owner-restart".into(),
+                    tr("Restart now").into(),
+                    Kind::Primary,
+                    &t,
+                )
+                .h(px(44.))
+                .px(px(24.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.restart_for_sign_in(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ),
             _ => Some(
                 keyboard(
                     div()

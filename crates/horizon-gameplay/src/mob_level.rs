@@ -1,5 +1,6 @@
 //! What mob code calls on `ServerLevel` and `Level`: the level's data as one
 //! borrow ([`MobParts`]) and its services, which the game implements once.
+use crate::item_areas::ItemAreas;
 use horizon_client::{
     blocks::BlockFacts,
     entities::ItemEntity,
@@ -27,6 +28,11 @@ pub struct MobParts<'a> {
     pub stations: &'a StationData,
     pub facts: &'a BlockFacts,
     pub world: &'a mut World,
+    /// The level's retained dropped-item cells, between ticks: the item
+    /// passes ([`crate::mob_looting`], [`crate::villagers`], [`crate::foxes`])
+    /// rebuild them (after [`ItemAreas::invalidate`]) instead of allocating a
+    /// fresh grid per pass.
+    pub item_areas: &'a mut ItemAreas,
 }
 
 /// The services `Mob` code calls on its level beyond its data.
@@ -73,6 +79,9 @@ pub trait MobLevel {
         pickup_delay: u32,
         thrower: Option<[i32; 4]>,
     ) -> Option<u32>;
+    /// A stack split off an existing stack: give the copy its own provenance
+    /// identity when this level tracks one (a no-op without a provenance host).
+    fn rekey_copied_stack(&mut self, _stack: &mut ItemStack) {}
     /// The dropped item entity `id`, if it is still in the level.
     fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity>;
     /// `Entity.getUUID` of a mob, made up for a new one.

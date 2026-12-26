@@ -9,7 +9,9 @@ use crate::items::{ItemStack, Items};
 pub use holder_sets::HolderSetBinding;
 use horizon_client_core::{lang, text::Text};
 use horizon_core::nbt::Tag;
-use horizon_core::random::{LegacyRandom, RandomSource};
+use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
+use horizon_world::enchantment_ids;
+pub use horizon_world::loot::apply_value_effect;
 use horizon_world::tag_layers::TagLayers;
 use serde_json::Value;
 use std::{
@@ -93,7 +95,7 @@ impl DamageValueEffect {
         custom: &mut impl FnMut(usize, &horizon_core::nbt::Tag, u32, f32) -> f32,
     ) -> f32 {
         match self {
-            Self::Builtin(effect) => apply_value_effect(effect, level, random, value),
+            Self::Builtin(effect) => apply_value_effect(effect, level as i32, random, value),
             Self::AllOf(nodes) => nodes.iter().fold(value, |value, node| {
                 node.apply(level, random, value, custom)
             }),
@@ -158,6 +160,8 @@ pub struct Enchantment {
     pub description: String,
     /// `description`'s translation key (`enchantment.minecraft.<name>`).
     pub description_key: String,
+    /// The parsed `description` component (`Enchantment.description`) as the definition wrote it.
+    pub description_text: Text,
     pub max_level: u32,
     /// `EnchantmentDefinition.min_level` (1 when the file leaves it out).
     pub min_level: u32,
@@ -262,9 +266,9 @@ pub struct Enchantments {
     pub damage_tags: HashMap<String, HashSet<String>>,
     pub props: HashMap<Arc<str>, ItemProps>,
     lang: HashMap<String, String>,
-    /// The mods' `isPrimaryItemFor` answers resolved for this snapshot
-    /// (`ItemPart::is_primary_item_for`).
-    primary_answers: crate::primary_items::PrimaryAnswerTable,
+    /// The mods' `supportsEnchantment` and `isPrimaryItemFor` answers resolved for this snapshot.
+    pub(crate) support_answers: crate::primary_items::EnchantmentAnswerTable,
+    pub(crate) primary_answers: crate::primary_items::PrimaryAnswerTable,
     /// `EnchantmentProvider`s by id: vanilla's code registrations, replaced
     /// file by file by the loaded `enchantment_provider` data.
     pub providers: HashMap<String, EnchantmentProvider>,
@@ -280,6 +284,7 @@ impl Default for Enchantments {
             damage_tags: HashMap::new(),
             props: HashMap::new(),
             lang: HashMap::new(),
+            support_answers: Default::default(),
             primary_answers: Default::default(),
             providers: vanilla_providers(),
         }
@@ -393,6 +398,14 @@ fn parse_provider(v: &Value, tags: &HashMap<String, Vec<Arc<str>>>) -> Option<En
     }
 }
 
+fn description_component(id: &str, description: &Value) -> Text {
+    if description.is_null() {
+        Text::literal(id.trim_start_matches("minecraft:").replace('_', " "))
+    } else {
+        horizon_client_core::scoreboard::comp_text(description)
+    }
+}
+
 /// One registry entry from its definition (`Enchantment.DIRECT_CODEC`).
 fn parse_entry(
     id: &str,
@@ -409,7 +422,8 @@ fn parse_entry(
         )
         .into());
     }
-    let native_post_attack = v["effects"]["minecraft:post_attack"]
+    let effects = enchantment_ids::effects(&v["effects"]);
+    let native_post_attack = effects["minecraft:post_attack"]
         .as_array()
         .into_iter()
         .flatten()
@@ -432,30 +446,35 @@ fn parse_entry(
             .collect(),
     };
     let key = v["description"]["translate"].as_str().unwrap_or("");
+    let description_text = description_component(id, &v["description"]);
+    let description = lang.get(key).cloned().unwrap_or_else(|| {
+        // A data pack's entry may name itself with a literal component
+        // rather than a translation key.
+        if key.is_empty() && !v["description"].is_null() {
+            description_text.plain()
+        } else {
+            id.trim_start_matches("minecraft:").replace('_', " ")
+        }
+    });
     Ok(Enchantment {
         native_post_attack,
         id: Arc::from(id),
-        description: lang.get(key).cloned().unwrap_or_else(|| {
-            // A data pack's entry may name itself with a literal component
-            // rather than a translation key.
-            if key.is_empty() && !v["description"].is_null() {
-                horizon_client_core::scoreboard::comp_text(&v["description"]).plain()
-            } else {
-                id.trim_start_matches("minecraft:").replace('_', " ")
-            }
-        }),
+        description,
         description_key: key.to_owned(),
+        description_text,
         max_level: v["max_level"].as_u64().unwrap_or(1) as u32,
         min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
         weight: v["weight"].as_u64().unwrap_or(1) as u32,
         anvil_cost: v["anvil_cost"].as_u64().unwrap_or(0) as u32,
         min_cost: Cost::parse(&v["min_cost"]),
         max_cost: Cost::parse(&v["max_cost"]),
-        supported: string_list(&v["supported_items"]),
-        primary: v.get("primary_items").map(string_list),
+        supported: crate::primary_items::holder_spec_list(&v["supported_items"]),
+        primary: v
+            .get("primary_items")
+            .map(crate::primary_items::holder_spec_list),
         exclusive: exclusive.into_iter().collect(),
         slots: string_list(&v["slots"]),
-        effects: v["effects"].clone(),
+        effects,
     })
 }
 
@@ -489,30 +508,12 @@ impl Enchantments {
         defaults: &horizon_world::item_defaults::ItemDefaults,
     ) -> crate::Result<Self> {
         let data = root.join("data/minecraft");
-        let mut raw_tags = read_tag_dir(&data, "enchantment", overlay);
         let namespaces = other_namespaces(root);
-        // Mods' own enchantment tags (`data/<ns>/tags/enchantment/`): an
-        // `exclusive_set` or a tag of the mod's enchantments.
-        for ns in &namespaces {
-            let dir = root.join("data").join(ns);
-            for (id, values) in read_tag_dir_in(&dir, ns, "enchantment", overlay) {
-                raw_tags.insert(id, values);
-            }
-        }
-        for (id, files) in overlay.tag_kind("enchantment") {
-            for bytes in files {
-                let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                    continue;
-                };
-                raw_tags.entry(id.clone()).or_default().push(&v);
-            }
-        }
-        // The enchantments are a data-driven registry: only the `#tag`
-        // references are checked, not the elements.
-        let tags: HashMap<String, Vec<Arc<str>>> = TagLayers::resolve_all(raw_tags, |_| true)
-            .into_iter()
-            .map(|(id, members)| (id, members.into_iter().map(Arc::from).collect()))
-            .collect();
+        let tags: HashMap<String, Vec<Arc<str>>> =
+            crate::items::load_tag_lists(root, "enchantment", overlay)?
+                .into_iter()
+                .map(|(id, members)| (id, members.into_iter().map(Arc::from).collect()))
+                .collect();
         let unordered = |raw| {
             TagLayers::resolve_all(raw, |_| true)
                 .into_iter()
@@ -546,11 +547,15 @@ impl Enchantments {
                 binding.bind(id, value)?;
             }
         }
-        let lang: HashMap<String, String> =
-            horizon_core::prepared_files::read(&root.join("assets/minecraft/lang/en_us.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-                .unwrap_or_default()
+        let read_lang = |path: &Path| {
+            let mut map = HashMap::new();
+            if let Ok(b) = horizon_core::prepared_files::read(path) {
+                horizon_client_core::lang::read_lang_file(&b, &mut map);
+            }
+            map
+        };
+        let mut lang: HashMap<String, String> =
+            read_lang(&root.join("assets/minecraft/lang/en_us.json"))
                 .into_iter()
                 .filter(|(k, _)| {
                     k.starts_with("enchantment.")
@@ -574,18 +579,8 @@ impl Enchantments {
                         || k.starts_with("recipe.toast.")
                 })
                 .collect();
-        // Mods' English names for their enchantments (`assets/<ns>/lang/`),
-        // under vanilla's, which win a clash.
-        let mut lang = lang;
         for ns in &namespaces {
-            let path = root.join("assets").join(ns).join("lang/en_us.json");
-            let Some(map) = horizon_core::prepared_files::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-            else {
-                continue;
-            };
-            for (k, v) in map {
+            for (k, v) in read_lang(&root.join("assets").join(ns).join("lang/en_us.json")) {
                 if k.starts_with("enchantment.") {
                     lang.entry(k).or_insert(v);
                 }
@@ -596,7 +591,7 @@ impl Enchantments {
             .iter()
             .filter_map(|(id, v)| {
                 match resolve_damage_effects(
-                    &v["effects"],
+                    &enchantment_ids::effects(&v["effects"]),
                     DAMAGE_EFFECT_IDS.get().map_or(&[], Vec::as_slice),
                 ) {
                     Ok(Some(nodes)) => {
@@ -652,33 +647,53 @@ impl Enchantments {
             damage_tags,
             props,
             lang,
+            support_answers: Default::default(),
             primary_answers: Default::default(),
             providers,
         })
     }
-    /// The `isPrimaryItemFor` answers the server resolved for this snapshot when its parts
-    /// installed ([`crate::primary_items`]); selection reads them.
-    pub fn primary_answers(&self) -> &crate::primary_items::PrimaryAnswerTable {
-        &self.primary_answers
-    }
     pub fn get(&self, id: &str) -> Option<&Enchantment> {
         self.index.get(id).map(|&i| &self.list[i])
     }
-    /// The table a client plays a server with: this one and the server's
-    /// entries it lacks (a data pack's), from the definitions the registry
-    /// sync sent; `None` when there are none. The names then come from the
-    /// entries' own `description`, as `Enchantment.getFullname` reads it.
+    /// Apply the definitions sent by registry sync, including data pack
+    /// overrides of known ids. Entries sent by name alone are omitted by
+    /// the caller and keep their local definitions. With no data, return
+    /// `None` so the client can keep using the local table.
     pub fn with_entries<'a>(
         &self,
         entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
     ) -> crate::Result<Option<Self>> {
-        let mut table = None::<Self>;
+        self.with_entries_and_tags(entries, None)
+    }
+    /// Apply synced definitions against the server's enchantment tags from the
+    /// same snapshot (`None` keeps this table's tags). Overrides of known ids
+    /// that cannot be parsed keep their local definitions instead of aborting
+    /// the registry sync; unknown invalid ids still return an error.
+    pub fn with_entries_and_tags<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
+        tags: Option<HashMap<String, Vec<Arc<str>>>>,
+    ) -> crate::Result<Option<Self>> {
+        let mut table = tags
+            .filter(|server_tags| server_tags != &self.tags)
+            .map(|server_tags| {
+                let mut t = self.clone();
+                t.tags = server_tags;
+                t
+            });
         for (id, v) in entries {
-            if self.index.contains_key(id) {
-                continue;
-            }
+            let known = self.index.contains_key(id);
+            let active_tags = table.as_ref().map_or(&self.tags, |t| &t.tags);
+            let e = match parse_entry(id, v, active_tags, &self.lang) {
+                Ok(e) => e,
+                Err(error) if known => {
+                    eprintln!("synced enchantment {id}: {error}; keeping local definition");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let nodes = match resolve_damage_effects(
-                &v["effects"],
+                &e.effects,
                 DAMAGE_EFFECT_IDS.get().map_or(&[], Vec::as_slice),
             ) {
                 Ok(nodes) => nodes,
@@ -688,12 +703,17 @@ impl Enchantments {
                 }
             };
             let t = table.get_or_insert_with(|| self.clone());
-            let e = parse_entry(id, v, &t.tags, &t.lang)?;
             if let Some(nodes) = nodes {
                 t.custom_damage.insert(e.id.clone(), nodes);
+            } else {
+                t.custom_damage.remove(id);
             }
-            t.index.insert(e.id.clone(), t.list.len());
-            t.list.push(e);
+            if let Some(&index) = t.index.get(id) {
+                t.list[index] = e;
+            } else {
+                t.index.insert(e.id.clone(), t.list.len());
+                t.list.push(e);
+            }
         }
         Ok(table)
     }
@@ -743,6 +763,14 @@ impl Enchantments {
     pub fn in_tag(&self, name: &str, id: &str) -> bool {
         self.tag(name).iter().any(|e| &**e == id)
     }
+    /// `EnchantmentHelper.hasTag`: whether any enchantment on the stack is
+    /// in the (data-driven) tag.
+    pub fn has_tag(&self, stack: &ItemStack, name: &str) -> bool {
+        stack
+            .all_enchantments()
+            .iter()
+            .any(|(e, _)| self.in_tag(name, e))
+    }
     pub fn is_curse(&self, id: &str) -> bool {
         self.in_tag("minecraft:curse", id)
     }
@@ -778,18 +806,6 @@ impl Enchantments {
         specs.iter().any(|spec| {
             crate::properties::item_matches(spec, item, |tag| items.item_in_tag(tag, item))
         })
-    }
-    /// `Enchantment.canEnchant` / `isSupportedItem`.
-    pub fn can_enchant(&self, items: &Items, id: &str, item: &str) -> bool {
-        self.get(id)
-            .is_some_and(|e| Self::item_in(items, &e.supported, item))
-    }
-    /// `Enchantment.isPrimaryItem`.
-    pub fn is_primary(&self, items: &Items, e: &Enchantment, item: &str) -> bool {
-        Self::item_in(items, &e.supported, item)
-            && e.primary
-                .as_ref()
-                .is_none_or(|p| Self::item_in(items, p, item))
     }
     /// `Enchantment.areCompatible`.
     pub fn compatible(&self, a: &str, b: &str) -> bool {
@@ -952,10 +968,10 @@ impl Enchantments {
             _ => selected.max(bookcases * 2),
         }
     }
-    /// `EnchantmentHelper.getAvailableEnchantmentResults`. A non-book is offered an
-    /// enchantment that is primary for it: vanilla's `isPrimaryItem`, or the answer a part
-    /// gave when this snapshot's parts installed (`ItemPart::is_primary_item_for`,
-    /// [`Self::primary_answers`]).
+    /// `EnchantmentHelper.getAvailableEnchantmentResults`. A plain book defaults to eligible
+    /// and a non-book defaults to `is_primary` (support checked before `primary_items`), both
+    /// overridden by any `ItemPart::is_primary_item_for` answer stored on this snapshot
+    /// ([`Self::primary_answers`]).
     pub fn available_results(
         &self,
         items: &Items,
@@ -967,11 +983,10 @@ impl Enchantments {
         let mut out = Vec::new();
         for id in pool {
             let Some(e) = self.get(id) else { continue };
-            if !(book
-                || self
-                    .primary_answers
-                    .answer(item, &e.id)
-                    .unwrap_or_else(|| self.is_primary(items, e, item)))
+            if !self
+                .primary_answers
+                .answer(item, &e.id)
+                .unwrap_or_else(|| book || self.is_primary(items, e, item))
             {
                 continue;
             }
@@ -984,32 +999,34 @@ impl Enchantments {
         }
         out
     }
+    /// `WeightedRandom.getRandomItem`: the long total is checked before any
+    /// draw -- over `i32::MAX` `getTotalWeight` throws, and a negative total
+    /// throws in `getRandomItem`. Horizon has no exception to propagate on
+    /// this surface, so those cases return `Err(InvalidBound)` with zero
+    /// draws consumed and the caller aborts the selection.
     fn weighted<R: RandomSource>(
         &self,
         random: &mut R,
         list: &[(Arc<str>, u32)],
-    ) -> Option<(Arc<str>, u32)> {
+    ) -> Result<Option<(Arc<str>, u32)>, InvalidBound> {
         let total: i64 = list
             .iter()
             .map(|(id, _)| self.get(id).map_or(0, |e| i64::from(e.weight)))
             .sum();
-        if total <= 0 {
-            return None;
+        if total < 0 || total > i64::from(i32::MAX) {
+            return Err(InvalidBound);
         }
-        // Preserve vanilla's int draw. Oversized pack totals use one unsigned
-        // long modulo the total, a bounded, slightly biased fallback.
-        let mut index = if total <= i64::from(i32::MAX) {
-            i64::from(next_int(random, total as i32))
-        } else {
-            ((random.next_long() as u64) % total as u64) as i64
-        };
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut index = i64::from(random.next_int_bound(total as i32)?);
         for (id, l) in list {
             index -= self.get(id).map_or(0, |e| i64::from(e.weight));
             if index < 0 {
-                return Some((id.clone(), *l));
+                return Ok(Some((id.clone(), *l)));
             }
         }
-        None
+        Ok(None)
     }
     /// `EnchantmentHelper.enchantItemFromProvider`: the provider named `id`
     /// enchants `stack`, as the picks its `upgrade`s leave. A missing
@@ -1082,6 +1099,26 @@ impl Enchantments {
             self.enchantable_of(stack),
         )
     }
+    /// [`Self::select`] keeping the vanilla `WeightedRandom` throw: `Err`
+    /// with zero draws consumed by the throwing pick, for loot modifier
+    /// chains that abort the roll on it (see items `modifiers`).
+    pub fn select_aborting<R: RandomSource>(
+        &self,
+        items: &Items,
+        random: &mut R,
+        stack: &ItemStack,
+        cost: i32,
+        pool: &[Arc<str>],
+    ) -> Result<Levels, InvalidBound> {
+        self.select_with_value_aborting(
+            items,
+            random,
+            &stack.item,
+            cost,
+            pool,
+            self.enchantable_of(stack),
+        )
+    }
     /// Select with the enchantability of the stack after its component patch.
     pub fn select_with_value<R: RandomSource>(
         &self,
@@ -1092,12 +1129,25 @@ impl Enchantments {
         pool: &[Arc<str>],
         value: u32,
     ) -> Levels {
+        self.select_with_value_aborting(items, random, item, cost, pool, value)
+            .unwrap_or_default()
+    }
+    /// [`Self::select_with_value`] keeping the `WeightedRandom` throw.
+    pub fn select_with_value_aborting<R: RandomSource>(
+        &self,
+        items: &Items,
+        random: &mut R,
+        item: &str,
+        cost: i32,
+        pool: &[Arc<str>],
+        value: u32,
+    ) -> Result<Levels, InvalidBound> {
         let mut results = Vec::new();
         let Ok(value) = i32::try_from(value) else {
-            return results;
+            return Ok(results);
         };
         if value == 0 {
-            return results;
+            return Ok(results);
         }
         let bound = value / 4 + 1;
         let mut cost = cost
@@ -1108,7 +1158,9 @@ impl Enchantments {
         cost = ((cost as f32 + cost as f32 * span).round() as i32).max(1);
         let mut available = self.available_results(items, cost, item, pool);
         if !available.is_empty() {
-            if let Some(first) = self.weighted(random, &available) {
+            // A `WeightedRandom` throw propagates: the picks made so far
+            // are discarded and no further draws happen.
+            if let Some(first) = self.weighted(random, &available)? {
                 results.push(first);
             }
             while next_int(random, 50) <= cost {
@@ -1119,13 +1171,13 @@ impl Enchantments {
                 if available.is_empty() {
                     break;
                 }
-                if let Some(next) = self.weighted(random, &available) {
+                if let Some(next) = self.weighted(random, &available)? {
                     results.push(next);
                 }
                 cost /= 2;
             }
         }
-        results
+        Ok(results)
     }
 
     // ---- Effect components ----
@@ -1159,6 +1211,28 @@ impl Enchantments {
         self.apply_filtered_value(&e.effects[component], level, ctx, (random, None), value)
     }
 
+    /// [`Self::modify_value`] with nobody to ask about: an effect whose requirements read a
+    /// victim, an attacker, a damage source or a place is left out, also under an `inverted`,
+    /// which would pass for the missing one.
+    pub fn modify_value_without_target(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        random: &mut LegacyRandom,
+        mut value: f32,
+    ) -> f32 {
+        for (id, level) in stack.all_enchantments().iter() {
+            let Some(effects) = self.get(id).and_then(|e| e.effects[component].as_array()) else {
+                continue;
+            };
+            let alone = effects.iter().filter(|e| !asks_context(&e["requirements"]));
+            let alone = Value::Array(alone.cloned().collect());
+            let ctx = EffectContext::default();
+            value = self.apply_filtered_value(&alone, *level, &ctx, (random, None), value);
+        }
+        value
+    }
+
     /// `Enchantment.modifyEntityFilteredValue`: requirements use the loot
     /// context's level random and the value effect uses the entity's random.
     pub fn modify_entity_value(
@@ -1171,17 +1245,37 @@ impl Enchantments {
         mut value: f32,
     ) -> f32 {
         for (id, level) in stack.all_enchantments().iter() {
-            if let Some(e) = self.get(id) {
-                value = self.apply_filtered_value(
-                    &e.effects[component],
-                    *level,
-                    ctx,
-                    (entity_random, Some(level_random)),
-                    value,
-                );
-            }
+            value = self.modify_entity_value_with(
+                id,
+                *level,
+                component,
+                ctx,
+                level_random,
+                entity_random,
+                value,
+            );
         }
         value
+    }
+    /// [`Self::modify_entity_value`] of one enchantment at `level`.
+    pub fn modify_entity_value_with(
+        &self,
+        id: &str,
+        level: u32,
+        component: &str,
+        ctx: &EffectContext<'_>,
+        level_random: &mut horizon_core::random::LevelRandom,
+        entity_random: &mut horizon_core::random::EntityRandom,
+        value: f32,
+    ) -> f32 {
+        let Some(e) = self.get(id) else { return value };
+        self.apply_filtered_value(
+            &e.effects[component],
+            level,
+            ctx,
+            (entity_random, Some(level_random)),
+            value,
+        )
     }
 
     fn apply_filtered_value(
@@ -1207,7 +1301,7 @@ impl Enchantments {
             {
                 continue;
             }
-            value = apply_value_effect(&effect["effect"], level, random, value);
+            value = apply_value_effect(&effect["effect"], level as i32, random, value);
         }
         value
     }
@@ -1222,10 +1316,28 @@ impl Enchantments {
     ) -> f32 {
         for (id, level) in stack.all_enchantments().iter() {
             if let Some(effect) = self.get(id).and_then(|e| e.effects.get(component)) {
-                value = apply_value_effect(effect, *level, random, value);
+                value = apply_value_effect(effect, *level as i32, random, value);
             }
         }
         value
+    }
+
+    /// Bounds of [`Self::modify_unfiltered_value`] over every random draw of the
+    /// component's effects: equal for deterministic effects, and widened where a
+    /// `remove_binomial` can change the value. Reads no random stream.
+    pub fn modify_unfiltered_value_bounds(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        value: f32,
+    ) -> (f32, f32) {
+        let (mut lo, mut hi) = (value, value);
+        for (id, level) in stack.all_enchantments().iter() {
+            if let Some(effect) = self.get(id).and_then(|e| e.effects.get(component)) {
+                (lo, hi) = value_effect_bounds(effect, *level, (lo, hi));
+            }
+        }
+        (lo, hi)
     }
 
     /// `EnchantmentHelper.pickHighestLevel`: choose the highest-level
@@ -1245,6 +1357,38 @@ impl Enchantments {
         }
         let (list, level) = highest?;
         list.get((level as usize).min(list.len()).checked_sub(1)?)
+    }
+
+    /// `EnchantmentHelper.processAmmoUse`: run the weapon's `ammo_use`
+    /// effects over `amount` (the ammo item handed to their requirements as
+    /// the tool, as `Enchantment.modifyAmmoCount` does) and read the result
+    /// back as an `int` — `MutableFloat.intValue()`, truncating toward zero.
+    /// Infinity's `set 0.0` with its plain-arrow requirement is the vanilla
+    /// case; a data pack's fraction below 1 uses no arrow, one above the
+    /// stack's count draws none.
+    pub fn process_ammo_use(
+        &self,
+        weapon: &ItemStack,
+        ammo: &ItemStack,
+        items: &Items,
+        random: &mut LegacyRandom,
+        amount: i32,
+    ) -> i32 {
+        if !self.has_component(weapon, "minecraft:ammo_use") {
+            return amount;
+        }
+        let ctx = EffectContext {
+            tool: Some(ammo),
+            items: Some(items),
+            ..Default::default()
+        };
+        self.modify_value(
+            Some(weapon),
+            "minecraft:ammo_use",
+            &ctx,
+            random,
+            amount as f32,
+        ) as i32
     }
 
     /// Evaluate damage with a gameplay-owned callback for resolved custom nodes.
@@ -1292,6 +1436,11 @@ impl Enchantments {
     /// Whether loaded content contains any custom damage nodes.
     pub fn has_custom_damage_effects(&self) -> bool {
         !self.custom_damage.is_empty()
+    }
+    /// Whether any loaded enchantment declares a mod-owned `minecraft:post_attack`
+    /// effect payload (for `Hooks::enchant_effect`).
+    pub fn has_native_post_attack(&self) -> bool {
+        self.list.iter().any(|e| !e.native_post_attack.is_empty())
     }
     /// `EnchantmentHelper.has`: whether `stack` has any enchantment providing
     /// `component`. It reads the stack's own component.
@@ -1351,6 +1500,37 @@ impl Enchantments {
         }
         rows
     }
+    /// `EnchantmentHelper.forEachModifier(ItemStack, EquipmentSlot, ...)`: the
+    /// `minecraft:attributes` effects of `stack`'s enchantments that apply in a slot, each
+    /// once (`Enchantment.matchingSlot`). `covers` answers whether a slot group holds the
+    /// slot; a row takes the first group of its enchantment that does.
+    pub fn modifier_rows_in_slot(
+        &self,
+        stack: &ItemStack,
+        covers: impl Fn(&str) -> bool,
+    ) -> Vec<crate::item_data::ModifierRow> {
+        let mut rows = Vec::new();
+        for (id, level) in stack.all_enchantments().iter() {
+            let Some(e) = self.get(id) else { continue };
+            let Some(slot) = e.slots.iter().find(|slot| covers(slot)) else {
+                continue;
+            };
+            for a in e.effects["minecraft:attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                rows.push(crate::item_data::ModifierRow::new(
+                    a["attribute"].as_str().unwrap_or(""),
+                    a["id"].as_str().unwrap_or(""),
+                    f64::from(level_value(&a["amount"], *level)),
+                    a["operation"].as_str().unwrap_or("add_value"),
+                    slot,
+                ));
+            }
+        }
+        rows
+    }
     /// Sum of `add_value` amounts of one attribute from enchantments on `stack`.
     pub fn attribute_add(&self, stack: Option<&ItemStack>, attribute: &str) -> f64 {
         stack.map_or(0.0, |s| {
@@ -1401,25 +1581,32 @@ impl Enchantments {
                 .into_iter()
                 .flatten()
                 .any(|t| self.condition(t, level, ctx, random)),
-            "minecraft:match_tool" => {
-                let Some(tool) = ctx.tool else { return false };
-                let items = &c["predicate"]["items"];
-                if items.is_null() {
-                    return true;
-                }
-                string_list(items)
-                    .iter()
-                    .any(|s| match s.strip_prefix('#') {
-                        Some(tag) => ctx.items.is_some_and(|i| {
-                            i.item_tags.get(tag).is_some_and(|t| t.contains(tool))
-                        }),
-                        None => s == tool,
-                    })
-            }
+            "minecraft:match_tool" => ctx
+                .tool
+                .zip(ctx.items)
+                .is_some_and(|(tool, items)| items.item_matches(&c["predicate"], tool)),
             "minecraft:damage_source_properties" => {
                 let p = &c["predicate"];
                 if let Some(direct) = p["is_direct"].as_bool()
                     && direct != ctx.is_direct
+                {
+                    return false;
+                }
+                if let Some(direct_pred) = p.get("direct_entity").filter(|v| !v.is_null())
+                    && !self.entity_predicate_matches(
+                        direct_pred,
+                        ctx.direct_attacker,
+                        ctx.direct_motion,
+                    )
+                {
+                    return false;
+                }
+                if let Some(source_pred) = p.get("source_entity").filter(|v| !v.is_null())
+                    && !self.entity_predicate_matches(
+                        source_pred,
+                        ctx.attacker,
+                        ctx.attacker_motion,
+                    )
                 {
                     return false;
                 }
@@ -1432,20 +1619,13 @@ impl Enchantments {
                 })
             }
             "minecraft:entity_properties" => {
-                let entity = match c["entity"].as_str().unwrap_or("this") {
-                    "this" => ctx.this,
-                    "attacker" => ctx.attacker,
-                    "direct_attacker" => ctx.direct_attacker,
-                    _ => None,
+                let (entity, motion) = match c["entity"].as_str().unwrap_or("this") {
+                    "this" => (ctx.this, ctx.this_motion),
+                    "attacker" => (ctx.attacker, ctx.attacker_motion),
+                    "direct_attacker" => (ctx.direct_attacker, ctx.direct_motion),
+                    _ => (None, None),
                 };
-                let spec = &c["predicate"]["minecraft:entity_type"];
-                let spec = if spec.is_null() {
-                    &c["predicate"]["type"]
-                } else {
-                    spec
-                };
-                (spec.is_null() && entity.is_some() || self.entity_matches(spec, entity))
-                    && movement_matches(&c["predicate"], role_state(c, ctx))
+                self.entity_predicate_matches(&c["predicate"], entity, motion)
             }
             "minecraft:random_chance" => {
                 let chance = match &c["chance"] {
@@ -1481,8 +1661,26 @@ impl Enchantments {
                     location_holder_set(items, registry, value)
                 })
             }
+            // `EnchantmentActiveCheck.test`: absent (every context but
+            // `Enchantment.locationContext`, whose per-effect flag this
+            // evaluator does not carry) is false whatever `active` asks.
+            "minecraft:enchantment_active_check" => false,
             _ => false,
         }
+    }
+}
+
+/// Whether an effect's `requirements` need more than the enchantment's level and a random draw.
+fn asks_context(c: &Value) -> bool {
+    match c["type"].as_str().or(c["condition"].as_str()) {
+        Some("minecraft:random_chance") => false,
+        Some("minecraft:inverted") => asks_context(&c["term"]),
+        Some("minecraft:all_of" | "minecraft:any_of") => c["terms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(asks_context),
+        _ => !c.is_null(),
     }
 }
 
@@ -1517,8 +1715,9 @@ fn location_holder_set(items: Option<&Items>, registry: &str, value: &Value) -> 
 #[derive(Clone, Copy, Default)]
 pub struct EffectContext<'a> {
     pub items: Option<&'a Items>,
-    /// The tool for `match_tool` (the enchanted item, or the ammo for ammo_use).
-    pub tool: Option<&'a str>,
+    /// The tool for `match_tool`, which also needs `items`: the enchanted
+    /// item, or the ammo for `ammo_use` and `projectile_piercing`.
+    pub tool: Option<&'a ItemStack>,
     /// Damage type id (e.g. `minecraft:fall`).
     pub damage_type: Option<&'a str>,
     pub is_direct: bool,
@@ -1526,6 +1725,12 @@ pub struct EffectContext<'a> {
     pub this: Option<&'a str>,
     pub attacker: Option<&'a str>,
     pub direct_attacker: Option<&'a str>,
+    /// The victim/user's fall distance and whether it flies (elytra or
+    /// abilities), for `movement` and `flags` predicates on `this`.
+    pub this_motion: Option<(f64, bool)>,
+    /// The attacker's fall distance and whether it flies (elytra or
+    /// abilities), for `movement` and `flags` predicates on `attacker`.
+    pub attacker_motion: Option<(f64, bool)>,
     /// The direct attacker's fall distance and whether it flies (elytra or
     /// abilities), for `movement` and `flags` predicates.
     pub direct_motion: Option<(f64, bool)>,
@@ -1545,11 +1750,23 @@ pub struct EffectContext<'a> {
     /// [`Enchantments::condition`] stands.
     pub enchantment_level: u32,
 }
-/// The fall distance and flying flag known for an `entity_properties` role.
-fn role_state(c: &Value, ctx: &EffectContext<'_>) -> Option<(f64, bool)> {
-    match c["entity"].as_str().unwrap_or("this") {
-        "direct_attacker" => ctx.direct_motion,
-        _ => None,
+impl Enchantments {
+    /// `EntityPredicate` match for `entity_properties` and `damage_source_properties`
+    /// (`direct_entity`, `source_entity`): entity type (when specified) and movement/flying.
+    fn entity_predicate_matches(
+        &self,
+        predicate: &Value,
+        entity: Option<&str>,
+        motion: Option<(f64, bool)>,
+    ) -> bool {
+        let spec = &predicate["minecraft:entity_type"];
+        let spec = if spec.is_null() {
+            &predicate["type"]
+        } else {
+            spec
+        };
+        (spec.is_null() && entity.is_some() || self.entity_matches(spec, entity))
+            && movement_matches(predicate, motion)
     }
 }
 /// `EntityPredicate`'s `minecraft:movement` fall distance and
@@ -1579,95 +1796,104 @@ fn next_int<R: RandomSource>(random: &mut R, bound: i32) -> i32 {
 }
 /// `LevelBasedValue.calculate`.
 pub fn level_value(v: &Value, level: u32) -> f32 {
-    let l = level as f32;
-    match v {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
-        Value::Object(o) => {
-            let f = |k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            match o.get("type").and_then(Value::as_str).unwrap_or("") {
-                "minecraft:linear" => f("base") + f("per_level_above_first") * (l - 1.0),
-                "minecraft:levels_squared" => l * l + f("added"),
-                "minecraft:clamped" => {
-                    let value = level_value(&o["value"], level);
-                    let (min, max) = (f("min"), f("max"));
-                    // Mth.clamp compares the lower bound first and uses Math.min.
-                    // Unlike f32::clamp it cannot panic when decoding missed bad bounds.
-                    if value < min {
-                        min
-                    } else if value.is_nan() || value.total_cmp(&max).is_le() {
-                        value
-                    } else {
-                        max
-                    }
-                }
-                "minecraft:fraction" => {
-                    let d = level_value(&o["denominator"], level);
-                    if d == 0.0 {
-                        0.0
-                    } else {
-                        level_value(&o["numerator"], level) / d
-                    }
-                }
-                "minecraft:exponent" => {
-                    level_value(&o["base"], level).powf(level_value(&o["power"], level))
-                }
-                "minecraft:lookup" => {
-                    let values = o.get("values").and_then(Value::as_array);
-                    match values.and_then(|a| a.get(level as usize - 1)) {
-                        Some(v) => v.as_f64().unwrap_or(0.0) as f32,
-                        None => level_value(&o["fallback"], level),
-                    }
-                }
-                _ => f("value"),
-            }
-        }
-        _ => 0.0,
-    }
+    horizon_world::loot::level_value(v, level as i32)
 }
-/// `EnchantmentValueEffect.process`.
-pub fn apply_value_effect(
-    effect: &Value,
-    level: u32,
-    random: &mut LegacyRandom,
-    value: f32,
-) -> f32 {
+/// Bounds of a value effect's result over every random outcome, for an input
+/// known only to be in `value`: contains every value [`apply_value_effect`] can
+/// return for any random state.
+fn value_effect_bounds(effect: &Value, level: u32, value: (f32, f32)) -> (f32, f32) {
+    let (lo, hi) = value;
+    let span = |c: f32| {
+        let (a, b) = (lo * c, hi * c);
+        if a <= b { (a, b) } else { (b, a) }
+    };
     match effect["type"].as_str().unwrap_or("") {
-        "minecraft:add" => value + level_value(&effect["value"], level),
-        "minecraft:multiply" => value * level_value(&effect["factor"], level),
-        "minecraft:set" => level_value(&effect["value"], level),
+        "minecraft:add" => {
+            let c = level_value(&effect["value"], level);
+            (lo + c, hi + c)
+        }
+        "minecraft:multiply" => span(level_value(&effect["factor"], level)),
+        "minecraft:exponential" => {
+            let factor = exponential_factor(effect, level);
+            let (a, b) = (
+                (f64::from(lo) * factor) as f32,
+                (f64::from(hi) * factor) as f32,
+            );
+            if a <= b { (a, b) } else { (b, a) }
+        }
+        "minecraft:set" => {
+            let c = level_value(&effect["value"], level);
+            (c, c)
+        }
         "minecraft:remove_binomial" => {
+            // `remove_binomial` keeps `n - removed`: a negative `n` is unchanged,
+            // and a fraction of a non-negative one can lose a whole one.
             let p = level_value(&effect["chance"], level);
-            let n = value;
-            // Normal approximation for large counts (written as vanilla's negated tests).
-            let large = n > 128.0 && n * p >= 20.0 && n * (1.0 - p) >= 20.0;
-            let removed = if large {
-                let miu = (f64::from(n) * f64::from(p)).floor();
-                let sigma = (f64::from(n) * f64::from(p) * f64::from(1.0 - p)).sqrt();
-                ((miu + random.next_gaussian() * sigma).round() as i32).clamp(0, n as i32)
+            if p <= 0.0 || hi < 0.0 {
+                (lo, hi)
             } else {
-                let mut d = 0;
-                for _ in 0..n as i32 {
-                    if random.next_float() < p {
-                        d += 1;
-                    }
-                }
-                d
-            };
-            n - removed as f32
+                (lo.min(-1.0), hi)
+            }
         }
         "minecraft:all_of" => effect["effects"]
             .as_array()
             .into_iter()
             .flatten()
-            .fold(value, |v, e| apply_value_effect(e, level, random, v)),
+            .fold(value, |v, e| value_effect_bounds(e, level, v)),
         _ => value,
     }
+}
+
+/// What `ScaleExponentially.process` multiplies a value by: `base` to the power
+/// `exponent`, both read at the enchantment's level.
+fn exponential_factor(effect: &Value, level: u32) -> f64 {
+    horizon_core::jmath::pow(
+        f64::from(level_value(&effect["base"], level)),
+        f64::from(level_value(&effect["exponent"], level)),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unfiltered_value_bounds_are_tight_for_deterministic_effects_and_widen_random_ones() {
+        let component = "minecraft:trident_spin_attack_strength";
+        let fixed = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":{"type":"minecraft:linear","base":1.5,"per_level_above_first":0.75}},
+                {"type":"minecraft:add","value":0.5}
+            ]
+        }}});
+        let random_effect = json!({"effects":{"minecraft:trident_spin_attack_strength":{
+            "type":"minecraft:all_of","effects":[
+                {"type":"minecraft:set","value":4.0},
+                {"type":"minecraft:remove_binomial","chance":0.5}
+            ]
+        }}});
+        let data = Enchantments::default()
+            .with_entries([("test:fixed", &fixed), ("test:random", &random_effect)])
+            .unwrap()
+            .unwrap();
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:fixed".into(), 3)]);
+        assert_eq!(
+            data.modify_unfiltered_value_bounds(&stack, component, 0.0),
+            (3.5, 3.5)
+        );
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack
+            .data_mut()
+            .enchantments
+            .extend([("test:random".into(), 1)]);
+        let (lo, hi) = data.modify_unfiltered_value_bounds(&stack, component, 0.0);
+        assert!(lo <= 0.0 && hi >= 4.0, "{lo}..={hi}");
+    }
 
     #[test]
     fn level_value_clamping_uses_the_lower_bound_first() {
@@ -1728,6 +1954,98 @@ pub mod tests {
         }
         assert_eq!(level.state(), expected_level.state());
         assert_eq!(entity.state(), expected_entity.state());
+    }
+
+    /// `EnchantmentHelper.processAmmoUse`: the weapon's `ammo_use` effects
+    /// run over the amount with the ammo as the tool, read back as an int:
+    /// Infinity's set-0 for plain arrows only, a fraction under 1 truncates
+    /// to using none, a set 2 uses two, and a negative set stays negative
+    /// (a negative half truncates toward zero to using none).
+    #[test]
+    fn ammo_use_is_evaluated_as_an_int_amount() {
+        let infinity_like = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 0.0},
+            "requirements": {
+                "type": "minecraft:match_tool",
+                "predicate": {"items": "minecraft:arrow"}
+            }
+        }]}});
+        let half = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 0.5}
+        }]}});
+        let two = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 2.0}
+        }]}});
+        let negative = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": -2.0}
+        }]}});
+        let negative_half = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": -0.5}
+        }]}});
+        let enchantments = Enchantments::default()
+            .with_entries([
+                ("test:free_plain", &infinity_like),
+                ("test:half", &half),
+                ("test:two", &two),
+                ("test:negative", &negative),
+                ("test:negative_half", &negative_half),
+            ])
+            .unwrap()
+            .unwrap();
+        let items = Items::empty();
+        let arrow = ItemStack::new("minecraft:arrow", 1);
+        let spectral = ItemStack::new("minecraft:spectral_arrow", 1);
+        let mut random = LegacyRandom::new(42);
+        let mut bow = ItemStack::new("minecraft:bow", 1);
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            1,
+            "no ammo_use enchantment uses the amount"
+        );
+        bow.data_mut()
+            .enchantments
+            .push(("test:free_plain".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            0,
+            "Infinity frees the plain arrow it names"
+        );
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &spectral, &items, &mut random, 1),
+            1,
+            "another arrow kind still uses one"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut().enchantments.push(("test:half".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            0,
+            "0.5 truncates to using none"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut().enchantments.push(("test:two".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            2
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut()
+            .enchantments
+            .push(("test:negative".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            -2,
+            "a negative amount stays negative, for split to grow the stack"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut()
+            .enchantments
+            .push(("test:negative_half".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, &arrow, &items, &mut random, 1),
+            0,
+            "-0.5 truncates toward zero, like intValue"
+        );
     }
 
     #[test]
@@ -1810,8 +2128,51 @@ pub mod tests {
     }
 
     #[test]
+    fn parse_entry_retains_description_component() {
+        let literal_def = json!({
+            "description": {"text": "Drill", "color": "gold"},
+            "max_level": 3,
+            "supported_items": "minecraft:diamond_pickaxe",
+            "weight": 1,
+            "min_cost": {"base": 1, "per_level_above_first": 0},
+            "max_cost": {"base": 1, "per_level_above_first": 0},
+            "anvil_cost": 1,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let translated_def = json!({
+            "description": {"translate": "enchantment.example.frost"},
+            "max_level": 2,
+            "supported_items": "minecraft:diamond_sword",
+            "weight": 1,
+            "min_cost": {"base": 1, "per_level_above_first": 0},
+            "max_cost": {"base": 1, "per_level_above_first": 0},
+            "anvil_cost": 1,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let table = sample()
+            .with_entries([
+                ("fixture:drill", &literal_def),
+                ("fixture:frost", &translated_def),
+            ])
+            .unwrap()
+            .unwrap();
+        let drill = table.get("fixture:drill").unwrap();
+        assert_eq!(drill.description, "Drill");
+        assert_eq!(drill.description_text.plain(), "Drill");
+        assert_eq!(drill.description_text.component()["color"], json!("gold"));
+        let frost = table.get("fixture:frost").unwrap();
+        assert_eq!(frost.description_key, "enchantment.example.frost");
+        assert_eq!(
+            frost.description_text.component()["translate"],
+            json!("enchantment.example.frost")
+        );
+    }
+
+    #[test]
     fn legacy_value_types_remain_noops() {
-        for kind in ["minecraft:exponential", "minecraft:unknown", "add", ""] {
+        for kind in ["minecraft:unknown", "add", ""] {
             let node = DamageValueEffect::resolve(&json!({"type":kind}), &[]).unwrap();
             assert_eq!(
                 node.apply(1, &mut LegacyRandom::new(0), 7.0, &mut |_, _, _, _| panic!(
@@ -2236,6 +2597,32 @@ pub mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Vanilla 26.4.1 takes the damage of a fall off in the harness group
+    /// `enchantment short names`.
+    #[test]
+    fn an_enchantment_with_short_names_has_its_effect() {
+        let cost = json!({"base": 1, "per_level_above_first": 0});
+        let guard = json!({"description": "Guard", "supported_items": "minecraft:iron_boots",
+            "weight": 1, "max_level": 1, "min_cost": cost, "max_cost": cost, "anvil_cost": 1,
+            "slots": ["armor"], "effects": {"damage_protection": [{
+                "effect": {"type": "add", "value": 5},
+                "requirements": {"type": "damage_source_properties",
+                    "predicate": {"tags": [{"id": "#is_fall", "expected": true}]}}}]}});
+        let table = sample().with_entries([("test:guard", &guard)]);
+        let table = table.unwrap().unwrap();
+        let protection = |damage_type| {
+            let ctx = EffectContext {
+                damage_type: Some(damage_type),
+                ..Default::default()
+            };
+            let mut random = LegacyRandom::new(0);
+            let part = "minecraft:damage_protection";
+            table.modify_value_with("test:guard", 1, part, &ctx, &mut random, 0.0)
+        };
+        assert_eq!(protection("minecraft:fall"), 5.0);
+        assert_eq!(protection("minecraft:lava"), 0.0);
+    }
+
     /// A small registry built from literal JSON matching the vanilla files.
     pub fn sample() -> Enchantments {
         let defs = [
@@ -2275,6 +2662,7 @@ pub mod tests {
                 id: Arc::from(*id),
                 description: id.trim_start_matches("minecraft:").into(),
                 description_key: v["description"]["translate"].as_str().unwrap_or("").into(),
+                description_text: description_component(id, &v["description"]),
                 max_level: v["max_level"].as_u64().unwrap() as u32,
                 min_level: v["min_level"].as_u64().unwrap_or(1) as u32,
                 weight: v["weight"].as_u64().unwrap() as u32,
@@ -2359,6 +2747,7 @@ pub mod tests {
             damage_tags,
             props,
             lang: HashMap::new(),
+            support_answers: Default::default(),
             primary_answers: Default::default(),
             providers: vanilla_providers(),
         }
@@ -2399,6 +2788,11 @@ pub mod tests {
         );
         assert_eq!(
             level_value(&json!({"type":"minecraft:levels_squared","added":1.0}), 3),
+            10.0
+        );
+        // `Registry.byNameCodec`: a type without a namespace is `minecraft`'s.
+        assert_eq!(
+            level_value(&json!({"type":"levels_squared","added":1.0}), 3),
             10.0
         );
         assert_eq!(
@@ -2498,6 +2892,36 @@ pub mod tests {
                 &pool
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_value_without_a_target_leaves_out_every_effect_that_asks_for_one() {
+        let zombie = json!({"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:entity_type":"minecraft:zombie"}});
+        let not_fire = json!({"type":"minecraft:damage_source_properties",
+            "predicate":{"tags":[{"id":"#minecraft:is_fire","expected":false}]}});
+        let always = json!({"type":"minecraft:random_chance","chance":1.0});
+        let add = |value: f32, requirements: Value| json!({"effect":{"type":"minecraft:add","value":value},"requirements":requirements});
+        let definition = json!({"effects":{"minecraft:damage":[
+            {"effect":{"type":"minecraft:add","value":1.0}},
+            add(2.0, always.clone()),
+            add(4.0, json!({"type":"minecraft:inverted","term":zombie})),
+            add(8.0, not_fire.clone()),
+            add(16.0, json!({"type":"minecraft:all_of","terms":[always, not_fire]})),
+            {"effect":{"type":"minecraft:multiply","factor":2.0}},
+        ]}});
+        let enchantments = Enchantments::default()
+            .with_entries([("test:mixed", &definition)])
+            .unwrap()
+            .unwrap();
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.enchant("test:mixed", 1);
+        let mut random = LegacyRandom::new(1);
+        assert_eq!(
+            enchantments.modify_value_without_target(&sword, "minecraft:damage", &mut random, 7.0),
+            20.0,
+            "(7 + 1 + 2) * 2"
         );
     }
 
@@ -2718,21 +3142,15 @@ pub mod tests {
 
     /// A server's data-pack enchantment the game lacks is named by the
     /// `description` it sent (`Enchantment.getFullname`), with the level
-    /// numeral unless both the level and the maximum are 1; the game's own
-    /// entries keep their tables.
+    /// numeral unless both the level and the maximum are 1.
     #[test]
     fn synced_entries_name_themselves() {
         let e = sample();
         assert_eq!(e.full_name("enchex:drill", 2).0, "enchex:drill II");
         let drill = json!({"description":{"text":"Drill"},"max_level":3,"supported_items":"#minecraft:enchantable/mining"});
         let hex = json!({"description":"Hex","max_level":1});
-        let other = json!({"description":{"text":"Other"},"max_level":5});
         let synced = e
-            .with_entries([
-                ("enchex:drill", &drill),
-                ("enchex:hex", &hex),
-                ("minecraft:sharpness", &other),
-            ])
+            .with_entries([("enchex:drill", &drill), ("enchex:hex", &hex)])
             .unwrap()
             .unwrap();
         assert_eq!(synced.full_name("enchex:drill", 2).0, "Drill II");
@@ -2740,12 +3158,91 @@ pub mod tests {
         assert_eq!(synced.full_name("enchex:hex", 1).0, "Hex");
         assert_eq!(synced.full_name("minecraft:sharpness", 1).0, "sharpness I");
         assert_eq!(synced.list.len(), e.list.len() + 2);
-        // Nothing new: the game's table stays in use.
+        assert!(e.with_entries([]).unwrap().is_none());
+    }
+
+    #[test]
+    fn synced_definitions_replace_local_enchantments_only_for_that_server() {
+        let local = sample();
+        let id = "minecraft:sharpness";
+        let other = json!({"description":"Keen", "max_level":10, "anvil_cost":2});
+        let synced = local.with_entries([(id, &other)]).unwrap().unwrap();
+        assert_eq!(synced.get(id).unwrap().max_level, 10);
+        assert_eq!(synced.get(id).unwrap().anvil_cost, 2);
+        assert_eq!(synced.full_name(id, 1).0, "Keen I");
+        assert_eq!(synced.list.len(), local.list.len());
+        assert_eq!(local.get(id).unwrap().max_level, 5);
+        assert_eq!(local.full_name(id, 1).0, "sharpness I");
+    }
+
+    #[test]
+    fn synced_overrides_bind_exclusive_sets_to_server_tags() {
+        let local = sample();
+        let server_tag = "horizon:enchantment/minecraft/sharpness/exclusive_set";
+        let sharpness = json!({
+            "description": "Sharpness",
+            "max_level": 10,
+            "exclusive_set": format!("#{server_tag}"),
+        });
+        let smite = json!({"description": "Smite", "max_level": 5});
+        let server_tags =
+            HashMap::from([(server_tag.to_owned(), vec![Arc::from("minecraft:smite")])]);
+        let synced = local
+            .with_entries_and_tags(
+                [
+                    ("minecraft:sharpness", &sharpness),
+                    ("minecraft:smite", &smite),
+                ],
+                Some(server_tags),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!synced.compatible("minecraft:sharpness", "minecraft:smite"));
+        assert!(synced.compatible("minecraft:sharpness", "minecraft:unbreaking"));
+        assert!(!synced.in_tag("minecraft:curse", "minecraft:sharpness"));
+
+        // Without the server tag entry, the same override leaves the pair compatible.
+        let cleared = local
+            .with_entries_and_tags(
+                [
+                    ("minecraft:sharpness", &sharpness),
+                    ("minecraft:smite", &smite),
+                ],
+                Some(HashMap::new()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(cleared.compatible("minecraft:sharpness", "minecraft:smite"));
+    }
+
+    #[test]
+    fn invalid_override_for_known_id_keeps_local_definition() {
+        let mut local = sample();
+        local
+            .custom_damage
+            .insert(Arc::from("minecraft:sharpness"), vec![]);
+        let invalid = json!({"exclusive_set": {"type": "neoforge:any"}});
+        let valid = json!({"description": "Smite II", "max_level": 7});
         assert!(
-            e.with_entries([("minecraft:sharpness", &other)])
+            local
+                .with_entries([("minecraft:sharpness", &invalid)])
                 .unwrap()
                 .is_none()
         );
+
+        let synced = local
+            .with_entries([
+                ("minecraft:sharpness", &invalid),
+                ("minecraft:smite", &valid),
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced.get("minecraft:sharpness").unwrap().max_level, 5);
+        assert!(synced.custom_damage.contains_key("minecraft:sharpness"));
+        assert_eq!(synced.get("minecraft:smite").unwrap().max_level, 7);
+
+        let unknown = local.with_entries([("example:invalid", &invalid)]);
+        assert!(unknown.is_err());
     }
 
     /// The enchantment's name and its level come from the selected language,
@@ -2826,6 +3323,7 @@ mod ignite_tests {
             id: Arc::from("minecraft:fire_aspect"),
             description: "fire_aspect".into(),
             description_key: String::new(),
+            description_text: Text::literal("fire_aspect"),
             max_level: 2,
             min_level: 1,
             weight: 2,
@@ -2846,6 +3344,17 @@ mod ignite_tests {
         }
     }
 
+    /// `ScaleExponentially`: the value times base to the power exponent, each by level.
+    #[test]
+    fn an_exponential_effect_scales_by_a_power() {
+        let effect = json!({"type": "minecraft:exponential", "base": 0.5, "exponent":
+            {"type": "minecraft:linear", "base": 1.0, "per_level_above_first": 1.0}});
+        let mut random = LegacyRandom::new(0);
+        assert_eq!(apply_value_effect(&effect, 1, &mut random, 12.0), 6.0);
+        assert_eq!(apply_value_effect(&effect, 3, &mut random, 12.0), 1.5);
+        assert_eq!(value_effect_bounds(&effect, 2, (4.0, 8.0)), (1.0, 2.0));
+    }
+
     /// `EnchantmentHelper.enchantItemFromProvider`: a `single` provider
     /// upgrades its enchantment clamped to the definition's level range
     /// without drawing random, and vanilla's code-registered providers
@@ -2857,6 +3366,7 @@ mod ignite_tests {
             id: Arc::from(id),
             description: id.into(),
             description_key: String::new(),
+            description_text: Text::literal(id),
             max_level,
             min_level,
             weight: 1,
@@ -2875,7 +3385,6 @@ mod ignite_tests {
                 definition("minecraft:piercing", 1, 4),
                 definition("minecraft:sharpness", 2, 5),
             ],
-            index: HashMap::new(),
             ..Default::default()
         };
         registry_hold.index = registry_hold
@@ -2970,28 +3479,36 @@ mod ignite_tests {
             }
             let total: i64 = weights.iter().map(|&w| i64::from(w)).sum();
             for seed in 0..64 {
+                // `WeightedRandom`: a long total over i32::MAX (or a
+                // negative one) throws before drawing -- zero draws.
                 let mut expected = LegacyRandom::new(seed);
-                let pick = if total == 0 {
-                    None
+                let pick = if total < 0 || total > i64::from(i32::MAX) {
+                    Err(InvalidBound)
+                } else if total == 0 {
+                    Ok(None)
                 } else {
-                    let mut at = if total <= i64::from(i32::MAX) {
-                        i64::from(expected.next_int_bound(total as i32).unwrap())
-                    } else {
-                        ((expected.next_long() as u64) % total as u64) as i64
-                    };
-                    weights
+                    let mut at = i64::from(expected.next_int_bound(total as i32).unwrap());
+                    Ok(weights
                         .iter()
                         .position(|&w| {
                             at -= i64::from(w);
                             at < 0
                         })
-                        .map(|i| list[i].clone())
+                        .map(|i| list[i].clone()))
                 };
                 let mut random = LegacyRandom::new(seed);
-                assert_eq!(reg.weighted(&mut random, &list), pick);
-                assert_eq!(random.next_long(), expected.next_long());
+                assert_eq!(
+                    reg.weighted(&mut random, &list),
+                    pick,
+                    "{weights:?} seed {seed}"
+                );
+                assert_eq!(
+                    random.next_long(),
+                    expected.next_long(),
+                    "{weights:?} seed {seed}"
+                );
             }
-            assert!(reg.weighted(&mut LegacyRandom::new(0), &[]).is_none());
+            assert_eq!(reg.weighted(&mut LegacyRandom::new(0), &[]), Ok(None));
         }
     }
 
@@ -3012,3 +3529,7 @@ mod ignite_tests {
         assert_eq!(reg.ignite_seconds(&[], &ctx, &mut random), 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "enchant_lang_tests.rs"]
+mod lang_tests;

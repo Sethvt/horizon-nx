@@ -134,7 +134,12 @@ fn install_mod_resources(
     game.pack.source = root.source().clone();
     game.pack.data_source = root.data().clone();
     game.pack.data_changes = root.data_changes().clone();
-    assert!(game.stage_enabled_inventory().unwrap().is_none());
+    assert!(
+        game.mods
+            .stage_enabled_inventory(&game.options.resources, &game.vanilla_root())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -865,9 +870,8 @@ fn server_reload_retains_listeners_for_other_hooks() {
 #[test]
 #[ignore = "daily"]
 fn server_completion_reads_published_data_without_world_access_on_first_open() {
-    use mod_api::__private::{ModPhase, PhaseOwner};
+    use mod_api::__private::{ModPhase, PhaseOwner, contain_phase_refusals};
     use mod_api::{HostSide, TagsUpdateCause, TagsUpdatedEvent};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     struct Probe(Arc<Mutex<Vec<TagsUpdateCause>>>);
     #[mod_api::__subscriptions]
@@ -877,14 +881,8 @@ fn server_completion_reads_published_data_without_world_access_on_first_open() {
                 panic!("a data load is the server's");
             };
             assert!(!host.recipes_of_type("minecraft:smelting").is_empty());
-            let refused =
-                catch_unwind(AssertUnwindSafe(|| host.level("minecraft:overworld"))).unwrap_err();
-            let text = refused
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| refused.downcast_ref::<&str>().copied())
-                .unwrap();
-            assert!(text.contains("Reloading"), "{text}");
+            let refused = contain_phase_refusals(|| host.level("minecraft:overworld")).unwrap_err();
+            assert_eq!(refused.phase, ModPhase::Reloading);
             self.0.lock().unwrap().push(event.cause);
         }
     }
@@ -1076,6 +1074,9 @@ mod villager_secondary_reload_tests;
 
 #[path = "datapack_publication_tests.rs"]
 mod datapack_publication_tests;
+
+#[path = "pack_stonecutter_tests.rs"]
+mod pack_stonecutter_tests;
 
 #[path = "pack_damage_type_tests.rs"]
 mod pack_damage_type_tests;

@@ -15,6 +15,8 @@ pub(super) struct HookSources {
     /// `(HookId::X, "x"),` for each client-side hook: what a `side = "server"` mod may not hear.
     pub client_hooks: String,
     pub hook_count: usize,
+    /// Each hook's native function path, in `HookId` order.
+    pub hook_targets: String,
 }
 
 /// The most parameters a `native_*` target takes, receiver included (clippy's limit): a hook
@@ -66,6 +68,7 @@ pub(super) fn emit<'a>(
     let mut cancel_hooks = String::new();
     let mut client_hooks = String::new();
     let mut hook_count = 0;
+    let mut hook_targets = String::new();
     let mut traits = String::new();
     let mut dispatch = String::new();
     let mut render_dispatch = String::new();
@@ -331,6 +334,9 @@ pub(super) fn emit<'a>(
                     "& ItemStack" => {
                         format!("{table}(|| super::content::registry_keys::item_id({key}.item()))")
                     }
+                    "& PlacementContext" if table == "item" => format!(
+                        "item(|| {key}.item.and_then(super::content::registry_keys::item_id))"
+                    ),
                     "BlockEntityTypeKey" if table == "block_entity" => format!(
                         "block_entity_kind(|| super::content::registry_keys::block_entity_type_name({key}))"
                     ),
@@ -351,7 +357,7 @@ pub(super) fn emit<'a>(
             }
         };
         let event = fresh_name("event", &mut used);
-        let event_type = format!("{}Event", hook_id(name));
+        let event_type = crate::event_type(name);
         let hook_id = event_type.strip_suffix("Event").unwrap();
         if !is_render {
             hook_ids.push_str(&format!("{hook_id},\n"));
@@ -359,6 +365,7 @@ pub(super) fn emit<'a>(
                 "pub const {name}: Option<super::HookId> = Some(super::HookId::{hook_id});\n"
             ));
             hook_count += 1;
+            hook_targets.push_str(&format!("{:?},\n", hook.target));
             if hook.side == Side::Client {
                 client_hooks.push_str(&format!("(HookId::{hook_id}, \"{name}\"),\n"));
             }
@@ -459,7 +466,9 @@ pub(super) fn emit<'a>(
             if collect_cancel && name == "cancel" {
                 continue;
             }
-            let mutable_entity = ty.to_token_stream().to_string() == "& mut ModBlockEntity";
+            let ty_str = ty.to_token_stream().to_string();
+            let mutable_entity = ty_str == "& mut ModBlockEntity";
+            let optional_mutable_entity = ty_str == "Option < & mut ModBlockEntity >";
             // An answered collect hook's mods each push plain entries into their own batch;
             // dispatch, not the mod, names the mod on each.
             let batch_entry =
@@ -471,6 +480,8 @@ pub(super) fn emit<'a>(
                     .flatten();
             let field_ty = if mutable_entity {
                 syn::parse_quote!(ModBlockEntityView<'_>)
+            } else if optional_mutable_entity {
+                syn::parse_quote!(Option<ModBlockEntityView<'_>>)
             } else if let Some(entry) = batch_entry {
                 syn::parse_quote!(&mut Vec<#entry>)
             } else {
@@ -505,6 +516,8 @@ pub(super) fn emit<'a>(
                 write_back.push_str(&format!("*{name} = {event}.{name};"));
             } else if mutable_entity {
                 inits.push(format!("{name}: ModBlockEntityView::new({name})"));
+            } else if optional_mutable_entity {
+                inits.push(format!("{name}: {name}.map(ModBlockEntityView::new)"));
             } else if batch_entry.is_some() {
                 inits.push(format!("{name}: &mut {batch}"));
             } else {
@@ -555,6 +568,15 @@ pub(super) fn emit<'a>(
             "#[derive(horizon_mod_api_macros::Wire)]"
         } else {
             "// no wire: borrowed event crosses as call arguments."
+        };
+        // An owned event keeps the layout a published SDK had under its other name.
+        let under_wire_name = |declaration: String| match &hook.wire {
+            Some(wire) => {
+                let name = crate::event_type(wire);
+                let named = format!("::Wire)]\n#[wire(name = {name:?})]\n");
+                declaration.replacen("::Wire)]\n", &named, 1)
+            }
+            None => declaration,
         };
         if is_render {
             render_dispatch.push_str(&format!(
@@ -811,6 +833,24 @@ pub(super) fn emit<'a>(
             )),
             _ => {}
         }
+        let mut part_method_source = String::new();
+        if hook.part == Some(PartKind::Item) {
+            for line in hook.doc.trim().lines() {
+                part_method_source.push_str(&format!(
+                    "///{}{line}\n",
+                    if line.is_empty() { "" } else { " " }
+                ));
+            }
+            part_method_source.push_str(&format!("/// Side: {side}.\n"));
+            if let Some(out) = out {
+                part_method_source.push_str(&format!(
+                    "///\n/// Return `Flow::Cancel` to take it: this sets `{out}`, and later parts are skipped.\n"
+                ));
+            }
+            part_method_source.push_str(&format!(
+                "fn {name}({trait_params}){result} {{ {unused} {default} }}\n"
+            ));
+        }
         method_source.push_str(&format!(
             "fn {name}({trait_params}){result} {{ {unused} {default} }}\n"
         ));
@@ -819,14 +859,22 @@ pub(super) fn emit<'a>(
                 .entry(*part_trait)
                 .or_default()
                 .push_str(&method_source),
-            None => traits.push_str(&method_source),
+            None => {
+                traits.push_str(&method_source);
+                if hook.part == Some(PartKind::Item) {
+                    part_traits
+                        .entry("ItemPart")
+                        .or_default()
+                        .push_str(&part_method_source);
+                }
+            }
         }
         let trait_name = scoped
             .as_ref()
             .map_or(trait_name, |(part_trait, _)| part_trait);
-        dispatch.push_str(&format!(
+        dispatch.push_str(&under_wire_name(format!(
             "/// What [`{trait_name}::{name}`] is told. Each field is that hook's argument of the same name, described in the hook's doc.\n#[allow(missing_docs)]\n{wire_form}\npub struct {event_type}{generics} {{\n{fields}}}\n"
-        ));
+        )));
         let build = format!(
             "{stack_snapshots}{}let {}{event} = {event_type} {{ {} }};",
             if answered && contract == Contract::Collect {
@@ -959,14 +1007,20 @@ pub(super) fn emit<'a>(
                 ),
             ),
             // The one mod the hook names (its `owner` argument) is the only one told.
-            None if matches!(name, "setting_changed" | "http_response") => (
-                String::new(),
-                format!(
-                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
-                    call(&mod_item, "break"),
-                    field = hook.owner.as_deref().unwrap_or("mod_id"),
-                ),
-            ),
+            None if matches!(
+                name,
+                "setting_changed" | "http_response" | "client_http_response" | "websocket_event"
+            ) =>
+            {
+                (
+                    String::new(),
+                    format!(
+                        "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                        call(&mod_item, "break"),
+                        field = hook.owner.as_deref().unwrap_or("mod_id"),
+                    ),
+                )
+            }
             None if name == "apply_effect_tick" => (
                 String::new(),
                 format!(
@@ -988,6 +1042,13 @@ pub(super) fn emit<'a>(
                 format!(
                     "{{ {isolate_snapshot} let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if super::runtime::poisoned(HookId::{hook_id}, {mod_entry}.id) || ({event}.cancelled && !{receives}) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {mod_item}.{name}({invoke}))) {{ Ok(Flow::Cancel) => {{ {event}.cancelled = true; }} Ok(_) => {{}} Err(_unwound) => {{ {isolate_restore} super::runtime::poison(HookId::{hook_id}, {mod_entry}.id); *{o} = {event}.cancelled; return; }} }} }} }} *{o} = {event}.cancelled;",
                     o = out.unwrap()
+                ),
+            ),
+            None if mod_cancel && name == "serverbound_packet_body" => (
+                String::new(),
+                format!(
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if ({event}.cancelled && !{receives}) || !super::packet_filter_matches({mod_entry}, packet) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
+                    o = cancel_out.unwrap()
                 ),
             ),
             None if mod_cancel => (
@@ -1057,6 +1118,25 @@ pub(super) fn emit<'a>(
         dispatch.push_str(&format!(
             "#[doc(hidden)] pub fn dispatch_{name}({dispatch_params}) {{ {unpack}{early_return}\n{body} }}\n"
         ));
+        if hook.part == Some(PartKind::Item) {
+            let part_key = fresh_name("item", &mut used);
+            let o = out.unwrap();
+            let part_params = if dispatch_params.is_empty() {
+                format!("{part_key}: &str")
+            } else {
+                format!("{part_key}: &str, {dispatch_params}")
+            };
+            let part_lookup = format!(
+                "if *{o} || !super::has_part_hook(HookId::{hook_id}) {{ return; }} let {part_table} = super::parts(HookId::{hook_id}, \"{name}\"); let {part_list} = {part_table}.for_hook(HookId::{hook_id}).map_or(&[][..], |table| table.item(|| Some({part_key}))); if {part_list}.is_empty() {{ return; }}"
+            );
+            let part_calls = format!(
+                "for {part_item} in super::entered_parts({part_list}, \"{name}\") {{ {} }}",
+                call(&part_item, "break"),
+            );
+            dispatch.push_str(&format!(
+                "#[doc(hidden)] pub fn dispatch_{name}_part({part_params}) {{ {unpack}{part_lookup} {build} {part_calls} {write_back} }}\n"
+            ));
+        }
     }
     if !calls.is_empty() {
         dispatch.push_str(&format!(
@@ -1075,6 +1155,7 @@ pub(super) fn emit<'a>(
         cancel_hooks,
         client_hooks,
         hook_count,
+        hook_targets,
     })
 }
 
@@ -1351,7 +1432,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
         let index = directory.join("index.rs");
         std::fs::write(
             &index,
-            include_str!("../../horizon-client/src/game/modding/api_values/block_state.rs"),
+            include_str!("../../horizon-gameplay/src/api_values/block_state.rs"),
         )
         .unwrap();
         for (name, methods, success) in [
@@ -1377,7 +1458,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let proof = include_str!("../tests/fixtures/level_read.rs")
                 .replace("/* READ_IMPLS */", &methods);
             let fixture = include_str!("../tests/fixtures/hook_index.rs")
-                .replace("INDEX_PATH", index.to_str().unwrap())
+                .replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/"))
                 .replace(
                     "pub fn run() {",
                     &format!("{proof}\npub fn original_index_proof() {{"),
@@ -1430,7 +1511,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
         let directory = root.join("target/hook-index-proof");
         std::fs::create_dir_all(&directory).unwrap();
         let production = std::fs::read_to_string(
-            root.join("crates/horizon-client/src/game/modding/api_values/block_state.rs"),
+            root.join("crates/horizon-gameplay/src/api_values/block_state.rs"),
         )
         .unwrap();
         let fixture = include_str!("../tests/fixtures/hook_index.rs");
@@ -1452,7 +1533,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let source = directory.join(format!("{name}.rs"));
             std::fs::write(
                 &source,
-                fixture.replace("INDEX_PATH", index.to_str().unwrap()),
+                fixture.replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/")),
             )
             .unwrap();
             let binary = directory.join(name);
@@ -1541,9 +1622,9 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             &index,
             // Count actual scalar crossings as well as collection conversions. The
             // routing helper itself must not trigger this conversion observer.
-            include_str!("../../horizon-client/src/game/modding/api_values/block_state.rs").replace(
-                "pub(crate) fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> {",
-                "pub(crate) fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> { crate::CONVERSIONS.fetch_add(1, crate::Ordering::Relaxed);",
+            include_str!("../../horizon-gameplay/src/api_values/block_state.rs").replace(
+                "pub fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> {",
+                "pub fn to_api(&self, state: BlockStateId) -> Result<BlockState, BlockStateError> { crate::CONVERSIONS.fetch_add(1, crate::Ordering::Relaxed);",
             ),
         )
         .unwrap();
@@ -1557,7 +1638,7 @@ mod level { pub trait LevelAccess { fn block_state(&self,pos:crate::BlockPos)->c
             let source = directory.join(format!("{name}.rs"));
             let binary = directory.join(name);
             let mut fixture = include_str!("../tests/fixtures/block_routing.rs")
-                .replace("INDEX_PATH", index.to_str().unwrap())
+                .replace("INDEX_PATH", &index.to_str().unwrap().replace('\\', "/"))
                 .replace("FIRE_BODY", &body);
             if name == "global_listener" {
                 fixture = fixture.replace("fn main()", "fn routing_main()");
@@ -2050,6 +2131,25 @@ fn generic_of<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
 mod tests {
     use super::*;
 
+    fn compile_probe(dir: &Path, name: &str, program: &str) -> std::path::PathBuf {
+        let source = dir.join(format!("{name}.rs"));
+        let binary = dir.join(name);
+        std::fs::write(&source, program).unwrap();
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        binary
+    }
+
     #[test]
     #[ignore = "daily"]
     fn setting_changes_notify_only_the_owner() {
@@ -2103,21 +2203,7 @@ pub struct SettingChangedEvent<'a> {{ pub mod_id: &'a str, pub key: &'a str }}
 fn main() {{ generated::dispatch_setting_changed(&mut (), "a", "toggle"); assert_eq!(A.load(Ordering::Relaxed), 1); assert_eq!(B.load(Ordering::Relaxed), 0); }}
 "#
             );
-            let source = dir.join(format!("{name}.rs"));
-            let binary = dir.join(name);
-            std::fs::write(&source, program).unwrap();
-            let output = std::process::Command::new("rustc")
-                .arg("--edition=2024")
-                .arg(&source)
-                .arg("-o")
-                .arg(&binary)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let binary = compile_probe(&dir, name, &program);
             assert_eq!(
                 std::process::Command::new(binary)
                     .status()
@@ -2192,10 +2278,11 @@ fn main() {{ generated::dispatch_setting_changed(&mut (), "a", "toggle"); assert
 #![allow(dead_code)]
 mod mod_api {{
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum SettingValue {{ Toggle(bool), Choice(usize), Range(f64), Color(u32) }}
-    pub struct Spec;
-    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} }}
+    pub enum SettingKind {{ Toggle, TextLine {{}}, TextList {{}} }}
+    pub struct Spec {{ pub kind: SettingKind }}
+    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} pub fn read_text(&self, _: Option<&str>) -> Option<String> {{ None }} pub fn read_text_list(&self, _: Option<&str>) -> Option<Vec<String>> {{ None }} pub fn store_texts(&self, _: &[String]) -> Option<String> {{ None }} }}
     pub mod content {{ pub mod crash {{ pub fn current_native_mod() -> Option<&'static str> {{ Some("a") }} }} }}
-    pub mod __private {{ pub fn setting(owner: &str, key: &str) -> Option<super::Spec> {{ (owner == "a" && key == "toggle").then_some(super::Spec) }} }}
+    pub mod __private {{ pub fn setting(owner: &str, key: &str) -> Option<super::Spec> {{ (owner == "a" && key == "toggle").then_some(super::Spec {{ kind: super::SettingKind::Toggle }}) }} }}
 }}
 mod horizon_world {{ pub mod native_load_context {{ pub fn read_setting(dir: &std::path::Path, key: &str) -> Option<String> {{ std::fs::read_to_string(dir.join(key)).ok() }} }} }}
 mod game {{
@@ -2209,7 +2296,7 @@ pub(super) fn typed(dir: &Path, key: &str) -> Option<mod_api::SettingValue> {{ r
 use std::{{fs, path::PathBuf, cell::RefCell, collections::BTreeMap}};
 struct Context;
 impl Context {{ fn setting(&self, _: &str, _: &str) -> Option<String> {{ Some("loaded".into()) }} }}
-enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32) }}
+enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32), Text {{ value: String }}, TextList {{ values: Vec<String> }} }}
 struct Setting {{ key: String, value: NativeSettingValue }}
 struct Page {{ settings: Vec<Setting> }}
 struct Row {{ id: String, native: Option<Page> }}
@@ -2218,6 +2305,7 @@ struct Settings {{ mods: Mods }}
 struct Game {{ settings: Settings, notifications: usize, loop_context: Context, setting_overrides: RefCell<BTreeMap<(String, String), String>>, root: PathBuf }}
 impl Game {{
     fn native_setting_changed(&mut self, _: &str, _: &str) {{ self.notifications += 1; }}
+    fn native_settings_refresh(&mut self, _: usize) {{}}
     fn native_data_dir(&self, id: &str) -> PathBuf {{ self.root.join(id) }}
     {methods}
 }}
@@ -2253,21 +2341,7 @@ pub fn run(root: PathBuf) {{
 fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 "#
         );
-        let source = dir.join("boundary.rs");
-        let binary = dir.join("boundary");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "boundary", &program);
         let data = dir.join("data");
         if data.exists() {
             std::fs::remove_dir_all(&data).unwrap();
@@ -2331,21 +2405,7 @@ fn main() {{
         );
         let dir = root.join("target/answered-collect-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        let binary = dir.join("main");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "main", &program);
         let run = std::process::Command::new(binary).output().unwrap();
         assert!(
             run.status.success(),
@@ -2419,21 +2479,7 @@ fn main() {{
         );
         let dir = root.join("target/answered-owner-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        let binary = dir.join("main");
-        std::fs::write(&source, program).unwrap();
-        let output = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let binary = compile_probe(&dir, "main", &program);
         let run = std::process::Command::new(binary).output().unwrap();
         assert!(
             run.status.success(),
@@ -2513,6 +2559,47 @@ fn main() {{
             dispatch(&compact, "is_ladder")
                 .contains("=super::parts(HookId::IsLadder,\"is_ladder\");")
         );
+    }
+
+    #[test]
+    fn part_cancel_hook_emits_global_and_part_dispatch_under_one_hook_id() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let hook = Hook {
+            name: "stacked".into(),
+            contract: Contract::Cancel,
+            out: Some("canceled".into()),
+            part: Some(PartKind::Item),
+            ..Hook::sample(
+                "horizon_client::game::native_hooks::stacked::Game<'_>::native_stacked",
+                Side::Both,
+            )
+        };
+        let method: syn::ItemFn = syn::parse_quote! {
+            fn native_stacked(&mut self, canceled: &mut bool) {
+                let _ = (canceled,);
+            }
+        };
+        let generated = emit(&root, std::iter::once(&hook), &[method], &[]).unwrap();
+        assert!(generated.traits.contains("fn stacked("));
+        assert!(
+            generated
+                .part_traits
+                .get("ItemPart")
+                .is_some_and(|s| s.contains("fn stacked("))
+        );
+        assert!(generated.dispatch.contains("pub fn dispatch_stacked("));
+        assert!(
+            generated
+                .dispatch
+                .contains("pub fn dispatch_stacked_part(item: &str,")
+        );
+        assert!(
+            generated
+                .dispatch
+                .contains("has_part_hook(HookId::Stacked)")
+        );
+        assert!(generated.dispatch.contains("table.item(|| Some(item))"));
+        assert_eq!(generated.hook_ids.matches("Stacked,").count(), 1);
     }
 }
 fn contains_boundary(ty: &Type, names: &[&str]) -> bool {

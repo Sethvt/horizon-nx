@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 mod transaction;
-pub(super) use transaction::{checked, move_new, staging, write_atomic};
+pub(super) use transaction::{checked, move_new, staging, write_atomic, FileChange};
 
 pub(crate) const MANIFEST: &str = "mod-browser.json";
 /// The folders the browser installs into: an entry's `file` is always inside one of them.
@@ -50,6 +50,49 @@ pub struct Entry {
     /// A Java mod's namespaces: two installed mods never share one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub namespaces: Vec<String>,
+    /// Required dependency project/mod IDs recorded at install time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_deps: Vec<String>,
+    /// Required dependencies pinned to one version, project id to version id, recorded at
+    /// install time (a Java instance's Modrinth mods): the installer keeps them at that version.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pinned_deps: std::collections::BTreeMap<String, String>,
+}
+
+impl Entry {
+    /// Its page on its source's own site: `/mod/<slug>` on Modrinth, `/<id>` under Horizon's mods
+    /// and `/minecraft/mc-mods/<slug>` on CurseForge, or another kind's folder there. None where
+    /// the saved address is anything else: the system opens it, and this file can be edited.
+    pub fn listing(&self) -> Option<&str> {
+        let (site, folders): (_, &[&str]) = match self.source {
+            SourceId::Modrinth => (
+                super::modrinth::SITE,
+                &["mod", "modpack", "resourcepack", "shader", "datapack"],
+            ),
+            SourceId::Horizon => (super::horizon::SITE, &[]),
+            SourceId::CurseForge => (
+                super::curseforge::SITE,
+                &[
+                    "minecraft/mc-mods",
+                    "minecraft/modpacks",
+                    "minecraft/texture-packs",
+                    "minecraft/shaders",
+                    "minecraft/data-packs",
+                ],
+            ),
+        };
+        let path = self.page.strip_prefix(site)?.strip_prefix('/')?;
+        let name = if folders.is_empty() {
+            path
+        } else {
+            let (folder, name) = path.rsplit_once('/')?;
+            folders.contains(&folder).then_some(name)?
+        };
+        // The characters a slug can have on these sites; no `/`, `?`, `#` or `%`.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.!@$()+,".contains(c);
+        (name.contains(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(plain))
+            .then_some(self.page.as_str())
+    }
 }
 
 /// Whether `file` names something inside one of the folders the browser installs into, made of
@@ -130,7 +173,7 @@ impl Installed {
                     "{}: {}",
                     path.display(),
                     std::io::ErrorKind::InvalidData
-                ))
+                ));
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
@@ -282,7 +325,7 @@ fn select_version<'a>(
 ) -> Result<&'a Version, String> {
     use crate::i18n::trf;
     pick(project.kind, versions, everything).ok_or_else(|| {
-        match versions.iter().find_map(|v| v.blocked.as_deref()) {
+        match versions.iter().find_map(Version::why_blocked).as_deref() {
             Some(why) => trf(
                 "{pack} can't be installed from here: {why}",
                 &[("pack", &project.title), ("why", why)],
@@ -452,6 +495,35 @@ pub fn install(
     )
 }
 
+/// [`install`] for an update: a registry mod is never replaced by an older version of it.
+pub fn update(
+    source: &dyn Source,
+    project: &Project,
+    home: &Path,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    let refusal = &|old: &Entry, number: &str| Some(super::horizon::only_older(old, number));
+    install_forward(source, project, true, home, refusal, progress)
+}
+
+/// [`install`], but where it would put an older version of a registry mod in place of the
+/// installed one, it stops with what `refusal` says.
+pub fn install_forward(
+    source: &dyn Source,
+    project: &Project,
+    everything: bool,
+    home: &Path,
+    refusal: super::horizon::Refusal<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
+    if project.source == SourceId::Horizon && project.kind == Kind::Mod {
+        let _game = crate::game_shader_api::for_home(home);
+        let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+        return super::horizon::install_forward(project, home, refusal, progress);
+    }
+    install(source, project, everything, home, progress)
+}
+
 /// Downloads each step's file into `home`, in the folder `folder` names for its kind, and lists
 /// it: what was already there at that version is kept, an older version replaced.
 pub(super) fn put(
@@ -467,7 +539,10 @@ pub(super) fn put(
     for step in steps {
         let p = &step.project;
         let old = installed.find(p.source, &p.id).cloned();
-        if old.as_ref().is_some_and(|o| o.version == step.version.id) {
+        if old
+            .as_ref()
+            .is_some_and(|o| o.version == step.version.id && still_there(home, o))
+        {
             done.push(old.expect("checked"));
             continue;
         }
@@ -533,6 +608,11 @@ pub(super) fn put(
             verdict: None,
             skipped: Vec::new(),
             namespaces: Vec::new(),
+            required_deps: (step.version.required.iter())
+                .chain(step.version.pinned.iter().map(|(id, _)| id))
+                .cloned()
+                .collect(),
+            pinned_deps: step.version.pinned.iter().cloned().collect(),
         };
         debug_assert!(path.ends_with(name));
         installed
@@ -553,10 +633,35 @@ pub(super) fn put(
 
 /// Removes what the browser installed for `name` (a project id or slug): its file and its entry.
 pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
+    remove_matching(home, |e| e.project == name || e.slug == name, name)
+}
+
+/// [`remove`] for the entry whose file is exactly `file`, never another that shares a name.
+pub fn remove_file(home: &Path, file: &str) -> Result<Entry, String> {
+    remove_matching(home, |e| e.file == file, file)
+}
+
+/// Removes the entry `source` owns for `project`: never another source's entry that happens
+/// to share its name or slug (a browser resource pack and a Horizon dependency called `lib`).
+pub fn remove_owned(home: &Path, source: SourceId, project: &str) -> Result<Entry, String> {
+    remove_matching(
+        home,
+        move |e| e.source == source && e.project == project,
+        project,
+    )
+}
+
+fn remove_matching(
+    home: &Path,
+    want: impl Fn(&Entry) -> bool,
+    name: &str,
+) -> Result<Entry, String> {
     let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
     let mut installed = Installed::load(home)?;
     let entry = installed
-        .lookup(name)
+        .entries
+        .iter()
+        .find(|e| want(e))
         .cloned()
         .ok_or_else(|| format!("{name} wasn't installed by the browser."))?;
     // A ported mod is a folder in horizon-mods/; everything else listed is a
@@ -565,6 +670,11 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     // for a file refused by publish's prepare.
     let directory = entry.file.split('/').next() == Some(super::java::MODS_DIR)
         && fs::symlink_metadata(home.join(&entry.file)).is_ok_and(|m| m.is_dir());
+    let removed_jars = if entry.kind == Kind::Mod {
+        crate::jars::listed_in_package(&home.join(&entry.file))
+    } else {
+        Vec::new()
+    };
     let settings = super::horizon::mod_id(&entry)
         .map(|id| super::java::settings(home, &[id], None))
         .transpose()?;
@@ -572,7 +682,15 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
         .entries
         .retain(|e| !(e.source == entry.source && e.project == entry.project));
     installed.publish(home, Some(&entry.file), None, settings, directory)?;
+    crate::jars::prune_unused(home, &removed_jars);
     Ok(entry)
+}
+
+/// Whether `entry`'s file is still where the list says: an entry whose file
+/// was deleted (or trashed) must be installed again, not reported as done. A
+/// turned-off Java mod keeps its file under `.disabled`.
+fn still_there(home: &Path, entry: &Entry) -> bool {
+    !super::java_instance::is_on(home, entry) || !file_missing(home, entry)
 }
 
 /// Whether `entry`'s file is not found. Any other error reading it is not this.
@@ -601,13 +719,50 @@ pub fn forget_missing(home: &Path, entry: &Entry) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The newer version `entry` can be updated to, if any.
-pub fn update_for(source: &dyn Source, entry: &Entry) -> Result<Option<Version>, String> {
+/// The version `entry` of game folder `home` can be updated to, if any: a newer one, or an older
+/// one in place of a registry mod the game refuses ([`super::horizon::update_for`]).
+pub fn update_for(
+    source: &dyn Source,
+    home: &Path,
+    entry: &Entry,
+) -> Result<Option<Version>, String> {
+    if entry.source == SourceId::Horizon && entry.kind == Kind::Mod {
+        return super::horizon::update_for(home, entry);
+    }
     let project = source.project(&entry.project)?;
     let versions = source.versions(&project)?;
     Ok(pick(project.kind, &versions, true)
         .filter(|v| v.id != entry.version)
         .cloned())
+}
+
+/// What [`update_for`] found for an installed mod or pack, as its row shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub number: String,
+    /// An older version, for a build the game refuses: the player goes back to it by that name.
+    /// Update all and `mods update` leave it alone.
+    pub back: bool,
+}
+
+impl Offer {
+    pub fn new(entry: &Entry, version: &Version) -> Self {
+        // Only the registry's versions have an order: elsewhere the source says what is newer.
+        let back = super::horizon::goes_back(entry, &version.id);
+        Offer {
+            number: version.number.clone(),
+            back,
+        }
+    }
+
+    /// Its button.
+    pub fn label(&self) -> String {
+        let version = [("version", self.number.as_str())];
+        match self.back {
+            true => crate::i18n::trf("Install {version} for this Horizon version", &version),
+            false => crate::i18n::trf("Update to {version}", &version),
+        }
+    }
 }
 
 /// Downloads a modpack's file, checked, into `folder` (kept there: the import reads it).
@@ -678,7 +833,16 @@ pub fn install_datapack(
                     }
                 )
             })?;
-            let file = version.file().expect("pick keeps versions with a file");
+            // A combined version may list the mod jar first (primary) with
+            // the data-pack zip beside it: only the zip installs as a data
+            // pack. A version with no zip keeps the old pick (and its error).
+            let file = version
+                .files
+                .iter()
+                .find(|f| f.primary && f.name.ends_with(".zip"))
+                .or_else(|| version.files.iter().find(|f| f.name.ends_with(".zip")))
+                .or_else(|| version.file())
+                .expect("pick keeps versions with a file");
             source
                 .fetch(file, folder, progress)
                 .map(|zip| (zip, version.number.clone()))
@@ -698,6 +862,161 @@ pub fn install_datapack(
             number,
             coverage,
         })
+    })
+}
+
+/// Dependency relationships computed for one installed mod in an instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DependencyStatus {
+    /// Titles of other installed mods that require this mod.
+    pub required_by: Vec<String>,
+    /// Required dependencies that are missing or disabled in this instance.
+    pub missing_deps: Vec<String>,
+}
+
+/// Summary of one installed mod used to compute reverse and missing dependencies.
+#[derive(Clone, Debug)]
+pub struct InstalledModDeps {
+    /// Mod source namespace so identical slugs/IDs from different sources do not collide.
+    pub source: SourceId,
+    /// Identifiers other mods may reference (project id, slug, manifest mod id).
+    pub ids: Vec<String>,
+    /// Display name shown in "Needed by {mods}" and removal warnings.
+    pub title: String,
+    /// Whether this mod is enabled and its file is present.
+    pub active: bool,
+    /// Required dependency identifiers declared by this mod.
+    pub requires: Vec<String>,
+}
+
+/// Computes `required_by` and `missing_deps` for each mod in `mods`.
+/// `resolve_name` optionally turns an unknown dependency `(source, id)` into a display title.
+pub fn compute_dependency_status(
+    mods: &[InstalledModDeps],
+    resolve_name: &dyn Fn(SourceId, &str) -> Option<String>,
+) -> Vec<DependencyStatus> {
+    let mut by_id: std::collections::HashMap<(SourceId, &str), usize> =
+        std::collections::HashMap::new();
+    for (idx, m) in mods.iter().enumerate() {
+        for id in &m.ids {
+            if !id.is_empty() {
+                by_id.entry((m.source, id.as_str())).or_insert(idx);
+            }
+        }
+    }
+    let mut out = vec![DependencyStatus::default(); mods.len()];
+    for (i, m) in mods.iter().enumerate() {
+        for req in &m.requires {
+            if req.is_empty() || m.ids.iter().any(|id| id == req) {
+                continue;
+            }
+            if let Some(&target_idx) = by_id.get(&(m.source, req.as_str())) {
+                if target_idx == i {
+                    continue;
+                }
+                if !out[target_idx].required_by.contains(&m.title) {
+                    out[target_idx].required_by.push(m.title.clone());
+                }
+                if !mods[target_idx].active {
+                    let dep_name = if mods[target_idx].title.is_empty() {
+                        req.clone()
+                    } else {
+                        mods[target_idx].title.clone()
+                    };
+                    if !out[i].missing_deps.contains(&dep_name) {
+                        out[i].missing_deps.push(dep_name);
+                    }
+                }
+            } else {
+                let dep_name = resolve_name(m.source, req).unwrap_or_else(|| req.clone());
+                if !out[i].missing_deps.contains(&dep_name) {
+                    out[i].missing_deps.push(dep_name);
+                }
+            }
+        }
+    }
+    for status in &mut out {
+        status.required_by.sort();
+        status.missing_deps.sort();
+    }
+    out
+}
+
+/// Collects required dependency IDs for a tracked `entry` in `home` from:
+/// 1. `entry.required_deps` (recorded at install time),
+/// 2. local `.hmod` `horizon-mod.toml` `[dependencies]` (non-optional),
+/// 3. Horizon's in-memory registry index `v.requires`.
+pub fn entry_required_deps(home: &Path, entry: &Entry) -> Vec<String> {
+    let mut deps = entry.required_deps.clone();
+    if let Some(path) = entry.path(home) {
+        if let Ok(pkg) = horizon_platform::mod_package::manifest::Package::read(&path) {
+            for (id, dep) in &pkg.manifest.dependencies {
+                if !dep.details().optional && !deps.contains(id) {
+                    deps.push(id.clone());
+                }
+            }
+        }
+    }
+    if entry.source == SourceId::Horizon {
+        if let Some(index) = super::horizon::known_index() {
+            if let Some(proj) = index.project(&entry.project) {
+                let ver = proj.versions.iter().find(|v| v.version == entry.version);
+                if let Some(v) = ver {
+                    for req in v.requirements() {
+                        if !deps.contains(&req.id) {
+                            deps.push(req.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Computes dependency statuses for all tracked `entries` in `home` (for `mods_page` and
+/// removal confirmation).
+pub fn entries_dependency_status(
+    home: &Path,
+    entries: &[Entry],
+    java_instance: bool,
+) -> Vec<DependencyStatus> {
+    let index = super::horizon::known_index();
+    let mods: Vec<InstalledModDeps> = entries
+        .iter()
+        .map(|e| {
+            let mut ids = vec![e.project.clone()];
+            if !e.slug.is_empty() && e.slug != e.project {
+                ids.push(e.slug.clone());
+            }
+            if let Some(mid) = super::horizon::mod_id(e) {
+                if !ids.iter().any(|id| id == mid) {
+                    ids.push(mid.to_owned());
+                }
+            }
+            let missing = file_missing(home, e);
+            let on = if e.kind != Kind::Mod {
+                true
+            } else if java_instance {
+                super::java_instance::is_on(home, e)
+            } else {
+                super::horizon::mod_id(e).is_some_and(|id| super::java::is_enabled(home, id))
+            };
+            InstalledModDeps {
+                source: e.source,
+                ids,
+                title: e.title.clone(),
+                active: on && !missing,
+                requires: entry_required_deps(home, e),
+            }
+        })
+        .collect();
+    compute_dependency_status(&mods, &|source, id| {
+        (source == SourceId::Horizon).then(|| {
+            index
+                .as_ref()
+                .and_then(|idx| idx.project(id).map(|p| p.name.clone()))
+        })?
     })
 }
 

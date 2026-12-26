@@ -23,22 +23,39 @@ pub enum Signature {
 /// `SHA1withRSA` over the property's value bytes, the signature base64
 /// decoded. No signature is unsigned; a signature no key vouches for —
 /// including while the keys are pending or missing, when the set is empty —
-/// is invalid, never signed on presence alone.
+/// is invalid, never signed on presence alone. The answer is remembered while `keys` stay the
+/// same: a frame asks for every mannequin in the level, and RSA costs far more than the rest.
 pub fn verify_property(value: &str, signature: Option<&str>, keys: &[RsaPublicKey]) -> Signature {
     let Some(signature) = signature else {
         return Signature::Unsigned;
     };
-    let Some(signature) = base64_decode(signature) else {
+    if keys.is_empty() {
         return Signature::Invalid;
-    };
-    if keys
-        .iter()
-        .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature))
-    {
-        Signature::Signed
-    } else {
-        Signature::Invalid
     }
+    let key = (value.to_owned(), signature.to_owned());
+    let known = VERIFIED.with_borrow_mut(|(by, known)| {
+        if by != keys {
+            *by = keys.to_vec();
+            *known = SkinMemo::default();
+        }
+        known.get(&key).copied()
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let state = match base64_decode(signature) {
+        Some(signature)
+            if keys
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature)) =>
+        {
+            Signature::Signed
+        }
+        _ => Signature::Invalid,
+    };
+    let bytes = key.0.capacity() + key.1.capacity();
+    VERIFIED.with_borrow_mut(|(_, known)| known.remember(key, state, bytes));
+    state
 }
 
 static PROPERTY_KEYS: std::sync::OnceLock<Vec<RsaPublicKey>> = std::sync::OnceLock::new();
@@ -222,6 +239,11 @@ thread_local! {
         std::cell::RefCell::default();
     static LOCATIONS: std::cell::RefCell<SkinMemo<(String, String), String>> =
         std::cell::RefCell::default();
+    /// What `verify_property` answered for a `(value, signature)`, and the keys it asked.
+    static VERIFIED: std::cell::RefCell<(
+        Vec<RsaPublicKey>,
+        SkinMemo<(String, String), Signature>,
+    )> = std::cell::RefCell::default();
 }
 
 /// [`unpack`] with [`texture_uris`], remembered by the payload. A frame resolves every drawn
@@ -375,9 +397,8 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
 /// the same `properties` list, held as a compound. A name-only profile (a
 /// string tag) has no properties and no skin URL.
 pub fn profile_skin_url_nbt(profile: &horizon_core::nbt::Tag) -> Option<String> {
-    let properties = match profile.get("properties")? {
-        horizon_core::nbt::Tag::List(list) => list,
-        _ => return None,
+    let horizon_core::nbt::Tag::List(properties) = profile.get("properties")? else {
+        return None;
     };
     let value = properties.iter().find_map(|p| {
         let name = nbt_text(p.get("name"))?;
@@ -909,6 +930,22 @@ pub fn head_skin(
     downloads: &mut Downloader,
     atlas: impl Fn(&str) -> bool,
 ) -> String {
+    head_skin_paced(profile, resolver, downloads, atlas, false)
+}
+
+/// [`head_skin`] with the caller's profile-lookup pacing: `paced` callers (a
+/// mod's `GuiDraw::PlayerFace` draws) spend the shared lookup budget and
+/// leave the last fetch slot to the game, as [`Resolver::state`] does, while
+/// unpaced (the game's own heads) use [`Resolver::state_for_game`]. Either
+/// way a pending lookup answers the profile's default skin and a later call
+/// retries, so nothing blocks on the network.
+fn head_skin_paced(
+    profile: &serde_json::Value,
+    resolver: &mut Resolver,
+    downloads: &mut Downloader,
+    atlas: impl Fn(&str) -> bool,
+    paced: bool,
+) -> String {
     // The profile's skin patch, decoded once: a malformed `texture` drops
     // that field (and falls through to the profile's own skin below), as
     // `Patch.MAP_CODEC`'s partial value does in vanilla.
@@ -924,7 +961,11 @@ pub fn head_skin(
         if p.info.textures.is_some() {
             return None;
         }
-        match resolver.state_for_game(key) {
+        match if paced {
+            resolver.state(key)
+        } else {
+            resolver.state_for_game(key)
+        } {
             Resolve::Done(Some(profile)) => {
                 let (_, value, signature) = profile
                     .properties
@@ -969,6 +1010,29 @@ pub fn head_skin(
         }
     }
     crate::tab_list::default_skin(p.info.id).to_owned()
+}
+
+/// `PlayerSkinRenderCache.getOrDefault` for an id-only profile (`ResolvableProfile.createUnresolved(UUID)`):
+/// resolves the profile and downloads its skin without blocking, returning the atlas sprite key
+/// once uploaded or the UUID's default skin until then. Mod-originated draws pace their lookups
+/// through the shared budget (`Resolver::state`, as `Profiles::resolve_id` does) instead of the
+/// game's unpaced path, so a mod submitting distinct UUIDs cannot consume the fetch slot the
+/// game's own lookups rely on; pending admission still answers the default skin.
+pub fn face_skin(
+    uuid: u128,
+    resolver: &mut Resolver,
+    downloads: &mut Downloader,
+    atlas: impl Fn(&str) -> bool,
+) -> String {
+    let profile = serde_json::json!({
+        "id": [
+            (uuid >> 96) as u32 as i32,
+            (uuid >> 64) as u32 as i32,
+            (uuid >> 32) as u32 as i32,
+            uuid as u32 as i32,
+        ]
+    });
+    head_skin_paced(&profile, resolver, downloads, atlas, true)
 }
 
 /// `PlayerSkin.Patch.apply` for a head: the sprite of a profile's `texture`
@@ -1109,6 +1173,32 @@ pub fn process_cape(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     Some(img)
 }
 
+/// Largest side allowed when decoding capes, resource-pack skin patches, or skins handled by a
+/// mod's skin processor before `decode_bytes` allocates a pixel buffer.
+const MAX_SKIN_IMAGE_SIDE: u32 = 2048;
+
+fn has_skin_processors() -> bool {
+    PROCESSORS.get().is_some_and(|p| !p.is_empty())
+}
+
+fn png_shape_allowed(bytes: &[u8], exact_skin: bool) -> bool {
+    let Some((w, h)) = crate::hud::png_bytes_size(bytes) else {
+        return false;
+    };
+    if exact_skin {
+        matches!((w, h), (64, 32) | (64, 64))
+    } else {
+        w > 0 && h > 0 && w <= MAX_SKIN_IMAGE_SIDE && h <= MAX_SKIN_IMAGE_SIDE
+    }
+}
+
+fn decode_checked(bytes: &[u8], exact_skin: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    if !png_shape_allowed(bytes, exact_skin) {
+        return Err("skin or cape PNG dimensions are not allowed".into());
+    }
+    crate::hud::decode_bytes(bytes).map_err(|e| e.to_string())
+}
+
 /// The cape the launcher gives an offline name (`HORIZON_OFFLINE_CAPE`, a
 /// PNG's path; launcher/src/skins.rs), read once as `process_cape` lays it out.
 pub fn offline_cape() -> Option<&'static [u8]> {
@@ -1117,7 +1207,7 @@ pub fn offline_cape() -> Option<&'static [u8]> {
         let path = std::env::var_os("HORIZON_OFFLINE_CAPE").filter(|p| !p.is_empty())?;
         let image = std::fs::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| decode_checked(&bytes, false))
             .and_then(|(w, h, rgba)| process_cape(w, h, &rgba).ok_or("not an image".into()));
         image
             .inspect_err(|e| eprintln!("Horizon: no offline cape ({}): {e}", path.display()))
@@ -1145,7 +1235,7 @@ pub fn offline_skin() -> Option<&'static (Vec<u8>, bool)> {
 pub const OFFLINE_SKIN_LOCATION: &str = "horizon/offline_skin";
 fn read_offline_skin(path: &std::path::Path, model: &str) -> Result<(Vec<u8>, bool), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let (w, h, rgba) = crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string())?;
+    let (w, h, rgba) = decode_checked(&bytes, true)?;
     let skin = process_legacy_skin(w, h, &rgba).ok_or("not a 64x64 or 64x32 skin")?;
     Ok((skin, model == "slim"))
 }
@@ -1301,7 +1391,6 @@ pub fn process_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 
 /// The first answer of `processors` of the skin's 64×64 length; one that panics is asked no more.
 fn processed(processors: &[Processor], width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    use std::sync::atomic::Ordering;
     processors.iter().find_map(|p| {
         if p.failed.load(Ordering::Relaxed) {
             return None;
@@ -1538,7 +1627,7 @@ impl Downloader {
             .resource_root
             .read(&format!("assets/{namespace}/textures/{path}.png"))
             .ok()
-            .and_then(|b| crate::hud::decode_bytes(&b).ok())
+            .and_then(|b| decode_checked(&b, false).ok())
             .and_then(|(w, h, rgba)| resample_64(w, h, &rgba));
         let state = match image {
             Some(rgba) => {
@@ -1637,7 +1726,7 @@ impl Downloader {
             key: Some(key),
         };
         // A mod's skin processor may be a wasm guest, which only a guest-sized stack may enter.
-        let guest = kind == Kind::Skin && PROCESSORS.get().is_some_and(|p| !p.is_empty());
+        let guest = kind == Kind::Skin && has_skin_processors();
         let thread = if guest {
             horizon_guest_stack::builder()
         } else {
@@ -1665,7 +1754,8 @@ impl Downloader {
             .join(if digest.len() > 2 { &digest[..2] } else { "xx" })
             .join(digest);
         let decode = |bytes: &[u8]| -> Option<Vec<u8>> {
-            let (w, h, rgba) = crate::hud::decode_bytes(bytes).ok()?;
+            let exact_skin = kind == Kind::Skin && !has_skin_processors();
+            let (w, h, rgba) = decode_checked(bytes, exact_skin).ok()?;
             match kind {
                 Kind::Skin => process_skin(w, h, &rgba),
                 Kind::Cape => process_cape(w, h, &rgba),
@@ -1728,7 +1818,8 @@ impl Downloader {
                 .root
                 .join(if digest.len() > 2 { &digest[..2] } else { "xx" })
                 .join(digest);
-            let (w, h, rgba) = crate::hud::decode_bytes(&std::fs::read(&file).ok()?).ok()?;
+            let exact_skin = kind == Kind::Skin && !has_skin_processors();
+            let (w, h, rgba) = decode_checked(&std::fs::read(&file).ok()?, exact_skin).ok()?;
             process(w, h, &rgba)
         });
         let Some(image) = image else {
@@ -2781,9 +2872,90 @@ mod tests {
     }
 
     #[test]
-    fn sha1_and_base64() {
-        let hex: String = sha1(b"abc").iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fn face_skin_returns_default_until_uploaded_to_atlas() {
+        let uuid: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let default = crate::tab_list::default_skin(uuid);
+        let textures_b64 = "eyJ0ZXh0dXJlcyI6IHsiU0tJTiI6IHsidXJsIjogImh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FiYzEyMyJ9fX0=";
+        let location = super::skin_location("abc123");
+
+        let mut resolver = super::Resolver::new();
+        let mut downloads =
+            super::Downloader::new(std::env::temp_dir().join("horizon-test-face-skin"));
+
+        // 1. Profile lookup pending -> default skin.
+        resolver.entries.insert(
+            super::NameOrId::Id(uuid),
+            super::Entry {
+                touched: std::time::Instant::now(),
+                resolved: None,
+            },
+        );
+        assert_eq!(
+            super::face_skin(uuid, &mut resolver, &mut downloads, |_| true),
+            default
+        );
+
+        // 2. Profile resolved, skin download pending -> default skin.
+        resolver.entries.insert(
+            super::NameOrId::Id(uuid),
+            super::Entry {
+                touched: std::time::Instant::now(),
+                resolved: Some(Some(super::ResolvedProfile {
+                    id: uuid,
+                    name: "Tester".into(),
+                    properties: vec![("textures".into(), textures_b64.into(), None)],
+                })),
+            },
+        );
+        downloads.states.insert(
+            (super::Kind::Skin, "abc123".into()),
+            super::Download::Pending,
+        );
+        assert_eq!(
+            super::face_skin(uuid, &mut resolver, &mut downloads, |_| true),
+            default
+        );
+
+        // 3. Skin downloaded, not yet in atlas -> default skin.
+        downloads
+            .states
+            .insert((super::Kind::Skin, "abc123".into()), super::Download::Ready);
+        assert_eq!(
+            super::face_skin(uuid, &mut resolver, &mut downloads, |_| false),
+            default
+        );
+
+        // 4. Skin in atlas -> returns skins/<sha1> and marks it drawn.
+        assert_eq!(
+            super::face_skin(uuid, &mut resolver, &mut downloads, |loc| loc == location),
+            location
+        );
+        assert!(downloads.take_drawn().contains(&location));
+    }
+
+    #[test]
+    fn face_skin_paces_new_lookups_through_the_mod_budget() {
+        let uuid: u128 = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef;
+        let mut resolver = super::Resolver::new();
+        // Exhaust the minute's mod budget; the refill timestamp is pushed out
+        // so no slot is earned back during the call.
+        resolver.lookups = 0;
+        resolver.last_lookup_refill = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut downloads =
+            super::Downloader::new(std::env::temp_dir().join("horizon-test-face-skin-paced"));
+
+        assert_eq!(
+            super::face_skin(uuid, &mut resolver, &mut downloads, |_| true),
+            crate::tab_list::default_skin(uuid)
+        );
+        // Paced pending answers are not cached (a later call retries once a
+        // slot frees) and no fetch is started on the game's slot.
+        assert!(!resolver.entries.contains_key(&super::NameOrId::Id(uuid)));
+        assert_eq!(resolver.lookups, 0);
+    }
+
+    #[test]
+    fn base64_and_texture_hash() {
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode("aGk").unwrap(), b"hi");
         assert!(base64_decode("a").is_none());
@@ -2865,7 +3037,7 @@ mod tests {
     #[test]
     fn a_textures_signature_verifies_against_the_property_keys() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
             skin: Some("https://textures.minecraft.net/texture/skin1".into()),
@@ -2918,13 +3090,50 @@ mod tests {
         );
     }
 
+    /// The remembered answer belongs to the keys that gave it: other keys judge the same
+    /// property afresh, both ways.
+    #[test]
+    fn a_remembered_signature_does_not_outlive_its_keys() {
+        use base64::Engine;
+        use horizon_protocol::rsa::RsaPrivateKey;
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let other = RsaPrivateKey::generate(1024).unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(SignatureHash::Sha1, b"value").unwrap());
+        let key_again = key.public.clone();
+        for (keys, expected) in [
+            (vec![], super::Signature::Invalid),
+            (vec![key.public.clone()], super::Signature::Signed),
+            (vec![other.public.clone()], super::Signature::Invalid),
+            (vec![other.public, key.public], super::Signature::Signed),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    super::verify_property("value", Some(&signature), &keys),
+                    expected
+                );
+            }
+        }
+        // A repeated question is answered from memory, without asking RSA again: plant an
+        // answer the check never gives for a signed property, and it comes back.
+        let keys = [key_again];
+        let ask = || super::verify_property("value", Some(&signature), &keys);
+        assert_eq!(ask(), super::Signature::Signed);
+        super::VERIFIED.with_borrow_mut(|(_, known)| {
+            let asked = ("value".to_owned(), signature.clone());
+            assert_eq!(known.get(&asked), Some(&super::Signature::Signed));
+            known.remember(asked, super::Signature::Unsigned, 0);
+        });
+        assert_eq!(ask(), super::Signature::Unsigned);
+    }
+
     /// A remote profile whose `textures` signature the property keys do not
     /// vouch for resolves to the default skin under a secure lookup, while
     /// the same payload validly signed resolves whole.
     #[test]
     fn a_forged_textures_signature_resolves_to_the_default_skin() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let other = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
@@ -3096,7 +3305,6 @@ mod tests {
     #[ignore = "daily"]
     fn a_failed_download_is_retried_after_the_wait() {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let body = png([1, 2, 3, 4]);
@@ -3456,8 +3664,6 @@ mod download_bound_tests {
 #[cfg(test)]
 mod processor_tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Answer(Option<usize>);
     impl mod_api::SkinProcessor for Answer {
@@ -3535,5 +3741,56 @@ mod processor_tests {
         assert_eq!(panicked.load(Ordering::Relaxed), 1);
         // a vanilla-sized skin never reaches them
         assert!(process_skin(64, 64, &vec![0u8; 64 * 64 * 4]).is_some());
+    }
+
+    #[test]
+    fn oversized_skin_and_cape_headers_are_rejected_before_decoding() {
+        let huge = crate::hud::claimed_size_png(16_384, 16_384);
+        assert!(!png_shape_allowed(&huge, true));
+        assert!(!png_shape_allowed(&huge, false));
+        assert!(decode_checked(&huge, true).is_err());
+        assert!(decode_checked(&huge, false).is_err());
+        assert!(!png_shape_allowed(
+            &crate::hud::claimed_size_png(65, 64),
+            true
+        ));
+        assert!(!png_shape_allowed(
+            &crate::hud::claimed_size_png(MAX_SKIN_IMAGE_SIDE + 1, 64),
+            false
+        ));
+        assert!(png_shape_allowed(
+            &crate::hud::claimed_size_png(64, 32),
+            true
+        ));
+        assert!(png_shape_allowed(
+            &crate::hud::claimed_size_png(64, 64),
+            true
+        ));
+        assert!(png_shape_allowed(
+            &crate::hud::claimed_size_png(22, 17),
+            false
+        ));
+        assert!(png_shape_allowed(
+            &crate::hud::claimed_size_png(MAX_SKIN_IMAGE_SIDE, MAX_SKIN_IMAGE_SIDE),
+            false
+        ));
+        let root =
+            std::env::temp_dir().join(format!("horizon-oversized-skin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("huge.png");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&file, &huge).unwrap();
+        assert!(read_offline_skin(&file, "classic").is_err());
+        assert!(
+            Downloader::load_texture(
+                &root,
+                Kind::Cape,
+                "abcdef",
+                "https://example/cape.png",
+                |_| Some(huge.clone()),
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

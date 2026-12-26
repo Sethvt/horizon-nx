@@ -17,6 +17,13 @@ impl Game<'_> {
         let mut attack = match shot.owner {
             Some(Who::Player) => self
                 .player_entity_id_by_connection(shot.guest)
+                // The host's shot landing in a guest's turn: the host is set aside.
+                .or_else(|| {
+                    let host = self.lan_outer_players.iter().find(|o| o.uuid.is_none())?;
+                    shot.guest
+                        .is_none()
+                        .then(|| host.player.as_ref().map(|p| p.entity_id))?
+                })
                 .map_or_else(Attack::default, |entity| self.attack_of(entity)),
             Some(Who::Mob(entity)) => self.attack_of(entity as i32),
             None => Attack::default(),
@@ -24,9 +31,24 @@ impl Game<'_> {
         Self::set_projectile_attack(&mut attack, shot);
         attack
     }
+    /// [`Attack::direct_nbt`] of the projectile `shot`: its compound while a
+    /// criterion may test `nbt`.
+    pub(in crate::game) fn projectile_attack_nbt(
+        &mut self,
+        shot: &Projectile,
+    ) -> Option<std::sync::Arc<horizon_core::nbt::Tag>> {
+        self.predicate_nbt(|g| g.projectile_nbt(shot))
+            .map(std::sync::Arc::new)
+    }
     /// The actual direct projectile's family and saved weapon, also for explicit damage sources.
     pub(in crate::game) fn set_projectile_attack(attack: &mut Attack, shot: &Projectile) {
         attack.projectile = Some(shot.id as i32);
+        attack.projectile_entity = Some((
+            shot.entity_type(),
+            [shot.position.x, shot.position.y, shot.position.z],
+        ));
+        attack.projectile_is_large_fireball =
+            matches!(shot.kind, ProjectileKind::LargeFireball { .. });
         attack.projectile_is_arrow = matches!(
             shot.kind,
             ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
@@ -59,7 +81,8 @@ impl Game<'_> {
         aim: Option<horizon_client::mobs::Aim>,
     ) -> bool {
         if self.combat.attack().projectile != Some(projectile.id as i32) {
-            let attack = self.projectile_attack(projectile);
+            let mut attack = self.projectile_attack(projectile);
+            attack.direct_nbt = self.projectile_attack_nbt(projectile);
             return self.with_attack(attack, |game| {
                 game.damage_projectile_with_weapon(projectile, id, amount, source, aim)
             });
@@ -75,7 +98,6 @@ impl Game<'_> {
                     source,
                     aim,
                     [projectile.velocity.x, projectile.velocity.z],
-                    matches!(projectile.kind, ProjectileKind::LargeFireball { .. }),
                 )
             });
         // The hurt's own sounds and events (a primed sulfur cube's
@@ -90,6 +112,7 @@ impl Game<'_> {
             let events = std::mem::take(&mut self.mobs[index].outbox);
             let _ = self.handle_mob_events(events);
         }
+        self.settle_creaking_hurt(id);
         hurt
     }
     /// What an arrow or a thrown trident hits an entity of type `victim`
@@ -173,16 +196,15 @@ impl Game<'_> {
             Who::Player => player,
             Who::Mob(id) => id,
         };
-        let victim =
-            if (crate::game::dragon::SPECIAL..crate::game::dragon::CRYSTAL_IDS).contains(&victim) {
-                self.dragon.as_ref().map_or(victim, |dragon| dragon.id)
-            } else if victim >= crate::game::dragon::CRYSTAL_IDS {
-                self.crystals
-                    .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
-                    .map_or(victim, |crystal| crystal.id)
-            } else {
-                victim
-            };
+        let victim = if let Some(dragon) = self.dragon_part_owner_id(victim) {
+            dragon
+        } else if victim >= crate::game::dragon::CRYSTAL_IDS {
+            self.crystals
+                .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
+                .map_or(victim, |crystal| crystal.id)
+        } else {
+            victim
+        };
         let enchanted =
             self.evaluate_weapon_damage(weapon, attacker.map(|id| (id, victim)), ctx, base);
         if trident {
@@ -236,28 +258,39 @@ impl Game<'_> {
                     }),
                 None => None,
             };
-            let direct = match &m.last_direct {
+            let (direct, is_direct) = match &m.last_direct {
                 // A command or mod's explicit direct entity, which the damage type cannot name.
-                Some(Some(kind)) if source.as_ref().is_some_and(|s| s.kind == *kind) => {
-                    source.clone()
+                // Equal entity types do not imply equal score holders.
+                Some(Some(kind)) => {
+                    let holder = m.last_direct_holder.as_deref();
+                    let same = holder.map(|(_, same)| *same);
+                    let mut direct = source
+                        .as_ref()
+                        .filter(|s| same != Some(false) && s.kind == *kind)
+                        .cloned()
+                        .unwrap_or_else(|| LootEntity::new(kind));
+                    direct.scores = holder
+                        .map(|(name, _)| self.holder_scores(name))
+                        .unwrap_or_default();
+                    (Some(direct), same)
                 }
-                Some(Some(kind)) => Some(LootEntity {
-                    kind: kind.clone(),
-                    ..LootEntity::default()
-                }),
-                Some(None) => None,
+                Some(None) => (None, Some(source.is_none())),
                 None => match projectile_entity(d.kind) {
-                    Some(kind) => Some(LootEntity {
-                        kind: kind.into(),
-                        ..LootEntity::default()
-                    }),
-                    None => source.clone(),
+                    Some(kind) => (
+                        Some(LootEntity {
+                            kind: kind.into(),
+                            ..LootEntity::default()
+                        }),
+                        Some(false),
+                    ),
+                    None => (source.clone(), Some(true)),
                 },
             };
             LootDamage {
                 kind: source_damage_type(d).into(),
                 source,
                 direct,
+                is_direct,
             }
         });
         let vehicle = self.vehicle_loot_entity(m.extra.mount);
@@ -275,6 +308,8 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
             world_seed: self.level.seed,
             raid_at: self.raid_at_mob(m),
+            custom_data: Some(self.mob_custom_data(m)),
+            scores: self.known_scores(crate::game::commands::Target::Mob(m.id)),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {
@@ -401,25 +436,16 @@ impl Game<'_> {
             match d {
                 drops::Drop::CarriedBlock(state) => {
                     // Enderman.dropCustomDeathLoot: spawnAtLocation for each
-                    // of the carried block's silk-touch drops. The fake axe
-                    // is enchanted through the `enderman_loot_drop` provider
-                    // on the enderman's own random, as vanilla enchants it.
+                    // of the carried block's drops.
                     use horizon_client::mobs::enderman;
-                    let at_pos = [m.position.x, m.position.y, m.position.z];
-                    let mut tool =
-                        horizon_client::items::ItemStack::new("minecraft:diamond_axe", 1);
-                    let special = self.local_difficulty(at_pos).special();
-                    let picked = world_stations!(self).enchantments.enchant_from_provider(
+                    let at = [m.position.x, m.position.y, m.position.z];
+                    let special = self.local_difficulty(at).special();
+                    let tool = enderman::carried_block_tool(
+                        &world_stations!(self).enchantments,
                         world_items!(self),
-                        "minecraft:enderman_loot_drop",
                         &mut m.random,
-                        &tool,
                         special,
                     );
-                    for (enchantment, level) in picked {
-                        tool.enchant(&enchantment, level);
-                    }
-                    let at = [m.position.x, m.position.y, m.position.z];
                     let drops = self.roll_block_loot(
                         at.map(|c| c.floor() as i32),
                         state,
@@ -469,9 +495,10 @@ impl Game<'_> {
             recently_hit: player_killed,
             mint,
         };
+        let experience =
+            experience.map(|reward| self.living_experience_drop(m.id, &kind, player_uuid, reward));
         self.drop_death_items(&dying, stacks, 10, |_| None);
-        if let Some(reward) = experience {
-            let amount = self.living_experience_drop(m.id, &kind, player_uuid, reward);
+        if let Some(amount) = experience {
             self.spawn_orbs(pos, amount as u32);
         }
     }

@@ -42,6 +42,9 @@ the game time and the entity's light. Every entity of a target shares the one la
 per-entity values out of it. A layer has no `Host`; one that needs the world reads it in a hook and
 keeps what it read.
 
+A wasm mod that draws a big tree of its own in each frame can keep it in the game once and draw it
+by handle, with the poses as overrides: see [Models the game keeps](model-drawing.md#models-the-game-keeps).
+
 ## 2. Add it
 
 ```rust,ignore
@@ -71,12 +74,14 @@ carry over, so add them each time. The event also tells what renderers this load
 | `is_living(type)` | whether the type's renderer is a living entity's, the only kind that takes layers |
 | `player_models()` | `Wide` and `Slim` |
 | `has_mod_renderer(type)` | whether a mod registered the type's renderer ([entity renderers](entity-renderers.md)) |
+| `stock_layers(&target)` | the built-in (`StockLayer`) layers that `target`'s vanilla renderer draws this load |
+| `hide(target, layer)` | hides a built-in stock layer on `target` for the duration of this resource load |
 
 - A layer attaches only to a living renderer, a mod's own included. `add` refuses a target that is no
   entity type, a type whose renderer isn't a living one (a boat, a display, a projectile),
   `minecraft:player`, whose layers go to a player model, and a living type that draws through a route
-  of its own which doesn't run layers yet (the armour stand, the ender dragon): the `Err` names the
-  target, and the game logs it too.
+  of its own which doesn't run layers yet (the ender dragon): the `Err` names the target, and the
+  game logs it too.
 - Several mods may add to one target: the layers draw in the order they were added, after the
   entity's model and its vanilla layers. On a type a mod registered a renderer for
   ([entity renderers](entity-renderers.md)), they draw after that renderer, which replaces the model
@@ -87,6 +92,10 @@ carry over, so add them each time. The event also tells what renderers this load
   before the armour's models and `set_glint(false)` after: vanilla's `armorCutoutNoCullGlint`, the
   armour glint scrolling over the models' texture coordinates, as `EquipmentLayerRenderer` draws an
   enchanted piece. Items drawn with `item` keep their own foil.
+- A glowing layer (eyes, a lit visor) is drawn with `draw.unlit(true)` before its parts and
+  `unlit(false)` after: vanilla's `RenderTypes.eyes`, as `SpiderEyesLayer` and `EnderEyesLayer` draw,
+  full bright and with no directional shading, so every face shows its texture's own colour
+  ([unlit drawing](model-drawing.md#unlit-drawing)).
 - `submit` returns `Ok(())` to keep what it drew. A layer that returns an `Err`, panics, or (in a wasm
   mod) has its call refused or trapped is logged once and asked no more until the next resource load
   adds it again; what it drew that frame is dropped.
@@ -98,13 +107,30 @@ no lookup by name and no scan over the mods; with no layer at all, it checks one
 builds nothing. A humanoid model's posed parts are kept from its draw only for a type or player model
 that has a layer (or while a mod listens to the render hook pair), so a layer on one type costs the
 other mobs nothing. The layers draw on the mobs (vanilla's and the content mods' living types) and on the players,
-this window's own in third person included. The armour stand and the ender dragon have draws of their
-own that don't run layers, so `add` refuses them.
+this window's own in third person included, and on armour stands ([below](#on-an-armour-stand)). The
+ender dragon has a draw of its own that doesn't run layers, so `add` refuses it.
 
-`render_living_post` and `render_player_post` are a different moment: they are asked for every mob
-and player in view each frame, after their layers (NeoForge's `RenderLivingEvent.Post` and
+`render_living_post` and `render_player_post` are a different moment: they are asked for every mob,
+player and armour stand in view each frame, after their layers (NeoForge's `RenderLivingEvent.Post` and
 `RenderPlayerEvent.Post`), for a mod that draws over every entity rather than over one type's renderer
 ([model drawing](model-drawing.md)).
+
+## On an armour stand
+
+Add to `LayerTarget::Entity("minecraft:armor_stand".into())` what a player's or mob's layer draws, so gear
+with a model of its own shows on a stand too. Vanilla's stand is a humanoid living renderer like any other:
+
+- `parts` has the stand's head, body, arms and legs in the pose the stand is set to. The arms of a
+  stand without `ShowArms` keep their pose and have `visible` false; what it holds still draws.
+- `entity.living` has `is_baby` and an `age_scale` of 0.5 for a small stand, whose model is one of its
+  own: pose a small tree from `parts`. Its head follows its pose, not a head yaw, so `y_rot` is 0.
+- `draw.model_frame()` includes the stand's scale and its wobble after a hit.
+- An invisible stand draws its layers, as it draws its armour. A marker does too.
+- Hide the parts your gear covers with `render_living_pre`: `head`, `body`, `right_arm`, `left_arm`,
+  `right_leg`, `left_leg`, and the stand's own `right_body_stick`, `left_body_stick`,
+  `shoulder_stick` and `base_plate`.
+- Its stock layers can't be hidden yet: `stock_layers` is empty and `hide` refuses it.
+- The smithing table's preview stand is drawn without the mods' layers.
 
 ## Vanilla's model frame
 
@@ -152,3 +178,18 @@ fn submit(
   returns true in a layer. In any other draw (a block entity, the render hook pair, an entity
   renderer) it returns false and changes nothing.
 - A layer that does not call it keeps the frame at the feet.
+
+## Hiding and conditionally redrawing stock layers
+
+Built-in vanilla layers are identified by `StockLayer` (`Armor(ArmorLayerSlot, ArmorLayerPass)`,
+`Wings`, `Cape`, `CustomHead`, `HeldItem(Hand)`, `SnowGolemHead`, `ParrotOnShoulder`, `Arrow`,
+`BeeStinger`, `SpinAttackEffect`, `Deadmau5Ears`). During `register_entity_layers`, call
+`event.layers.stock_layers(&target)` to inspect which stock layers a vanilla renderer supports and
+`event.layers.hide(target, layer)` to hide a stock layer for the current resource load.
+
+To hide a stock layer for some entities and keep it on others, hide it for the resource load and
+conditionally call `stock.draw_stock_layer(layer)` from a `StockEntityRenderLayer::submit` registered with
+`event.layers.add_with_stock(target, layer)`. It takes the usual arguments followed by
+`stock: &mut dyn StockLayerDraw`. Geometry emitted through `stock.draw_stock_layer` is submitted after everything the
+layer drew through `draw`, regardless of call order within one `submit`, and rolls back atomically
+with `draw` if `submit` returns `Err` or panics.

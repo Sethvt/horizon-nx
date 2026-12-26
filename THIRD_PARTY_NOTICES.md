@@ -81,48 +81,105 @@ original classes, game shaders, textures or prepared resources are distributed h
 
 ## wgpu-hal
 
-`third_party/wgpu-hal` is [wgpu-hal](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs
-developers, with upstream fixes applied
-([gfx-rs/wgpu#10124](https://github.com/gfx-rs/wgpu/pull/10124),
-[gfx-rs/wgpu#10714](https://github.com/gfx-rs/wgpu/pull/10714)). On NVIDIA with a Wayland surface
-its Vulkan backend also waits for each swapchain image on the CPU (an acquire fence), by default in
+`third_party/wgpu-hal` is [wgpu-hal](https://github.com/gfx-rs/wgpu) 31.0.1 by the gfx-rs
+developers. On NVIDIA with a Wayland surface
+its Vulkan backend waits for each swapchain image on the CPU (an acquire fence), by default in
 every present mode but Immediate, so no frame waits on the GPU for an image the compositor still
 holds (`HORIZON_ACQUIRE_FENCE=0` or `=1` turns it off or on in any mode).
 Its GL backend also reports
 the context's sampled textures and samplers per shader stage (usually 32 on desktop GL,
 where WebGL2's minimum 16 was reported before), so a pipeline layout the driver accepts is
-not refused. Its GL backend copies depth and stencil textures with a framebuffer blit, where
+not refused. Its GL backend offers compute shaders and storage buffers only from GLSL 4.20
+(ES 3.10), where naga can write their binding slots, and below that assigns every slot after
+linking: a 3.3 context that listed `GL_ARB_compute_shader` left them all at zero and drew the
+world wrong. Its GL backend copies depth and stencil textures with a framebuffer blit, where
 `glCopyTexSubImage` read only colour and left the copy empty. Its DirectX 12 backend leaves out
 an adapter that offers neither `IDXGIAdapter4` nor `IDXGIAdapter3`, where an `unwrap` ended the
-program, and gives an intermediate texture-copy buffer's allocation back when its command
-encoder is reset, where only the resource was dropped and the allocation leaked. It is licensed under MIT or
-Apache-2.0; both licenses are in that folder
+program. Its Metal backend offers mesh shaders only with Metal 3 (macOS 13 / iOS 16) on physical
+devices, where older systems lack the mesh encoder selectors (#26623). It also skips the indirect
+command buffer probe in the iOS Simulator, whose driver aborts on it. Its Vulkan backend answers
+a device poll on a lost device with unfinished work, where
+wgpu panicked on the error. It also lets Horizon try another adapter when Vulkan refuses a
+device feature or extension at startup (#28521). On its Metal backend `HORIZON_METAL_LEGACY_INTEL=0` or `=1` turns the
+restricted path for older Intel GPUs (MSL 2.0 and so no mesh shaders, ray queries or subgroups, no
+indirect draws, compute shaders rewritten) off or on whatever the GPU is; unset, the GPU decides. It
+offers subgroups only from MSL 2.1 and ray queries only from MSL 2.4, which Metal and naga need for
+them. It is licensed under MIT or Apache-2.0; both licenses are in that folder
 (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 ## naga
 
-`third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs developers, with
+`third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 31.0.1 by the gfx-rs developers, with
 fixes to its GLSL frontend and dead override branch pruning in its pipeline-constants pass, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
 are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
 variable's array specifier does not change later variables.
+It reads a name as a type only while no variable of that name is in scope, so
+`faceData faceData = ...; faceData.light` reads the variable's member.
 
 The HLSL backend also avoids emitting a duplicate `SV_GroupIndex` parameter and call argument in
 nested mesh/task shader wrappers when the entry point already declares `@builtin(local_invocation_index)`.
 It also reads a struct member outside a constant expression through a pointer to the member,
 not out of a loaded copy of the whole struct, so a member an atomic function uses can be read.
 It limits recursive parsing and lowering of GLSL after preprocessing and reports a source diagnostic
-when the nesting limit is exceeded.
+when the nesting limit is exceeded. It also limits the expressions that functions take for the
+global variables before them, which grow with the product of the two.
 The HLSL backend writes an ordinary level-zero texture sample as `SampleLevel(..., 0.0)`, while
 comparison textures keep `SampleCmpLevelZero`; HLSL has no ordinary `SampleLevelZero` method.
+The MSL backend leaves `@invariant` out before MSL 2.1, which has no such attribute, where it
+refused the shader.
 The shared interpolation defaults also compile with `glsl-in` alone, without needing the
 SPIR-V or WGSL frontend to enable them.
 The HLSL backend's texture-sampling offset cast preserves the offset's scalar or vector width,
 including `int` for 1D and `int3` for 3D textures instead of always using `int2`.
-The SPIR-V backend leaves out the counter and exit it adds to every loop (`force_loop_bounding`) where
-`back/bounded_loop.rs`, a module of Horizon's, proves that the loop ends by itself: a local integer
-counter that only the loop's own step changes, compared with a bound it cannot wrap past.
+The SPIR-V and MSL backends leave out the counter and exit they add to every loop
+(`force_loop_bounding`) where `back/bounded_loop.rs`, a module of Horizon's, proves that the loop
+ends by itself: a local integer counter that only the loop's own step changes, compared with a
+bound it cannot wrap past.
+The SPIR-V backend preserves unordered float inequality and switch fall-through past shared case
+labels. GLSL image atomics carry the previous texel value through the IR so writers can use the
+atomic result.
+
+## pp-rs
+
+`third_party/pp-rs` is [pp-rs](https://github.com/Kangz/glslpp-rs) 0.2.1 by the pp-rs developers,
+the preprocessor of naga's GLSL frontend, without its tests. Horizon limits how deep conditions and
+macro arguments nest and how many steps a source's macros take to expand, and reports
+`RecursionLimitReached` past either, where the stack overflowed or the parse did not end. It is
+licensed under the BSD 3-Clause license (`LICENSE` in that folder):
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2020, Corentin Wallez
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## DirectX Shader Compiler
 
@@ -156,9 +213,20 @@ files ship beside the DLL as `DXC-LICENSE-MS.txt` and `DXC-LICENSE-LLVM.txt`, wi
 `third_party/libmimalloc-sys` is [libmimalloc-sys](https://github.com/purpleprotocol/mimalloc_rust)
 0.1.49 by Octavian Oncescu, with the [mimalloc](https://github.com/microsoft/mimalloc) v3 sources it
 bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under the MIT license
-(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. One
-change: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
-x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264).
+(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. Two
+changes: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
+x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264); and `build.rs`
+sets `MI_ENABLE_LARGE_PAGES=0`, which keeps less freed memory committed.
+
+## KEMAR headphone measurements
+
+`crates/horizon-client-render/src/audio/kemar.mhr` is the unmodified
+[default HRTF from OpenAL Soft 1.25.2](https://github.com/kcat/openal-soft/blob/b2c48f7718ef3fcf67921a8b6534c4914e328970/hrtf/Default%20HRTF.mhr)
+(LGPL-2.0-or-later), derived from Bill Gardner and Keith Martin's
+[KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html),
+Copyright 1994 by the MIT Media Laboratory. The data is provided free with no restrictions
+on use, provided the authors are cited when the data is used in any research or commercial
+application. See `kemar.LICENSE` beside the data for attribution, terms and checksum.
 
 ## winit
 
@@ -177,13 +245,15 @@ by The Pixelify Sans Project Authors, licensed under the SIL Open Font License 1
 
 ## GreatDocBrown controller glyphs
 
-`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx}_*.png` adapt
+`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx,st}_*.png` adapt
 [GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui),
 released by its author under
 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Atreus171 directed and
 curated the Horizon variants, including the platform-specific D-pads, shared stick-click glyphs,
 sizing and placement. The controller and platform names identify layouts only; their owners do
-not endorse Horizon. See `CREDITS-GreatDocBrown.txt` beside the textures.
+not endorse Horizon. The `gdb-playstation-2.png` reference sheet was modified and supplied by
+Atreus171 from that CC0 pack; its selection, arrangement and crops are the Horizon adaptation,
+not a separate third-party asset or license. See `CREDITS-GreatDocBrown.txt` beside the textures.
 
 ## Pixelarticons
 

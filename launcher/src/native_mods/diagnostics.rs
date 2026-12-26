@@ -1,33 +1,45 @@
 //! Compiler guidance for declared internals and lossy stderr line reading.
 use std::io::BufRead;
 
-/// Reads complete `\n`-delimited byte lines from `reader`, stripping a trailing `\n` (and
-/// preceding `\r`) and substituting U+FFFD for invalid UTF-8 sequences so malformed compiler
-/// output never aborts reading subsequent diagnostics.
+/// Reads the lines of `reader`, ended by `\n`, `\r\n` or a lone `\r`, substituting U+FFFD for
+/// invalid UTF-8 sequences so malformed compiler output never aborts reading subsequent
+/// diagnostics. Cargo redraws its progress bar with a lone `\r`: each one is handed on as it is
+/// drawn, not with the next `\n`, which a long compile keeps back (#28585). A blank line ended so
+/// only wipes the bar and is left out.
 pub(super) fn for_each_lossy_line(
     mut reader: impl BufRead,
     mut on_line: impl FnMut(String),
 ) -> std::io::Result<()> {
     let mut raw = Vec::new();
+    // Whether the last byte was a `\r`.
+    let mut returned = false;
     loop {
-        raw.clear();
-        let read = loop {
-            match reader.read_until(b'\n', &mut raw) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         };
-        if read == 0 {
+        if chunk.is_empty() {
+            if !raw.is_empty() {
+                on_line(String::from_utf8_lossy(&raw).into_owned());
+            }
             return Ok(());
         }
-        if raw.last() == Some(&b'\n') {
-            raw.pop();
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
+        let read = chunk.len();
+        for &byte in chunk {
+            match byte {
+                // The end of a `\r\n`: its line went out with the `\r`.
+                b'\n' if returned => {}
+                b'\r' if !raw.is_empty() && raw.trim_ascii().is_empty() => raw.clear(),
+                b'\n' | b'\r' => {
+                    on_line(String::from_utf8_lossy(&raw).into_owned());
+                    raw.clear();
+                }
+                _ => raw.push(byte),
             }
+            returned = byte == b'\r';
         }
-        on_line(String::from_utf8_lossy(&raw).into_owned());
+        reader.consume(read);
     }
 }
 
@@ -48,10 +60,33 @@ pub(super) fn with_internals_hint(error: String) -> String {
     }
 }
 
+/// What to do when Cargo couldn't give a crate's file its 1970 time (#16702): the Cargo home is on
+/// FAT32 or exFAT, where it stays only when it couldn't move (`rust_toolchain::cargo_home`). Cargo
+/// itself names neither the drive nor a way out ("The parameter is incorrect", os error 87).
+pub(super) fn with_file_times_hint(error: String) -> String {
+    if error.contains("failed to set mtime") && error.contains("(os error 87)") {
+        format!("{error}\n{}", crate::i18n::tr("The drive the launcher's build folder is on (FAT32 or exFAT, as on many portable drives) can't store the 1970 file times some crates carry. Move the launcher's data to an NTFS drive in Settings > Data folder, then build again."))
+    } else {
+        error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufReader, Read};
+
+    /// Cargo's words on a FAT32 or exFAT Cargo home, in a Windows set to Chinese (the report in
+    /// #16702): the hint says what to do; another failure is left as it was.
+    #[test]
+    fn a_crate_time_the_drive_cant_store_says_what_to_do() {
+        let cargo = "error: failed to unpack package `itoa v0.4.8`\n…\nCaused by:\n  failed to set mtime for `E:\\Games\\Horizon-data\\launcher\\cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\itoa-0.4.8\\.cargo_vcs_info.json`\n\nCaused by:\n  参数错误。 (os error 87)";
+        let hinted = super::with_file_times_hint(cargo.to_owned());
+        assert!(hinted.starts_with(cargo));
+        assert!(hinted.contains("NTFS"), "{hinted}");
+        let other = "error: failed to set mtime for `x`: Access is denied. (os error 5)";
+        assert_eq!(super::with_file_times_hint(other.to_owned()), other);
+    }
 
     #[test]
     fn lossy_line_reader_replaces_bad_bytes_and_retries_interrupted() {
@@ -99,6 +134,29 @@ mod tests {
                 "warning: unterminated",
             ]
         );
+
+        // Cargo's bar is handed on while cargo is still compiling, before any `\n` (#28585).
+        let drawn = [
+            Ok(b"   Compiling b v1\r\n\r\n   Building [=> ] 1/3: b    \r" as &[u8]),
+            Err(std::io::Error::other("still compiling")),
+        ];
+        let mut seen = Vec::new();
+        let bar = FlakyReader {
+            chunks: &drawn,
+            index: 0,
+        };
+        for_each_lossy_line(BufReader::new(bar), |line| seen.push(line)).unwrap_err();
+        assert_eq!(
+            seen,
+            ["   Compiling b v1", "", "   Building [=> ] 1/3: b    "]
+        );
+        // Wiping the bar is no line, and the error after it starts its own.
+        let mut seen = Vec::new();
+        for_each_lossy_line(&b"Building [=> ] 1/3\r        \rerror: x\n"[..], |line| {
+            seen.push(line)
+        })
+        .unwrap();
+        assert_eq!(seen, ["Building [=> ] 1/3", "error: x"]);
 
         let failing = [
             Ok(b"first line\n" as &[u8]),

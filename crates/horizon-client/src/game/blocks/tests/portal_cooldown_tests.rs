@@ -61,6 +61,9 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         .default_state("minecraft:nether_portal")
         .unwrap();
     game.world.set(entry.x, entry.y, entry.z, portal).unwrap();
+    // Open the world's epoch before loading: a lone traveller (the arrow)
+    // leaves through its entity handle, which needs one.
+    game.native_lifecycle_open_started();
     let kinds = [
         "minecraft:oak_boat",
         "minecraft:minecart",
@@ -91,7 +94,7 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         .update(Some(crate::ticket_levels::Sources::default()));
     game.handle_vehicle_portals();
     game.handle_entity_portals();
-    game.handle_portals(false, true);
+    game.handle_portals(PortalPass::AfterMove);
     for id in &ids {
         assert_eq!(game.portals.entities.get(id).unwrap().cooldown, 5);
     }

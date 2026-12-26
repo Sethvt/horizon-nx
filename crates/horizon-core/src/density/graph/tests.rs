@@ -2,6 +2,31 @@ use super::*;
 use std::sync::Mutex;
 
 #[test]
+fn clamp_compilation_uses_the_declared_input_range() {
+    let mut graph = DensityGraph::new();
+    // The binding intentionally samples outside its declared bounds.
+    let input = graph
+        .bind(
+            Arc::new(ConstantSampler(3.0)),
+            Interval::exact(0.0).unwrap(),
+            7,
+        )
+        .unwrap();
+    let root = graph
+        .insert(GraphNode::Clamp {
+            input,
+            min: -1.0,
+            max: 1.0,
+        })
+        .unwrap();
+    let sampler = DensityCompiler::new(graph).compile_raw(root).unwrap();
+    assert_eq!(
+        sampler.sample_value(&mut SamplerContext::default(), [0; 3]),
+        Ok(3.0)
+    );
+}
+
+#[test]
 fn power_literal_selection_retains_signed_zeros_and_negative_fallback_behavior() {
     let signaling_base = UnarySampler {
         input: Arc::new(ConstantSampler(0.0)),
@@ -602,4 +627,367 @@ fn positive_y_bounds_read_a_y_range_choice_with_a_nonpositive_fallback() {
     let not_y = choice(&mut graph, noise_like, 0.0, 50.0, minus_one);
     assert_eq!(graph.positive_y_bounds(not_y), Ok(None));
     assert_eq!(graph.positive_y_bounds(gradient), Ok(None));
+}
+
+#[test]
+fn rung2_export_unwraps_cache_and_mirrors_divide_fold() {
+    let mut graph = DensityGraph::new();
+    let two = graph.insert(GraphNode::Constant(2.0)).unwrap();
+    let four = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let square = graph
+        .insert(GraphNode::Unary {
+            kind: GraphUnary::Square,
+            input: two,
+        })
+        .unwrap();
+    let divide = graph
+        .insert(GraphNode::Binary {
+            kind: GraphBinary::Divide,
+            left: square,
+            right: four,
+        })
+        .unwrap();
+    let clamp = graph
+        .insert(GraphNode::Clamp {
+            input: divide,
+            min: -1.0,
+            max: 10.0,
+        })
+        .unwrap();
+    let cached = graph.insert(GraphNode::Cache(clamp)).unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let program = compiler.try_export_rung2(cached).unwrap();
+    // compile_binary folds x / 4.0 to x * (1.0 / 4.0); export mirrors it.
+    let DensityProgram::Clamp { input, .. } = &program else {
+        panic!("expected clamp export, got {program:?}")
+    };
+    let DensityProgram::Binary { kind, right, .. } = &**input else {
+        panic!("expected binary export, got {input:?}")
+    };
+    assert_eq!(*kind, BinaryKind::Multiply);
+    assert_eq!(**right, DensityProgram::Constant(0.25));
+    let sampler = compiler.compile_raw(clamp).unwrap();
+    let expected = sampler
+        .sample_value(&mut SamplerContext::default(), [0; 3])
+        .unwrap();
+    assert_eq!(expected.to_bits(), 1.0f32.to_bits());
+    assert_eq!(program.evaluate(123.0).to_bits(), expected.to_bits());
+    assert!(compiler.rung2_blockers(cached).is_empty());
+}
+
+#[test]
+fn rung2_export_bounds_shared_subgraph_expansion() {
+    let mut graph = DensityGraph::new();
+    let mut root = graph.insert(GraphNode::Constant(1.0)).unwrap();
+    // Every node references the previous one twice, so n + 1 graph nodes
+    // describe 2^n program nodes. The graph is tiny and within the depth
+    // limit; only the export budget bounds the expansion.
+    let depth = MAX_PROGRAM_NODES.ilog2() as usize + 1;
+    for _ in 0..depth {
+        root = graph
+            .insert(GraphNode::Binary {
+                kind: GraphBinary::Add,
+                left: root,
+                right: root,
+            })
+            .unwrap();
+    }
+    let compiler = DensityCompiler::new(graph);
+    assert!(compiler.rung2_blockers(root).is_empty());
+    assert_eq!(
+        compiler.try_export_rung2(root).unwrap_err().reason,
+        ProgramExportReason::ProgramTooLarge
+    );
+}
+
+#[test]
+fn rung2_blockers_classify_each_reachable_blocker_once() {
+    let mut graph = DensityGraph::new();
+    let four = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let sqrt = graph
+        .insert(GraphNode::Unary {
+            kind: GraphUnary::Sqrt,
+            input: four,
+        })
+        .unwrap();
+    let slice = graph
+        .insert(GraphNode::Slice {
+            axis: crate::geometry::Axis::Y,
+            coordinate: 0,
+            input: sqrt,
+        })
+        .unwrap();
+    let bound = graph
+        .bind(
+            Arc::new(ConstantSampler(1.0)),
+            Interval::exact(1.0).unwrap(),
+            7,
+        )
+        .unwrap();
+    let root = graph
+        .insert(GraphNode::Binary {
+            kind: GraphBinary::Add,
+            left: slice,
+            right: bound,
+        })
+        .unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let blockers = compiler.rung2_blockers(root);
+    let reasons: Vec<ProgramExportReason> = blockers.iter().map(|blocker| blocker.reason).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ProgramExportReason::NeedsContext,
+            ProgramExportReason::UnsupportedOperation,
+            ProgramExportReason::BoundSampler,
+        ]
+    );
+    assert_eq!(
+        compiler.try_export_rung2(root).unwrap_err().reason,
+        ProgramExportReason::NeedsContext
+    );
+}
+
+#[test]
+fn rung2_leaves_26_4_upscale_on_the_cpu() {
+    let mut graph = DensityGraph::new();
+    let input = graph.insert(GraphNode::Constant(4.0)).unwrap();
+    let root = graph
+        .insert(GraphNode::Upscale {
+            input,
+            axes: [UpscaleAxis {
+                mode: UpscaleMode::NearestNeighbor,
+                cell_size: 2,
+            }; 3],
+        })
+        .unwrap();
+    let compiler = DensityCompiler::new(graph);
+    let blocker = compiler.try_export_rung2(root).unwrap_err();
+    assert_eq!(blocker.node_kind, "Upscale");
+    assert_eq!(blocker.reason, ProgramExportReason::NeedsContext);
+    let blockers = compiler.rung2_blockers(root);
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].node_kind, "Upscale");
+    assert_eq!(blockers[0].reason, ProgramExportReason::NeedsContext);
+}
+
+#[test]
+fn rows_above_the_sky_bound_hold_no_terrain() {
+    let mut noises = crate::noise::NormalNoise::builder();
+    noises.set_base_octave(-5).set_octave_count(3).unwrap();
+    let mut graph = DensityGraph::new();
+    let noise = graph
+        .register_noise("horizon:hills".to_owned(), noises.build().unwrap())
+        .unwrap();
+    let mut insert = |node| graph.insert(node).unwrap();
+    let zero = insert(GraphNode::Constant(0.0));
+    let mut noise_at = |y_scale| {
+        insert(GraphNode::Noise {
+            noise,
+            xz_scale: 1.0,
+            y_scale,
+            shift_x: zero,
+            shift_y: zero,
+            shift_z: zero,
+        })
+    };
+    // Vanilla's shape: a 3D noise and a height that a 2D noise moves, on a 4x8x4 lattice.
+    let (solid, hills) = (noise_at(1.0), noise_at(0.0));
+    let height = insert(GraphNode::Gradient {
+        axis: Axis::Y,
+        tiling: TilingMode::ClampToEdge,
+        from: -64,
+        to: 320,
+        low: 4.0,
+        high: -20.0,
+    });
+    let mut add = |left, right| {
+        insert(GraphNode::Binary {
+            kind: GraphBinary::Add,
+            left,
+            right,
+        })
+    };
+    let column = add(height, hills);
+    let sum = add(column, solid);
+    let density = insert(GraphNode::Upscale {
+        input: sum,
+        axes: [4, 8, 4].map(|cell_size| UpscaleAxis {
+            mode: UpscaleMode::InterpolateLinear,
+            cell_size,
+        }),
+    });
+    let alone = insert(GraphNode::Upscale {
+        input: solid,
+        axes: [4, 8, 4].map(|cell_size| UpscaleAxis {
+            mode: UpscaleMode::NearestNeighbor,
+            cell_size,
+        }),
+    });
+    assert!(graph.sky_bound(alone).is_none());
+    let bound = graph.sky_bound(density).unwrap();
+    let mut compiler = DensityCompiler::new_seeded(graph, 1, false);
+    let sampler = compiler.get_sampler(density).unwrap();
+    let sky = compiler.get_sampler(bound.function).unwrap();
+    let mut context = SamplerContext::default();
+    let mut values = vec![0.0; 16 * 384 * 16];
+    for chunk in 0..32 {
+        let volume = DensityVolume::new([16, 384, 16], [chunk * 176, -64, 0], [1; 3]).unwrap();
+        let rows = context
+            .rows_below_sky(sky.as_ref(), bound.cell, volume, -64)
+            .unwrap();
+        assert!(rows < 200, "{rows} rows");
+        sampler
+            .sample_volume(&mut context, &mut values, volume)
+            .unwrap();
+        let kept = DensityVolume::new([16, rows as i32, 16], volume.minimum(), [1; 3]).unwrap();
+        let mut below = vec![0.0; kept.size()];
+        sampler
+            .sample_volume(&mut context, &mut below, kept)
+            .unwrap();
+        for (column, below) in values
+            .as_chunks::<384>()
+            .0
+            .iter()
+            .zip(below.chunks_exact(rows))
+        {
+            assert_eq!(column[..rows], *below);
+            assert!(column[..rows].iter().any(|value| *value > 0.0));
+            assert!(column[rows..].iter().all(|value| *value < 0.0));
+        }
+        // Rows up to `keep` count whatever the density, in whole cells.
+        assert_eq!(
+            context.rows_below_sky(sky.as_ref(), bound.cell, volume, 250),
+            Ok(320)
+        );
+    }
+}
+
+#[test]
+fn sky_bound_refuses_graphs_that_can_rise_between_corners() {
+    let mut graph = DensityGraph::new();
+    // Interpolated from one height of a cell to the next: straight lines between two corners.
+    let mut line = |low, high| {
+        let input = graph.insert(GraphNode::Gradient {
+            axis: Axis::Y,
+            tiling: TilingMode::ClampToEdge,
+            from: 200,
+            to: 208,
+            low,
+            high,
+        });
+        let axes = [4, 8, 4].map(|cell_size| UpscaleAxis {
+            mode: UpscaleMode::InterpolateLinear,
+            cell_size,
+        });
+        let input = input.unwrap();
+        graph.insert(GraphNode::Upscale { input, axes }).unwrap()
+    };
+    let (rising, falling) = (line(-2.0, 2.0), line(1.25, -0.75));
+    // Rounding at this size is more than the height of the upper corner.
+    let steep = line(-1.0e6, -0.002);
+    let clamped = graph
+        .insert(GraphNode::Clamp {
+            input: rising,
+            min: -10.0,
+            max: 0.0,
+        })
+        .unwrap();
+    let mut join = |kind, left, right| {
+        graph
+            .insert(GraphNode::Binary { kind, left, right })
+            .unwrap()
+    };
+    // -0.75 at both corners and 0.25 between them.
+    let bent = join(GraphBinary::Add, clamped, falling);
+    let highest = join(GraphBinary::Maximum, clamped, falling);
+    assert!(graph.sky_bound(bent).is_none());
+    assert!(graph.sky_bound(steep).is_none());
+    assert!(graph.sky_bound(rising).is_some());
+    assert!(graph.sky_bound(highest).is_some());
+}
+
+#[test]
+fn sky_bound_of_a_choice_is_never_below_either_branch() {
+    let mut graph = DensityGraph::new();
+    let mut insert = |node| graph.insert(node).unwrap();
+    let gradient = |low, high| GraphNode::Gradient {
+        axis: Axis::Y,
+        tiling: TilingMode::ClampToEdge,
+        from: 0,
+        to: 64,
+        low,
+        high,
+    };
+    let zero = insert(GraphNode::Constant(0.0));
+    let huge = insert(GraphNode::Constant(400.0));
+    let below = insert(GraphNode::Constant(-401.0));
+    let height = insert(gradient(4.0, -4.0));
+    let ends = insert(gradient(-3.0, 5.0));
+    let mut add = |left, right| {
+        insert(GraphNode::Binary {
+            kind: GraphBinary::Add,
+            left,
+            right,
+        })
+    };
+    let outside = add(huge, huge);
+    // As if a noise were left of it: a bound that may be over the true input.
+    let input = add(height, zero);
+    let choice = insert(GraphNode::Choice {
+        input,
+        min: -8.0,
+        max: 0.0,
+        inside: ends,
+        outside,
+    });
+    let sum = insert(GraphNode::Binary {
+        kind: GraphBinary::Add,
+        left: choice,
+        right: below,
+    });
+    let density = insert(GraphNode::Upscale {
+        input: sum,
+        axes: [4, 8, 4].map(|cell_size| UpscaleAxis {
+            mode: UpscaleMode::InterpolateLinear,
+            cell_size,
+        }),
+    });
+    let bound = graph.sky_bound(density).unwrap();
+    let mut compiler = DensityCompiler::new(graph);
+    let sampler = compiler.get_sampler(density).unwrap();
+    let sky = compiler.get_sampler(bound.function).unwrap();
+    let mut context = SamplerContext::default();
+    for y in (0..=64).step_by(8) {
+        let real = sampler.sample_value(&mut context, [0, y, 0]).unwrap();
+        let bound = sky.sample_value(&mut context, [0, y, 0]).unwrap();
+        assert!(bound >= real, "{bound} under {real} at {y}");
+    }
+}
+
+/// Sixty-one functions with a thousand million paths through them.
+#[test]
+fn sky_bound_reads_a_shared_function_once() {
+    let mut graph = DensityGraph::new();
+    let mut shared = graph
+        .insert(GraphNode::Gradient {
+            axis: Axis::Y,
+            tiling: TilingMode::ClampToEdge,
+            from: 0,
+            to: 64,
+            low: 1.0,
+            high: -1.0,
+        })
+        .unwrap();
+    for _ in 0..30 {
+        let sum = graph
+            .insert(GraphNode::Binary {
+                kind: GraphBinary::Add,
+                left: shared,
+                right: shared,
+            })
+            .unwrap();
+        shared = graph.insert(GraphNode::Cache(sum)).unwrap();
+    }
+    assert!(graph.sky_bound(shared).is_none());
 }

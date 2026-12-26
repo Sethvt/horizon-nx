@@ -308,6 +308,54 @@ pub mod tests {
         assert!(r.parts.block_entities.is_empty());
     }
 
+    /// A vanilla block entity is reached by its block: the part joins the block's table, not a
+    /// type's, and `block_entity_listens` finds it for the hook it names only.
+    #[test]
+    pub(crate) fn a_part_on_a_vanilla_block_serves_the_block_scoped_hooks() {
+        struct Watch;
+        #[mod_api::horizon_part]
+        impl BlockPart for Watch {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for Watch {
+            fn block_entity_tick_post(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &mut BlockEntityTickPostEvent<'_>,
+            ) {
+            }
+        }
+        struct Watcher;
+        #[mod_api::__subscriptions]
+        impl Hooks for Watcher {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let hopper = r.block_key("minecraft:hopper");
+                r.block_entity_part_on_block(hopper, Watch);
+            }
+        }
+        let mut r = super::PartRegistrar::new("test");
+        let hopper = r.block_key("minecraft:hopper");
+        (&mut r as &mut dyn Registrar).block_entity_part_on_block(hopper, Watch);
+        assert_eq!(r.parts.block_entities["minecraft:hopper"].len(), 1);
+        assert!(r.parts.block_entity_kinds.is_empty());
+
+        mark_game_thread();
+        let mods: Mods = vec![ModEntry::new("test", Box::new(Watcher))].into();
+        crate::__private::install(mods.clone());
+        install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        assert!(crate::__private::block_entity_listens(
+            HookId::BlockEntityTickPost,
+            "minecraft:hopper"
+        ));
+        assert!(!crate::__private::block_entity_listens(
+            HookId::BlockEntityTickPost,
+            "minecraft:furnace"
+        ));
+        assert!(!crate::__private::block_entity_listens(
+            HookId::BlockEntitySubmit,
+            "minecraft:hopper"
+        ));
+    }
+
     #[test]
     pub(crate) fn a_duplicate_native_part_returns_its_typed_error_and_keeps_the_first() {
         let mut r = super::PartRegistrar::new("test");
@@ -400,12 +448,7 @@ pub mod tests {
         impl BlockPart for Rotor {}
         #[mod_api::horizon_part]
         impl BlockEntityPart for Rotor {
-            fn block_entity_submit(
-                &self,
-                _: &dyn ClientHost,
-                _: &mut BlockEntitySubmitEvent<'_>,
-            ) {
-            }
+            fn block_entity_submit(&self, _: &dyn ClientHost, _: &mut BlockEntitySubmitEvent<'_>) {}
         }
         struct Machine(&'static str, &'static str);
         #[mod_api::__subscriptions]
@@ -417,9 +460,8 @@ pub mod tests {
         }
         // Another test may have installed parts with tags: a dispatch must run on a game thread.
         mark_game_thread();
-        let listens = |block| {
-            crate::__private::block_entity_listens(HookId::BlockEntitySubmit, block)
-        };
+        let listens =
+            |block| crate::__private::block_entity_listens(HookId::BlockEntitySubmit, block);
         let install = |kind: &'static str, block: &'static str| {
             let mods: Mods = vec![ModEntry::new("test", Box::new(Machine(kind, block)))].into();
             crate::__private::install(mods.clone());
@@ -437,8 +479,14 @@ pub mod tests {
             "the part does not subscribe to the bounds hook"
         );
         install("shutter", "test:other");
-        assert!(!listens("test:casing"), "the reinstalled table no longer draws it");
-        assert!(listens("test:other"), "the reinstalled table draws its block");
+        assert!(
+            !listens("test:casing"),
+            "the reinstalled table no longer draws it"
+        );
+        assert!(
+            listens("test:other"),
+            "the reinstalled table draws its block"
+        );
     }
 
     /// A part that ticks without any part answering `block_entity_ticks` for its block is
@@ -450,8 +498,7 @@ pub mod tests {
         impl BlockPart for Quiet {}
         #[mod_api::horizon_part]
         impl BlockEntityPart for Quiet {
-            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {
-            }
+            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {}
         }
         struct Loud;
         #[mod_api::horizon_part]
@@ -461,8 +508,7 @@ pub mod tests {
             fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
                 event.ticks = true;
             }
-            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {
-            }
+            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {}
         }
         let mut r = super::PartRegistrar::new("test");
         let quiet = (&mut r as &mut dyn Registrar)
@@ -579,6 +625,29 @@ impl BlockEntitiesRegistrar for PartRegistrar {
         }
     }
 
+    fn attach_block_entity_part_on_block(
+        &mut self,
+        block: crate::BlockKey,
+        kind: &'static str,
+        part: Arc<dyn BlockEntityPart>,
+    ) {
+        let slot = mod_vocab::__private::parts_installation::block_key_slot(block);
+        let id = self
+            .registry_keys
+            .borrow()
+            .blocks
+            .id(slot)
+            .map(str::to_owned);
+        let Some(id) = id else {
+            self.refused.push(format!(
+                "mod {}: invalid block key slot {slot}",
+                self.mod_id
+            ));
+            return;
+        };
+        self.attach_known(|p| &mut p.block_entities, kind, &id, part);
+    }
+
     fn declare_block_entity_part_state(
         &mut self,
         part: &'static str,
@@ -598,6 +667,30 @@ impl BlockEntitiesRegistrar for PartRegistrar {
         before_game: bool,
         provider: BlockProviderOf,
     ) {
+        self.register_block_entity_provider(name, kind, before_game, provider, None);
+    }
+
+    fn discoverable_block_entity_capability(
+        &mut self,
+        name: &'static str,
+        kind: &crate::BlockEntityTypeKey,
+        before_game: bool,
+        provider: BlockProviderOf,
+        discovery: Arc<dyn crate::BlockCapabilityDiscovery>,
+    ) {
+        self.register_block_entity_provider(name, kind, before_game, provider, Some(discovery));
+    }
+}
+
+impl PartRegistrar {
+    fn register_block_entity_provider(
+        &mut self,
+        name: &'static str,
+        kind: &crate::BlockEntityTypeKey,
+        before_game: bool,
+        provider: BlockProviderOf,
+        discovery: Option<Arc<dyn crate::BlockCapabilityDiscovery>>,
+    ) {
         self.capability(
             |p| &mut p.capabilities,
             Some(|p| &p.block_capabilities),
@@ -607,7 +700,7 @@ impl BlockEntitiesRegistrar for PartRegistrar {
             {
                 let handler =
                     mod_vocab::__private::parts_installation::block_provider_handler(&provider);
-                (provider, handler)
+                (provider, handler, discovery)
             },
         );
     }

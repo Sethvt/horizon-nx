@@ -34,6 +34,7 @@ fn install(game: &mut super::Game<'_>, shadow: bool) {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         Default::default(),
     );
     renderer.set_native_shader_pack(Some(pack)).unwrap();
@@ -64,6 +65,7 @@ fn mesh(game: &super::Game<'_>, sy: i32) -> SectionMesh {
         cutout_leaves: s.cutout_leaves,
         opaque_ice: false,
         translucent_layers: &[],
+        model_data: &[],
         leaf_culling: s.leaf_culling,
         hidden_states: &context.hidden_states,
         part_tables: &context.part_tables,
@@ -186,6 +188,11 @@ fn terrain_looks_stay_with_their_quads_through_pack_changes() {
         frame(game);
         frame(game);
         held_as_handed(game, key, "the same pack again");
+        // A device without flat draws (a software renderer) keeps that arena under every pack.
+        if !game.renderer.as_ref().unwrap().flat_draws() {
+            assert!(split, "the translucent arena is always there");
+            return;
+        }
         // Without `[shadow]`, flat draws give translucent quads an arena of their own: the
         // layout change drops every section, which the game meshes again.
         install(game, false);

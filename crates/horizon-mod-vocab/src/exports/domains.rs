@@ -8,15 +8,21 @@ pub mod item;
 pub mod permission;
 pub mod runtime;
 pub mod text;
+// Outside `wire`, whose whole text every call's identity covers.
+mod published_events;
+#[allow(missing_docs)]
+pub(crate) mod published_forms;
 pub mod wire;
 pub mod world;
 pub use backend::{
-    ActionOutcome, ActionRefused, BackendMutRef, BackendRef, ClientBackendMutRef, NoBackend,
-    backend_mut_of, backend_of, client_backend_mut_of,
+    AccessRefusal, ActionOutcome, ActionRefused, AttackRefused, BackendMutRef, BackendRef,
+    ClientBackendMutRef, NoBackend, backend_mut_of, backend_of, client_backend_mut_of,
 };
 pub use block::types::*;
+pub use client::sound_effects::{SoundEffects, SoundPlay};
 pub use client::types::*;
 pub use command::types::*;
+pub use entity::armor_stand::{ArmorStandFlags, ArmorStandPose};
 pub use entity::effect_category::EffectCategory;
 pub use entity::types::*;
 pub use item::types::*;
@@ -25,7 +31,7 @@ pub(crate) use runtime::TEST_MODS;
 pub use runtime::{Flow, ModEntry, Mods, subscribed_by};
 pub(crate) use runtime::{
     entered, entered_owned_with_id, entered_parts, entered_with_id, install, listened, mark_mod,
-    mod_index_on, mods, set_mod_enabled,
+    mod_index_on, mods, packet_filter_matches, set_mod_enabled,
 };
 pub use world::types::*;
 #[doc(hidden)]

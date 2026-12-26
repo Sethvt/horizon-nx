@@ -12,7 +12,11 @@ impl dyn Registrar + '_ {
         self.block_capability_registered(key.name, type_name::<T>(), block)
     }
 
-    /// Whether the game or an earlier/current registration covers this entity type.
+    /// Whether the game or an earlier/current registration covers this entity type, including
+    /// [`ALL_ENTITY_FAMILY`](crate::ALL_ENTITY_FAMILY) / [`Self::entity_capability_all`] and,
+    /// where living entity classification is known (built-in living types and mod types that
+    /// declared entity attributes earlier in registration),
+    /// [`LIVING_ENTITY_FAMILY`](crate::LIVING_ENTITY_FAMILY).
     pub fn is_entity_capability_registered<T: ?Sized + 'static, C: 'static>(
         &mut self,
         key: &EntityCapabilityKey<T, C>,
@@ -31,8 +35,9 @@ impl dyn Registrar + '_ {
     }
 
     /// Mark whether forwarding this capability to another block is safe. Unmarked keys are
-    /// not proxyable. Repeating the same mark is allowed; contradicting an explicit mark
-    /// refuses registration, as NeoForge 26.3's `setProxyable`/`setNonProxyable` do.
+    /// not proxyable. The game seeds its built-in transfer capabilities proxyable; repeating
+    /// that `true` mark is allowed, and contradicting it with `false` refuses registration,
+    /// as NeoForge 26.3's `setProxyable`/`setNonProxyable` do for any explicit mark.
     pub fn set_capability_proxyable<T: ?Sized + 'static>(
         &mut self,
         key: &CapabilityKey<T>,

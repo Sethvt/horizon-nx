@@ -57,9 +57,12 @@ fn enabled_packs_override_worldgen_in_order() {
     );
     let tag_packs: Vec<&str> = o.tags("biome_tags").map(|(_, p, _)| p).collect();
     assert_eq!(tag_packs, ["file/b", "file/a"]);
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("minecraft:new_peaks"));
-    assert!(warnings[1].contains("worldgen/world_preset"));
+    assert_eq!(
+        o.entries(overrides::WORLD_PRESETS).collect::<Vec<_>>(),
+        [("minecraft:normal", "{}")]
+    );
     assert_eq!(
         o.level_height("minecraft:overworld").map(|h| h.height),
         Some(2096)
@@ -221,18 +224,16 @@ fn higher_pack_filter_hides_lower_worldgen_and_dimension_files() {
         ]
     );
     // Warnings are emitted only for files that survived filtering.
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
         warnings
             .iter()
             .any(|w| w.contains("kept_bad.json: unreadable")),
         "{warnings:?}"
     );
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("file/a_lower: worldgen/world_preset: 1 files")),
-        "{warnings:?}"
+    assert_eq!(
+        o.entries(overrides::WORLD_PRESETS).collect::<Vec<_>>(),
+        [("test:kept", "{}")]
     );
     assert!(
         !warnings.iter().any(|w| w.contains("blocked_bad.json")),
@@ -248,4 +249,112 @@ fn higher_pack_filter_hides_lower_worldgen_and_dimension_files() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A content mod's dimension type reaches the generator, and a world's data
+/// pack replaces it.
+#[test]
+fn a_world_pack_wins_over_a_content_mods_dimension_type() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("root");
+    write(
+        &root,
+        &overrides::mod_layer_file(overrides::DIMENSION_TYPES),
+        r#"{"litho:tall":"mod","litho:own":"mod"}"#,
+    );
+    let (o, warnings) = worldgen_overrides_in(&root, &[], |_| true);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        o.entries(overrides::DIMENSION_TYPES).collect::<Vec<_>>(),
+        [("litho:own", "mod"), ("litho:tall", "mod")]
+    );
+    let pack = scratch.path().join("pack");
+    write(&pack, "data/litho/dimension_type/tall.json", "pack");
+    let pack = DataPack::from_source("file/pack".into(), ResourceSource::directory(pack));
+    let (o, _) = worldgen_overrides_in(&root, &[&pack], |_| true);
+    assert_eq!(
+        o.entries(overrides::DIMENSION_TYPES).collect::<Vec<_>>(),
+        [("litho:own", "mod"), ("litho:tall", "pack")]
+    );
+}
+
+/// A pack's filter hides the terrain a content mod put in the root's bundles.
+#[test]
+fn a_world_pack_filter_hides_a_content_mods_terrain() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("root");
+    write(
+        &root,
+        "worldgen/densities.json",
+        r#"{"litho:flat":"0.5","litho:kept":"1.0"}"#,
+    );
+    let pack = scratch.path().join("pack");
+    write(
+        &pack,
+        "pack.mcmeta",
+        r#"{"pack":{"description":"","min_format":107,"max_format":107},"filter":{"block":[{"namespace":"litho","path":"worldgen/density_function/flat\\.json"}]}}"#,
+    );
+    let pack = DataPack::from_source("file/pack".into(), ResourceSource::directory(pack));
+    let (o, _) = worldgen_overrides_in(&root, &[&pack], |_| true);
+    assert!(o.hides("densities", "litho:flat"));
+    assert!(!o.hides("densities", "litho:kept"));
+}
+
+/// A pack's filter hides a shared `c:` tag, or a content mod's, from the generator too.
+#[test]
+fn a_world_pack_filter_hides_a_shared_block_tag_from_the_generator() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("root");
+    write(
+        &root,
+        "worldgen/block_tags.json",
+        r#"{"c:stones":"{}","c:ores":"{}","minecraft:dirt":"{}"}"#,
+    );
+    let pack = scratch.path().join("pack");
+    write(
+        &pack,
+        "pack.mcmeta",
+        r#"{"pack":{"description":"","min_format":107,"max_format":107},"filter":{"block":[{"namespace":"c","path":"tags/block/stones\\.json"}]}}"#,
+    );
+    let pack = DataPack::from_source("file/pack".into(), ResourceSource::directory(pack));
+    let (o, _) = worldgen_overrides_in(&root, &[&pack], |_| true);
+    let bundle = std::fs::read(root.join("worldgen/block_tags.json")).unwrap();
+    let left = o.apply("block_tags", serde_json::from_slice(&bundle).unwrap());
+    assert_eq!(
+        left.keys().collect::<Vec<_>>(),
+        ["c:ores", "minecraft:dirt"]
+    );
+}
+
+/// A level that a mod registers in code keeps its generator and type when the mod also carries
+/// files for it: worlds were saved with the code's terrain.
+#[test]
+fn a_mods_code_wins_over_its_file_for_the_same_level() {
+    let level = overrides::ModDimension {
+        id: "litho:deep".into(),
+        stem: "code".into(),
+        dimension_type: "code".into(),
+        sea_level: None,
+    };
+    let file = |bundle, id: &str| (bundle, id.to_owned(), "file".to_owned());
+    let content = [
+        file(overrides::DIMENSIONS, "litho:deep"),
+        file(overrides::DIMENSION_TYPES, "litho:deep"),
+        file(overrides::DIMENSIONS, "litho:other"),
+    ];
+    let (o, _) = layered_worldgen(&[level], &content, &[], |_| true);
+    assert_eq!(
+        o.entries(overrides::DIMENSIONS).collect::<Vec<_>>(),
+        [("litho:deep", "code"), ("litho:other", "file")]
+    );
+    assert_eq!(
+        o.entries(overrides::DIMENSION_TYPES).collect::<Vec<_>>(),
+        [("litho:deep", "code")]
+    );
 }

@@ -8,9 +8,15 @@ impl PartRegistrar {
             mod_vocab::__private::parts_installation::builtin_block_capabilities()
         {
             parts.block_capability_order.push(name);
-            parts
-                .block_capability_metadata
-                .insert(name, (Arc::from(handler), None));
+            parts.block_capability_metadata.insert(
+                name,
+                (
+                    Arc::from(handler),
+                    mod_vocab::__private::parts_installation::builtin_block_capability_proxyable(
+                        name,
+                    ),
+                ),
+            );
         }
         parts
     }
@@ -38,7 +44,15 @@ impl PartRegistrar {
         true
     }
 
+    /// Whether `name`'s own providers or the game's cover block `id`, or, for an energy
+    /// capability, its 32-bit or 64-bit twin's, which a lookup of it falls back to.
     fn block_capability_covers(&self, name: &str, id: &str) -> bool {
+        self.block_capability_covers_itself(name, id)
+            || mod_vocab::__private::parts_installation::energy_twin(name)
+                .is_some_and(|twin| self.block_capability_covers_itself(twin, id))
+    }
+
+    fn block_capability_covers_itself(&self, name: &str, id: &str) -> bool {
         let declared_default = if name == crate::ITEMS.name {
             self.parts.default_block_containers.contains_key(id)
         } else if name == crate::FLUIDS.name {
@@ -73,6 +87,66 @@ impl PartRegistrar {
             })
             || mod_vocab::__private::parts_installation::block_capability_dependency(name)
                 .is_some_and(|source| self.block_capability_covers(source, id))
+    }
+
+    /// Whether `name`'s own providers or the game's cover entity type `id`, or, for an energy
+    /// capability, its twin's.
+    fn entity_capability_covers(&self, name: &str, id: &str) -> bool {
+        self.entity_capability_covers_itself(name, id)
+            || mod_vocab::__private::parts_installation::energy_twin(name)
+                .is_some_and(|twin| self.entity_capability_covers_itself(twin, id))
+    }
+
+    fn entity_capability_covers_itself(&self, name: &str, id: &str) -> bool {
+        self.parts
+            .entity_capabilities
+            .get(name)
+            .and_then(|types| types.get(id))
+            .is_some_and(|providers| !providers.is_empty())
+            || self
+                .parts
+                .entity_all_capabilities
+                .get(name)
+                .is_some_and(|providers| !providers.is_empty())
+            || (self
+                .parts
+                .entity_living_capabilities
+                .get(name)
+                .is_some_and(|providers| !providers.is_empty())
+                && (mod_vocab::__private::parts_installation::game_entity_type_is_living(id)
+                    || self.entity_attributes.iter().any(|decl| decl.id == id)))
+            || mod_vocab::__private::parts_installation::game_capability_registered(
+                ProvidedBy::Entity,
+                name,
+                id,
+            )
+    }
+
+    /// Whether `name`'s own providers or the game's cover item `id`, or, for an energy
+    /// capability, its twin's.
+    fn item_capability_covers(&self, name: &str, id: &str) -> bool {
+        self.item_capability_covers_itself(name, id)
+            || mod_vocab::__private::parts_installation::energy_twin(name)
+                .is_some_and(|twin| self.item_capability_covers_itself(twin, id))
+    }
+
+    fn item_capability_covers_itself(&self, name: &str, id: &str) -> bool {
+        self.parts
+            .item_capabilities
+            .get(name)
+            .and_then(|types| types.get(id))
+            .is_some_and(|providers| !providers.is_empty())
+            || mod_vocab::__private::parts_installation::game_capability_registered(
+                ProvidedBy::Item,
+                name,
+                id,
+            )
+            || ((name == crate::ITEM_ITEMS.name || name == crate::ITEM_STORAGE.name)
+                && self.parts.default_item_containers.contains_key(id))
+            // ITEM_STORAGE's default wraps ITEM_ITEMS, so a slot-only provider (or a
+            // declared container, above) answers by kind too.
+            || mod_vocab::__private::parts_installation::item_capability_dependency(name)
+                .is_some_and(|source| self.item_capability_covers(source, id))
     }
 }
 
@@ -121,16 +195,7 @@ impl CapabilityRegistrationRegistrar for PartRegistrar {
         else {
             return false;
         };
-        self.parts
-            .entity_capabilities
-            .get(name)
-            .and_then(|types| types.get(id))
-            .is_some_and(|providers| !providers.is_empty())
-            || mod_vocab::__private::parts_installation::game_capability_registered(
-                ProvidedBy::Entity,
-                name,
-                id,
-            )
+        self.entity_capability_covers(name, id)
     }
 
     fn item_capability_registered(&self, name: &str, item: &crate::ItemKey) -> bool {
@@ -143,18 +208,7 @@ impl CapabilityRegistrationRegistrar for PartRegistrar {
         else {
             return false;
         };
-        self.parts
-            .item_capabilities
-            .get(name)
-            .and_then(|types| types.get(id))
-            .is_some_and(|providers| !providers.is_empty())
-            || mod_vocab::__private::parts_installation::game_capability_registered(
-                ProvidedBy::Item,
-                name,
-                id,
-            )
-            || (name == crate::ITEM_ITEMS.name
-                && self.parts.default_item_containers.contains_key(id))
+        self.item_capability_covers(name, id)
     }
 
     fn set_block_capability_proxyable(
@@ -171,8 +225,19 @@ impl CapabilityRegistrationRegistrar for PartRegistrar {
             .block_capability_metadata
             .get_mut(name)
             .expect("declared above");
-        if known.is_some_and(|known| known != proxyable) {
-            self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting its earlier explicit mark", self.mod_id));
+        if let Some(known) = *known
+            && known != proxyable
+        {
+            // A built-in transfer capability arrives seeded, so a lone false
+            // mark contradicts Horizon's mark, not the mod's own earlier one:
+            // name the seed and the migration instead.
+            if mod_vocab::__private::parts_installation::builtin_block_capability_proxyable(name)
+                == Some(known)
+            {
+                self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting the built-in proxyable={known} mark Horizon seeds for its transfer capabilities; remove the explicit proxyable={proxyable} mark to load under the built-in policy", self.mod_id));
+            } else {
+                self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting its earlier explicit mark", self.mod_id));
+            }
             return;
         }
         *known = Some(proxyable);

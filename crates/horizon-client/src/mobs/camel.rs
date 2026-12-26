@@ -5,7 +5,7 @@ use super::{
     anim::{Poses, State},
     goals::{
         AnimalPanic, BrainLookAround, Breed, Cx, Float, FollowParent, Goal, LookAtPlayer, MOVE,
-        Stroll, Tempt, goal_clone,
+        Tempt, goal_clone,
     },
 };
 use horizon_core::geometry::trig::Mth;
@@ -36,13 +36,108 @@ pub fn register(m: &mut Mob) {
     // BabyFollowAdult and RandomStroll: neither gives a sitting camel a walk
     // target (the move control would stand it up for one).
     g.add(4, FollowWhenStanding(FollowParent::new(2.5)));
-    g.add(5, Stroll::new(2.0).gate(|m, _| !refuse_to_move(m)));
-    g.add(5, RandomSitting);
+    g.add(5, IdleMovement::new(i64::from(m.id)));
     g.add(6, LookAtPlayer::new(6.0));
     // CamelAi: the brain's `RandomLookAround`, not the goal of that name.
     g.add(7, BrainLookAround::new((150, 250), 30.0, 0.0, 0.0));
     // finalizeSpawn: fully standing.
     reset_pose_to_full_stand(m);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Idle {
+    Stroll,
+    Walk,
+    Pose,
+    Pause,
+}
+
+/// `CamelAi.initIdleActivity`: one RunOne, only while there is no walk target.
+#[derive(Clone, Debug)]
+struct IdleMovement {
+    order: [Idle; 4],
+    random: LegacyRandom,
+    walk: WalkToLookTarget,
+    running: Idle,
+    pause_until: i64,
+}
+
+impl IdleMovement {
+    fn new(seed: i64) -> Self {
+        Self {
+            order: [Idle::Stroll, Idle::Walk, Idle::Pose, Idle::Pause],
+            random: LegacyRandom::new(seed),
+            walk: WalkToLookTarget { target_block: None },
+            running: Idle::Pause,
+            pause_until: 0,
+        }
+    }
+
+    /// `ShufflingList.shuffle`: all weights are one, so -pow(draw, 1)
+    /// sorts largest draw first. Draw in the previous order, even for
+    /// ineligible entries, from the list's own stream.
+    fn choose(&mut self, mut eligible: impl FnMut(Idle, &mut WalkToLookTarget) -> bool) -> Idle {
+        let mut ranked = self.order.map(|action| (action, self.random.next_float()));
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.order = ranked.map(|(action, _)| action);
+        self.order
+            .into_iter()
+            .find(|&action| eligible(action, &mut self.walk))
+            .expect("DoNothing can always start")
+    }
+}
+
+impl Goal for IdleMovement {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        self.running = self.choose(|action, walk| match action {
+            Idle::Stroll => !refuse_to_move(m) && !super::riders::mob_controlled(m, cx.w),
+            Idle::Walk => walk.can_use(m, cx),
+            Idle::Pose => RandomSitting.can_use(m, cx),
+            Idle::Pause => true,
+        });
+        true
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        match self.running {
+            // RandomStroll.stroll succeeds even when it finds no position.
+            Idle::Stroll => {
+                if let Some(pos) = m.land_random_pos(cx.w, 10, 7) {
+                    m.nav_move_to(cx.w, pos, 2.0);
+                }
+            }
+            Idle::Walk => self.walk.start(m, cx),
+            Idle::Pose => RandomSitting.start(m, cx),
+            Idle::Pause => {
+                self.pause_until = i64::from(m.age)
+                    + 30
+                    + i64::from(cx.level.random().next_int_bound(31).unwrap_or(0));
+            }
+        }
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        match self.running {
+            Idle::Stroll => !m.ai.nav.is_done() && !super::riders::mob_controlled(m, cx.w),
+            Idle::Walk => self.walk.can_continue(m, cx),
+            Idle::Pose => false,
+            Idle::Pause => i64::from(m.age) <= self.pause_until,
+        }
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        if self.running == Idle::Walk {
+            self.walk.tick(m, cx);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        match self.running {
+            Idle::Stroll => m.nav_stop(),
+            Idle::Walk => self.walk.stop(m, cx),
+            _ => {}
+        }
+    }
 }
 /// `CamelAi.initIdleActivity`'s `FollowTemptation(camel -> 2.5F, camel ->
 /// camel.isBaby() ? 2.5 : 3.5)`: an adult camel stops 3.5 blocks from the
@@ -74,6 +169,111 @@ impl Goal for CamelTempt {
         self.0.tick(m, cx);
     }
 }
+/// `SetWalkTargetFromLookTarget.create(2.0, 3)` of `CamelAi`'s idle
+/// movement behaviours, under the same `triggerIf(!refuseToMove, …)` as the
+/// stroll: walk toward the player being looked at
+/// (`SetEntityLookTargetSometimes(PLAYER, 6.0, 30..60)`) while farther than
+/// 3 blocks from it, at speed 2.0. The random look point sits ~1 block
+/// away — inside the close-enough distance — so it draws no walk.
+#[derive(Clone, Debug)]
+struct WalkToLookTarget {
+    /// The block the current walk targets (the player's, refreshed in
+    /// `tick` as in the behaviour, which re-reads the look target).
+    target_block: Option<[i32; 3]>,
+}
+impl WalkToLookTarget {
+    /// Whether the current look target is the selected player's eye (some
+    /// look goal aimed there recently): a random look point, or none, does
+    /// not count — the behaviour walks only to what is being looked at.
+    fn looking_at_player(m: &Mob, cx: &Cx) -> bool {
+        // `cooldown` is the look control's recently-aimed timer (`set_look_at`
+        // refreshes it): an expired look leaves stale coordinates behind, and
+        // only a live one counts.
+        m.ai.look.cooldown > 0
+            && cx.w.selected_player().is_some_and(|p| {
+                let wanted = Vec3::new(
+                    m.ai.look.wanted[0],
+                    m.ai.look.wanted[1],
+                    m.ai.look.wanted[2],
+                );
+                wanted.distance_squared(Vec3::new(p.eye[0], p.eye[1], p.eye[2])) <= 0.25
+            })
+    }
+    fn block_of(at: Vec3) -> [i32; 3] {
+        [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ]
+    }
+}
+impl Goal for WalkToLookTarget {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if refuse_to_move(m) || !Self::looking_at_player(m, cx) || !m.can_see_player(cx.w, 6.0) {
+            return false;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return false;
+        };
+        if m.distance_sqr(at) <= 3.0 * 3.0 {
+            return false;
+        }
+        let block = Self::block_of(at);
+        // Within the path's arrival tolerance (block-Manhattan, as the
+        // pathfinder measures it) the path would be just the current node:
+        // starting it would spin in place instead of approaching.
+        let from = Self::block_of(m.position);
+        let manhattan =
+            (block[0] - from[0]).abs() + (block[1] - from[1]).abs() + (block[2] - from[2]).abs();
+        if manhattan <= 3 {
+            return false;
+        }
+        m.ai.pending_path = m.create_path_to(cx.w, block, 3);
+        if m.ai.pending_path.is_some() {
+            self.target_block = Some(block);
+        }
+        m.ai.pending_path.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        !refuse_to_move(m)
+            && !m.ai.nav.is_done()
+            && Self::looking_at_player(m, cx)
+            && cx.w.selected_player().is_some_and(|p| {
+                let distance = m.distance_sqr(p.position);
+                distance > 3.0 * 3.0 && distance <= 6.0 * 6.0
+            })
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let path = m.ai.pending_path.take();
+        m.nav_move_to_path(cx.w, path, 2.0);
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        // The behaviour re-reads the look target every tick: follow the
+        // player to its current block instead of the one at goal start.
+        if refuse_to_move(m) || !Self::looking_at_player(m, cx) {
+            return;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return;
+        };
+        let block = Self::block_of(at);
+        if self.target_block != Some(block)
+            && let Some(path) = m.create_path_to(cx.w, block, 3)
+        {
+            m.nav_move_to_path(cx.w, Some(path), 2.0);
+            self.target_block = Some(block);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        self.target_block = None;
+        m.nav_stop();
+    }
+}
+
 /// `CamelAi`'s `triggerIf(Predicate.not(Camel::refuseToMove),
 /// BabyFollowAdult.create(...))`: a sitting camel does not start following an
 /// adult, whose walk target would stand it up.
@@ -464,12 +664,13 @@ impl Goal for RandomSitting {
             && !super::equine::controlled(m)
             && !super::riders::mob_controlled(m, cx.w)
             && can_change_pose(m, cx.w)
-            && m.random.next_int_bound(4).unwrap_or(1) == 0
     }
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
         false
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        // Behavior.tryStart draws even for a fixed duration.
+        let _ = cx.level.random().next_int_bound(1);
         if sitting(m) {
             stand_up(m, cx.events);
         } else if !super::goals::should_panic(m) {
@@ -573,20 +774,34 @@ fn animation_states(m: &mut Mob, pose_time: i64, sitting: bool, client: bool) {
 /// jump is used up: it is, by a dash or when the camel cannot dash at all (cooling down,
 /// refusing to move: `onPlayerJump` would not have taken it); it waits while the camel is off
 /// the ground (`AbstractHorse.tickRidden` runs a pending jump when it lands).
-pub fn dash(m: &mut Mob, context: &LoopContext, amount: f32, events: &mut Vec<MobEvent>) -> bool {
+pub fn dash(
+    m: &mut Mob,
+    context: &LoopContext,
+    amount: f32,
+    events: &mut Vec<MobEvent>,
+    w: Option<&MobWorld>,
+) -> bool {
     if m.extra.anim_ticks > 0 || refuse_to_move(m) {
         return true;
     }
     if !m.on_ground {
         return false;
     }
+    let jump_factor = super::equine::block_jump_factor(m, w);
+    let speed_factor = super::equine::block_speed_factor(m, w);
     let yaw = m.yaw.to_radians();
     let (dx, dz) = (f64::from(-yaw.msin()), f64::from(yaw.mcos()));
     let speed = m.movement_speed();
-    let a = f64::from(amount);
-    m.velocity.x += dx * 22.2222 * a * speed;
-    m.velocity.z += dz * 22.2222 * a * speed;
-    m.velocity.y += 1.4285 * a * 0.42;
+    // 22.2222F * amount is a float in vanilla, then times the double speed
+    // and the block's speed factor (honey and soul sand: 0.4).
+    let k = f64::from(22.2222_f32 * amount) * speed * f64::from(speed_factor);
+    m.velocity.x += dx * k;
+    m.velocity.z += dz * k;
+    // 1.4285F * amount * getJumpPower(): the camel's own jump strength, the
+    // block's jump factor and Jump Boost, not a hard-coded 0.42.
+    let jump_power = m.jump_power_with_factor(1.0, jump_factor);
+    // Vanilla widens jumpMomentum to double before the final multiplication.
+    m.velocity.y += f64::from(1.4285_f32 * amount) * f64::from(jump_power);
     m.extra.anim_ticks = DASH_COOLDOWN;
     m.extra.flag2 = true;
     crate::motion::fire_living_jump(context, m.id, &m.kind.id, m.velocity);
@@ -609,24 +824,30 @@ pub fn anim(
     y = y.to_radians();
     p.yrot("head", y);
     p.xrot("head", x.to_radians());
-    let prefix = if m.is_baby() {
-        "CamelBabyAnimation.CAMEL_BABY_"
-    } else {
-        "CamelAnimation.CAMEL_"
-    };
-    let get = |n: &str| animations.get(&format!("{prefix}{n}"));
-    if let Some(walk) = get("WALK") {
+    let baby = m.is_baby();
+    macro_rules! name {
+        ($n:literal) => {
+            if baby {
+                concat!("CamelBabyAnimation.CAMEL_BABY_", $n)
+            } else {
+                concat!("CamelAnimation.CAMEL_", $n)
+            }
+        };
+    }
+    if let Some(walk) = animations.get(name!("WALK")) {
         walk.apply_walk(s.pos, s.speed, 2.0, 2.5, p);
     }
     let age = s.age;
     for (state, name) in [
-        (&m.anim.states[0], "SIT"),
-        (&m.anim.states[1], "SIT_POSE"),
-        (&m.anim.states[2], "STANDUP"),
-        (&m.anim.states[3], "IDLE"),
-        (&m.anim.states[4], "DASH"),
+        (&m.anim.states[0], name!("SIT")),
+        (&m.anim.states[1], name!("SIT_POSE")),
+        (&m.anim.states[2], name!("STANDUP")),
+        (&m.anim.states[3], name!("IDLE")),
+        (&m.anim.states[4], name!("DASH")),
     ] {
-        if let (Some(ms), Some(a)) = (state.millis(age), get(name)) {
+        if let Some(ms) = state.millis(age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }
@@ -648,9 +869,18 @@ mod tests {
     use super::*;
     use crate::mobs::{Anim, Brain, Damage, DamageKind, Flags, MobType, Part, Species};
     use crate::mobs::{leash::Holder, world::with_test_world};
-    use horizon_core::geometry::Vec3;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn idle_movement_shuffles_before_skipping_unavailable_choices() {
+        // Java Random(1), successive groups of four nextFloat draws.
+        let mut idle = IdleMovement::new(1);
+        assert_eq!(idle.choose(|_, _| true), Idle::Stroll);
+        assert_eq!(idle.choose(|_, _| true), Idle::Walk);
+        assert_eq!(idle.choose(|action, _| action != Idle::Walk), Idle::Pause);
+        assert_eq!(idle.choose(|action, _| action != Idle::Walk), Idle::Pose);
+    }
 
     /// `Camel.getPassengerAttachmentPoint`: the second of two passengers sits
     /// 0.7 behind the middle, 0.5 ahead for the driver, 0.2 more for an animal.
@@ -718,7 +948,7 @@ mod tests {
                         level,
                         events: &mut events,
                     };
-                    started = (0..64).any(|_| RandomSitting.can_use(&mut m, &mut cx));
+                    started = RandomSitting.can_use(&mut m, &mut cx);
                 }),
                 "vanilla data is missing"
             );
@@ -754,6 +984,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -764,6 +995,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.45,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
@@ -1001,13 +1234,21 @@ mod tests {
         sit_down(&mut m, &mut events);
         assert!(sitting(&m) && in_transition(&m));
         m.outbox.clear();
-        crate::mobs::equine::ridden_step(&mut m, crate::test_resources::server_loop_context());
+        crate::mobs::equine::ridden_step(
+            &mut m,
+            crate::test_resources::server_loop_context(),
+            None,
+        );
         assert!(sitting(&m), "the input does not stand it up mid-animation");
         assert!(m.outbox.is_empty(), "and plays no stand sound");
         // On its belly: the same input stands it up.
         m.age += SIT_DOWN as u32;
         assert!(!in_transition(&m));
-        crate::mobs::equine::ridden_step(&mut m, crate::test_resources::server_loop_context());
+        crate::mobs::equine::ridden_step(
+            &mut m,
+            crate::test_resources::server_loop_context(),
+            None,
+        );
         assert!(!sitting(&m), "forward stands it up");
         assert!(in_transition(&m), "over the 52 ticks it takes to get up");
         assert!(!m.outbox.is_empty(), "the server plays the sound");
@@ -1017,7 +1258,11 @@ mod tests {
         m.extra.egg_time = 0;
         m.extra.client_side = true;
         m.outbox.clear();
-        crate::mobs::equine::ridden_step(&mut m, crate::test_resources::server_loop_context());
+        crate::mobs::equine::ridden_step(
+            &mut m,
+            crate::test_resources::server_loop_context(),
+            None,
+        );
         assert!(!sitting(&m), "the client copy stands up too");
         assert!(m.outbox.is_empty(), "no sound: {:?}", m.outbox);
     }
@@ -1282,6 +1527,181 @@ mod tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// `SetWalkTargetFromLookTarget.create(2.0, 3)` under
+    /// `triggerIf(!refuseToMove, …)`: a standing camel walks toward the
+    /// player it looks at (within 6) while farther than 3 away, a sitting
+    /// one never starts, and sitting down mid-approach stops it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_camel_walks_toward_the_player_it_looks_at_when_not_sitting() {
+        fn build(
+            world: &mut crate::world::World,
+            registry: &horizon_world::registry::BlockRegistry,
+        ) {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -4..4 {
+                for cz in -4..4 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -16..16 {
+                for z in -16..16 {
+                    world.set(x, -1, z, stone).unwrap();
+                }
+            }
+        }
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let scenario = |player_x: f64| {
+                let mut w = w.clone();
+                w.player = Some(crate::mobs::world::test_player(Vec3::new(
+                    player_x, 0.0, 0.5,
+                )));
+                w
+            };
+            let camel_at = |sitting: bool| {
+                let mut m = camel();
+                m.position = Vec3::new(0.5, 0.0, 0.5);
+                m.on_ground = true;
+                m.extra.camel_sitting = sitting;
+                m
+            };
+            // Standing camel, player 5 blocks away: the walk starts at 2.0,
+            // and sitting down mid-approach stops it.
+            let w = scenario(5.5);
+            let mut m = camel_at(false);
+            let mut cx = Cx {
+                w: &w,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            m.ai.look.wanted = [5.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(goal.can_use(&mut m, &mut cx), "a player 5 blocks away");
+            goal.start(&mut m, &mut cx);
+            assert_eq!(m.ai.nav.speed_modifier, 2.0, "walks at 2.0");
+            m.extra.camel_sitting = true;
+            assert!(
+                !goal.can_continue(&mut m, &mut cx),
+                "sitting down stops the approach"
+            );
+            m.extra.camel_sitting = false;
+            assert!(
+                goal.can_continue(&mut m, &mut cx),
+                "still approaching from 5"
+            );
+            // The player sidesteps: the walk re-targets to its new block
+            // instead of finishing the route to the old one.
+            let mut w2 = w.clone();
+            w2.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 0.0, 5.5)));
+            m.ai.look.wanted = [0.5, 1.62, 5.5];
+            m.ai.look.cooldown = 2;
+            let mut cx = Cx {
+                w: &w2,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            goal.tick(&mut m, &mut cx);
+            assert_eq!(
+                m.ai.nav.path.as_ref().map(|path| path.target),
+                Some([0, 0, 5]),
+                "the walk follows the player to its new block"
+            );
+            // Looking at a random point instead: no walk starts, though the
+            // player is visible 5 blocks away.
+            let mut m = camel_at(false);
+            m.ai.look.wanted = [1.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(
+                !goal.can_use(&mut m, &mut cx),
+                "the look target is a random point, not the player"
+            );
+            // An expired look (coordinates left behind, cooldown run out)
+            // does not count either.
+            let mut m = camel_at(false);
+            m.ai.look.wanted = [0.5, 1.62, 5.5];
+            m.ai.look.cooldown = 0;
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(
+                !goal.can_use(&mut m, &mut cx),
+                "the look at the player has expired"
+            );
+            // Sitting camel, player within 3, or past the look range: no walk.
+            let mut sitting_camel = camel_at(true);
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(
+                !goal.can_use(&mut sitting_camel, &mut cx),
+                "a sitting camel refuses to move"
+            );
+            for player_x in [2.5, 3.6, 20.5] {
+                let w = scenario(player_x);
+                let mut m = camel_at(false);
+                m.ai.look.wanted = [player_x, 1.62, 0.5];
+                m.ai.look.cooldown = 2;
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                let mut goal = WalkToLookTarget { target_block: None };
+                assert!(!goal.can_use(&mut m, &mut cx), "player at {player_x}");
+            }
+            // Through the selector, with no manual look point: LookAtPlayer
+            // acquires the player on its own, the walk starts, and a gradual
+            // sidestep re-targets instead of stopping the walk.
+            let mut w = scenario(5.5);
+            let mut m = camel_at(false);
+            let mut goals = crate::mobs::goals::GoalSelector::default();
+            goals.add(5, WalkToLookTarget { target_block: None });
+            goals.add(6, LookAtPlayer::new(6.0));
+            m.ai.goals = goals;
+            let mut goals = std::mem::take(&mut m.ai.goals);
+            for _ in 0..400 {
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                goals.tick(&mut m, &mut cx);
+                if goals.is_running("WalkToLookTarget") {
+                    break;
+                }
+            }
+            assert!(
+                goals.is_running("WalkToLookTarget"),
+                "the look goal acquired the player"
+            );
+            for i in 1..=20 {
+                w.player = Some(crate::mobs::world::test_player(Vec3::new(
+                    5.5 - 0.1 * f64::from(i),
+                    0.0,
+                    0.5 + 0.1 * f64::from(i),
+                )));
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                goals.tick(&mut m, &mut cx);
+            }
+            assert!(
+                goals.is_running("WalkToLookTarget"),
+                "the walk survives the sidestep"
+            );
+            assert_eq!(
+                m.ai.nav.path.as_ref().map(|path| path.target),
+                Some([3, 0, 2]),
+                "the walk re-targeted to the player's new block"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `CamelAi.RandomSitting.checkExtraStartConditions` ends with
     /// `body.canCamelChangePose()`. `Camel.canCamelChangePose` is
     /// `wouldNotSuffocateAtTargetPose(STANDING)` while it sits: the standing
@@ -1334,15 +1754,12 @@ mod tests {
                     events: &mut events,
                 };
                 let mut goal = RandomSitting;
-                // The random gate fires within a few asks when it is reached.
-                for _ in 0..200 {
-                    assert!(
-                        !goal.can_use(&mut blocked, &mut cx),
-                        "a sitting camel stood up into the ceiling"
-                    );
-                }
                 assert!(
-                    (0..200).any(|_| goal.can_use(&mut open, &mut cx)),
+                    !goal.can_use(&mut blocked, &mut cx),
+                    "a sitting camel stood up into the ceiling"
+                );
+                assert!(
+                    goal.can_use(&mut open, &mut cx),
                     "with room to stand the goal should fire"
                 );
             },

@@ -54,7 +54,15 @@ impl Game<'_> {
         if !ready {
             // A screen's opening released the keys (`KeyMapping.releaseAll`).
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
+            self.legacy_block_suppressed = None;
             return;
+        }
+        if !self.right {
+            self.legacy_block_suppressed = None;
         }
         // The remote client's handleKeybinds path (integrated and dedicated
         // servers): offer the same replaceable click input as the local hand.
@@ -187,6 +195,13 @@ impl Game<'_> {
     /// and whether it is living. A painting or item frame is not: on this
     /// client `skipAttackInteraction` hurts it and stops the attack there.
     pub(super) fn remote_attacked_object_body(&self, id: i32) -> Option<(String, bool)> {
+        if let Some(row) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id))
+        {
+            return Some((row.kind.clone(), false));
+        }
         let id = id as u32;
         if let Some(b) = self.boats.iter().find(|b| b.id == id) {
             return Some((b.entity_type(), false));
@@ -337,8 +352,9 @@ impl Game<'_> {
                 if self.spectator() {
                     return Ok(true);
                 }
+                let agent_drop = self.agent.drop_press;
                 if let Some(r) = self.remote.as_mut() {
-                    r.pending_keys.push(key);
+                    r.pending_keys.push((key, agent_drop));
                 }
                 Ok(true)
             }
@@ -351,7 +367,7 @@ impl Game<'_> {
                     return Ok(true);
                 }
                 if let Some(r) = self.remote.as_mut() {
-                    r.pending_keys.push(key);
+                    r.pending_keys.push((key, None));
                 }
                 Ok(true)
             }
@@ -408,19 +424,31 @@ impl Game<'_> {
         self.send_action(6);
         // a mod's Stop may skip the item's release, and a mod's own release follows.
         let hand = self.used_hand();
-        if let Some((slot, ticks)) = self.using.take()
-            && let Some(hand) = hand
-            && let Some(stack) = self.stack_in(slot).cloned()
-        {
-            self.with_hand(hand, |g| {
-                if !g.use_item_stopped(&stack, ticks) {
-                    return;
-                }
-                if &*stack.item == "minecraft:trident" {
-                    g.release_trident(g.ticks_held(&stack, ticks));
-                }
-                g.mod_release_using(&stack, ticks);
-            });
+        if let Some((slot, ticks)) = self.using.take() {
+            // The stack the use began with: a slot update may already have
+            // replaced it, and the replacement must not take the release or
+            // the stop notification (as on the player's own server).
+            let started = self.remote.as_mut().and_then(|r| r.use_item.take());
+            if let Some(hand) = hand
+                && let Some(stack) = self.stack_in(slot).cloned()
+            {
+                let replaced = started
+                    .as_ref()
+                    .is_some_and(|started| started.item != stack.item);
+                let notify = started
+                    .filter(|_| replaced)
+                    .unwrap_or_else(|| stack.clone());
+                self.with_hand(hand, |g| {
+                    let time_left = super::super::item_use::ticks_left(g.use_duration, ticks);
+                    if !replaced && g.use_item_stopped(&stack, ticks) {
+                        if &*stack.item == "minecraft:trident" {
+                            g.release_trident(g.ticks_held(&stack, ticks));
+                        }
+                        g.mod_release_using(&stack, ticks);
+                    }
+                    g.stopped_using(&notify, None, hand, time_left);
+                });
+            }
         }
     }
     /// ClientPacketListener.sendChat / sendCommand, signed with a chat
@@ -480,7 +508,7 @@ impl Game<'_> {
     /// (ServerboundPlayerActionPacket SWAP_ITEM_WITH_OFFHAND at BlockPos.ZERO, facing down) and
     /// sends both slots back; nothing is predicted.
     pub(super) fn remote_swap_hands_body(&mut self) {
-        self.send_action(7);
+        self.send_action(8);
         // Equal stacks swap with no slot update to wait for.
         let (main, off) = (self.stack_in(self.selected), self.offhand.as_ref());
         let moves = !super::super::hand::matches_for_swap(main, off);
@@ -515,6 +543,7 @@ impl Game<'_> {
     }
     /// A container click: the server answers with the authoritative slots.
     pub(super) fn remote_click_body(&mut self, right: bool) {
+        let cursor = self.cursor.input();
         let Some(size) = self
             .renderer
             .as_ref()
@@ -523,7 +552,7 @@ impl Game<'_> {
             return;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(internal) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(internal) = self.slot_at(&batch, cursor.0, cursor.1) else {
             return;
         };
         let input = if self.has_shift_down() {

@@ -3,6 +3,8 @@
 //! like a player (walk, look, break, place, use, click buttons). Actions that
 //! take time run as a task advanced every frame and reply when they finish or
 //! time out, so `horizon-ctl break 10 64 3` returns what the block dropped.
+#[path = "agent_deferred.rs"]
+mod agent_deferred;
 #[path = "agent_aim.rs"]
 mod aim;
 #[path = "agent_navigation.rs"]
@@ -16,7 +18,7 @@ use horizon_client::{
     Result,
     block_entity_anim::Ticker,
     items::ItemStack,
-    mobs::{Species, render::VILLAGER_TYPES},
+    mobs::{Species, villager_types::type_id},
     widgets,
 };
 use horizon_core::geometry::Vec3;
@@ -24,12 +26,11 @@ use horizon_world::registry::BlockStateId;
 use navigation::{Cell, Node, Plan, Progress};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 use winit::{
-    dpi::PhysicalPosition,
     event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     keyboard::KeyCode,
 };
@@ -60,7 +61,7 @@ pub(super) const HELP: &[&str] = &[
     "drop [all]                     drop one of the held item (all: the stack)",
     "open-inventory                 open the inventory screen",
     "click-button LABEL             click a button of the open screen or menu by its label",
-    "click-at X Y [right]           click at GUI pixel X Y of the window",
+    "click-at X Y [right|middle]    click at GUI pixel X Y of the window",
     "drag-at [right] X Y X Y...     press at the first GUI point, move through the others, release",
     "scroll-at X Y STEPS            turn the wheel at GUI pixel X Y (positive scrolls up)",
     "command TEXT                   run a /command",
@@ -156,6 +157,18 @@ impl Args<'_> {
     }
 }
 
+pub(super) fn block_box(p: [i32; 3], q: [i32; 3]) -> Result<([i32; 3], [i32; 3])> {
+    let lo = [0, 1, 2].map(|i| p[i].min(q[i]));
+    let hi = [0, 1, 2].map(|i| p[i].max(q[i]));
+    let volume: u128 = (0..3)
+        .map(|i| u128::from(hi[i].abs_diff(lo[i])) + 1)
+        .product();
+    if volume > 32768 {
+        return Err(format!("{volume} blocks; at most 32768 per request").into());
+    }
+    Ok((lo, hi))
+}
+
 fn namespaced(name: &str) -> String {
     if name.contains(':') {
         name.to_owned()
@@ -190,6 +203,23 @@ fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
 }
 fn whole(v: &str) -> bool {
     !v.contains(['.', 'e', 'E'])
+}
+/// `click-at X Y [right|middle]`: the button its third word names, left without one. Any other
+/// word or option (`--middle`) is refused rather than taken for a left click.
+fn click_at_button(a: &Args) -> Result<MouseButton> {
+    if let Some(flag) = a.flags.keys().next() {
+        return Err(format!(
+            "click-at: no option --{flag} (the button is a word: right or middle)"
+        )
+        .into());
+    }
+    match a.pos.get(2..).unwrap_or_default() {
+        [] => Ok(MouseButton::Left),
+        ["right"] => Ok(MouseButton::Right),
+        ["middle"] => Ok(MouseButton::Middle),
+        [word] => Err(format!("click-at: no button {word:?} (right or middle)").into()),
+        [..] => Err("click-at: X Y and at most one button word".into()),
+    }
 }
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -258,6 +288,10 @@ enum TaskKind {
     },
 }
 impl TaskKind {
+    fn moves_player(&self) -> bool {
+        matches!(self, Self::Move { .. } | Self::Jump { .. } | Self::Goto(_))
+    }
+
     /// Whether the keys and buttons are released when the task ends. A wait
     /// holds nothing, so what `key w down` pressed stays down through it.
     fn releases_input(&self) -> bool {
@@ -327,6 +361,12 @@ struct Glide {
 pub(super) struct Agent {
     task: Option<Task>,
     glide: Option<Glide>,
+    drop: Option<agent_deferred::PendingDrop>,
+    chats: VecDeque<agent_deferred::PendingChat>,
+    /// The drop key being pressed is `drop all`'s.
+    pub(in crate::game) drop_press: Option<bool>,
+    /// The chat line being submitted is a command no client mod took.
+    pub(in crate::game) mods_passed: bool,
     /// Control-fixture barrier: hold simulation and packet handling, not transport threads.
     pub hold_server: bool,
 }
@@ -508,8 +548,7 @@ impl Game<'_> {
             Screen::DebugOptions => "debug-options",
             Screen::Mod => "mod",
             Screen::HudEditor => "hud-editor",
-            Screen::Studio => "studio",
-            Screen::EmoteWheel => "emote-wheel",
+            Screen::Overlay(_) => self.overlay_control_name().unwrap_or("overlay"),
         }
     }
     pub(super) fn inventory_counts(&self) -> BTreeMap<String, i64> {
@@ -733,17 +772,44 @@ impl Game<'_> {
             Mode::Optimize { world } => {
                 json!({ "mode": "optimize-world", "folder": world.folder, "name": world.name })
             }
+            Mode::GraphicsApi(_) => json!({ "mode": "graphics-api" }),
             Mode::LowDiskSpace { world } => {
                 json!({ "mode": "low-disk-space", "folder": world.folder, "name": world.name })
+            }
+            Mode::ConfirmCreation { create } => {
+                let name = match create.as_ref() {
+                    Mode::Create { name, .. } => name.as_str(),
+                    _ => "",
+                };
+                json!({ "mode": "create-world-confirm", "name": name, "warning": "experimental" })
             }
             Mode::WorldRequest { world, mods } => {
                 json!({ "mode": "world-request", "folder": world.folder, "name": world.name, "mods": mods })
             }
+            Mode::DatapackFailure {
+                folder,
+                safe_failed,
+            } => json!({
+                "mode": "datapack-load-failure",
+                "folder": folder,
+                "safe_failed": safe_failed,
+            }),
             Mode::MissingBiomeRegions { world, missing } => {
                 json!({ "mode": "missing-biome-regions", "folder": world.folder, "name": world.name, "missing": missing.iter().map(|(owner, region)| json!({ "mod": owner, "region": region })).collect::<Vec<_>>() })
             }
             Mode::MissingMods { world, missing } => {
-                json!({ "mode": "missing-mods", "folder": world.folder, "name": world.name, "missing": missing.iter().map(|m| json!({ "mod": m.id, "saved_version": m.saved_version, "code": m.code, "content": m.content, "blocks": m.blocks })).collect::<Vec<_>>() })
+                // The version loaded now: a changed mod's, and a still-loaded mod's whose saved block
+                // namespace nothing registers; null only for a mod that is gone.
+                let loaded = horizon_client::save::level_mods::Loaded::now().mods();
+                let current = |m: &horizon_client::save::level_mods::MissingMod| {
+                    m.current_version.clone().or_else(|| {
+                        loaded
+                            .iter()
+                            .find(|r| r.id == m.id)
+                            .map(|r| r.version.clone())
+                    })
+                };
+                json!({ "mode": "missing-mods", "folder": world.folder, "name": world.name, "missing": missing.iter().map(|m| json!({ "mod": m.id, "saved_version": m.saved_version, "current_version": current(m), "code": m.code, "content": m.content, "blocks": m.blocks })).collect::<Vec<_>>() })
             }
             Mode::Recover { world, issues } => {
                 let issue = |i: &Option<horizon_client::save::DatIssue>| match i {
@@ -798,8 +864,9 @@ impl Game<'_> {
             // VillagerData as this game knows it: on a client, what the
             // server's synched data says.
             if matches!(m.species(), Species::Villager | Species::ZombieVillager) {
+                let id = type_id(m);
                 v["villager"] = json!({
-                    "type": VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()],
+                    "type": id.strip_prefix("minecraft:").unwrap_or(id),
                     "profession": horizon_client::mobs::villager::reported_profession(m),
                     "level": m.extra.villager_level,
                 });
@@ -849,11 +916,11 @@ impl Game<'_> {
             "hotbar": (0..9).map(|i| self.slot_value(i, &self.inventory[i])).collect::<Vec<_>>(),
             "main": (9..36).map(|i| self.slot_value(i, &self.inventory[i])).collect::<Vec<_>>(),
             "armor": armor.iter().enumerate().map(|(i, name)| {
-                let mut v = self.slot_value(500 + i, &self.armor[i]);
+                let mut v = self.slot_value(560 + i, &self.armor[i]);
                 v["part"] = json!(name);
                 v
             }).collect::<Vec<_>>(),
-            "offhand": self.slot_value(504, &self.offhand),
+            "offhand": self.slot_value(564, &self.offhand),
             "carried": self.carried.as_ref().map(|s| self.stack_value(s)),
             "counts": self.inventory_counts(),
         })
@@ -915,7 +982,7 @@ impl Game<'_> {
                 });
             }
             v["slot_ids"] = json!(
-                "0-8 hotbar, 9-35 inventory, 100+ crafting grid (row-major), 200 crafting result, 300+ container, 500-503 armor, 504 offhand, 600+ station"
+                "0-8 hotbar, 9-35 inventory, 100+ crafting grid (row-major), 200 crafting result, 300+ container, 560-563 armor, 564 offhand, 600+ station"
             );
         }
         v
@@ -958,7 +1025,7 @@ impl Game<'_> {
     fn face_point(&mut self, at: [f64; 3]) -> Result<()> {
         let eye = self.eye_position().ok_or("no player")?;
         let (yaw, pitch) = yaw_pitch(eye, at);
-        self.yaw = yaw;
+        self.face_yaw(yaw);
         self.pitch = pitch.clamp(-90.0, 90.0);
         Ok(())
     }
@@ -1000,8 +1067,9 @@ impl Game<'_> {
             let _ = t.reply.send(reply.clone());
         }
         if let Some(g) = self.agent.glide.take() {
-            let _ = g.reply.send(reply);
+            let _ = g.reply.send(reply.clone());
         }
+        self.cancel_deferred(&json!({ "error": why, "cancelled": true }));
         self.release_agent_keys();
     }
     fn release_agent_keys(&mut self) {
@@ -1036,20 +1104,10 @@ impl Game<'_> {
         button: MouseButton,
     ) -> Result<()> {
         let id = self.window.as_ref().ok_or("no window yet")?.id();
-        let scale = self
-            .renderer
-            .as_ref()
-            .map(|r| {
-                horizon_client::hud::HudBatch::new(
-                    [r.config.width, r.config.height],
-                    self.settings.gui_scale_inputs(),
-                )
-                .scale
-            })
-            .ok_or("no renderer yet")?;
+        let metrics = self.pointer_metrics().ok_or("no renderer yet")?;
         let device_id = DeviceId::dummy();
         for (i, &(x, y)) in points.iter().enumerate() {
-            let position = PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
+            let position = metrics.window_position((x, y));
             self.handle_window_event(
                 event_loop,
                 id,
@@ -1103,7 +1161,7 @@ impl Game<'_> {
 
     /// A deferred agent action (goto, break, wait...) is still running.
     pub(super) fn agent_busy(&self) -> bool {
-        self.agent.task.is_some()
+        self.agent.task.is_some() || self.agent.drop.is_some() || !self.agent.chats.is_empty()
     }
 
     /// Agent commands; `Handled::No` when `words[0]` is not one of them.
@@ -1149,24 +1207,12 @@ impl Game<'_> {
             }
             "blocks" => {
                 self.need_world()?;
-                let (p, q) = (a.block_pos(0)?, a.block_pos(3)?);
-                let lo = [0, 1, 2].map(|i| p[i].min(q[i]));
-                let hi = [0, 1, 2].map(|i| p[i].max(q[i]));
-                let volume: i64 = (0..3).map(|i| i64::from(hi[i] - lo[i] + 1)).product();
-                if volume > 32768 {
-                    return Err(format!("{volume} blocks; at most 32768 per request").into());
-                }
+                let (lo, hi) = block_box(a.block_pos(0)?, a.block_pos(3)?)?;
                 ok(self.blocks_json(lo, hi))
             }
             "light" => {
                 self.need_world()?;
-                let (p, q) = (a.block_pos(0)?, a.block_pos(3)?);
-                let lo = [0, 1, 2].map(|i| p[i].min(q[i]));
-                let hi = [0, 1, 2].map(|i| p[i].max(q[i]));
-                let volume: i64 = (0..3).map(|i| i64::from(hi[i] - lo[i] + 1)).product();
-                if volume > 32768 {
-                    return Err(format!("{volume} blocks; at most 32768 per request").into());
-                }
+                let (lo, hi) = block_box(a.block_pos(0)?, a.block_pos(3)?)?;
                 // One hex digit per block, x fastest, then z, then y; `.`
                 // outside the loaded chunks.
                 let (mut sky, mut block) = (String::new(), String::new());
@@ -1375,10 +1421,10 @@ impl Game<'_> {
                 let Some(over) = over else {
                     return ok(value);
                 };
-                // Turn there with the mouse instead: the shorter way round.
+                // Turn there with the mouse instead.
                 let target = (self.yaw, self.pitch);
                 (self.yaw, self.pitch) = before;
-                let dyaw = f64::from(target.0 - before.0 + 180.0).rem_euclid(360.0) - 180.0;
+                let dyaw = f64::from(target.0 - before.0);
                 let dpitch = f64::from(target.1 - before.1);
                 let motion =
                     horizon_client::mouse::motion_for_turn(dyaw, dpitch, self.look_options());
@@ -1570,19 +1616,9 @@ impl Game<'_> {
             "drop" => {
                 self.require_playing_screen()?;
                 let all = a.pos.first() == Some(&"all");
-                let before = self.held().map(|s| self.stack_value(s));
-                if self.remote.is_some() {
-                    // As Q does on a server (and on the single-player server
-                    // thread): the server throws the stack, the client predicts it.
-                    if !self.spectator() {
-                        self.remote_drop(all);
-                    }
-                } else {
-                    self.drop_held(all);
-                }
-                ok(
-                    json!({ "ok": true, "dropped_from": before, "held": self.held().map(|s| self.stack_value(s)) }),
-                )
+                Ok(self
+                    .agent_drop(all, reply)?
+                    .map_or(Handled::Deferred, Handled::Reply))
             }
             "open-inventory" => {
                 self.require_playing_screen()?;
@@ -1636,19 +1672,9 @@ impl Game<'_> {
                 let (x, y) = (a.f64(0, "X")? as f32, a.f64(1, "Y")? as f32);
                 let steps = a.f64(2, "STEPS")? as f32;
                 let id = self.window.as_ref().ok_or("no window yet")?.id();
-                let scale = self
-                    .renderer
-                    .as_ref()
-                    .map(|r| {
-                        horizon_client::hud::HudBatch::new(
-                            [r.config.width, r.config.height],
-                            self.settings.gui_scale_inputs(),
-                        )
-                        .scale
-                    })
-                    .ok_or("no renderer yet")?;
+                let metrics = self.pointer_metrics().ok_or("no renderer yet")?;
                 let device_id = DeviceId::dummy();
-                let position = PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
+                let position = metrics.window_position((x, y));
                 self.handle_window_event(
                     event_loop,
                     id,
@@ -1674,11 +1700,7 @@ impl Game<'_> {
             }
             "click-at" => {
                 let (x, y) = (a.f64(0, "X")? as f32, a.f64(1, "Y")? as f32);
-                let button = if a.pos.get(2) == Some(&"right") {
-                    MouseButton::Right
-                } else {
-                    MouseButton::Left
-                };
+                let button = click_at_button(&a)?;
                 self.synth_click(event_loop, x, y, button)?;
                 ok(json!({ "ok": true, "screen": self.screen_label() }))
             }
@@ -1790,8 +1812,8 @@ impl Game<'_> {
                     return ok(json!({ "ok": true, "chat": chat }));
                 }
                 if self.remote.is_some() {
-                    self.send_signed_chat_input(&command);
-                    return ok(json!({ "ok": true }));
+                    self.chat_as_typed(command, json!({ "ok": true }), true, reply);
+                    return Ok(Handled::Deferred);
                 }
                 self.as_console(|g| g.handle_chat_input(&command));
                 ok(json!({ "ok": true, "chat": self.ui.chat.recent_lines(5) }))
@@ -1847,7 +1869,10 @@ impl Game<'_> {
                     );
                     "turn"
                 });
-                let cancelled = cancelled.or(turning);
+                // Before the keys are released: closing a chat holds them down again.
+                let deferred = self
+                    .cancel_deferred(&json!({ "error": "cancelled by stop", "cancelled": true }));
+                let cancelled = cancelled.or(turning).or(deferred);
                 self.release_agent_keys();
                 ok(json!({ "ok": true, "cancelled": cancelled }))
             }
@@ -1973,20 +1998,34 @@ impl Game<'_> {
 
     /// Advance the running agent task; reply when it ends.
     pub(super) fn advance_agent(&mut self) {
+        self.advance_drop();
         self.advance_glide();
+        self.advance_chat();
         let Some(mut task) = self.agent.task.take() else {
             return;
         };
         let timed_out = Instant::now() >= task.deadline;
         let result = self.step_task(&mut task.kind, timed_out);
         match result {
-            Some(value) => {
-                if task.kind.releases_input() {
-                    self.release_agent_keys();
-                }
-                let _ = task.reply.send(value.to_string());
-            }
+            Some(value) => self.finish_agent_task(task, value),
             None => self.agent.task = Some(task),
+        }
+    }
+
+    fn finish_agent_task(&mut self, task: Task, value: Value) {
+        if task.kind.releases_input() {
+            self.release_agent_keys();
+        }
+        let _ = task.reply.send(value.to_string());
+    }
+
+    /// Immediate respawn can replace the player before the next task step.
+    pub(super) fn agent_player_died(&mut self) {
+        if let Some(task) = self.agent.task.take_if(|task| task.kind.moves_player()) {
+            self.finish_agent_task(
+                task,
+                json!({ "error": "the player died", "position": self.position() }),
+            );
         }
     }
 
@@ -2001,16 +2040,19 @@ impl Game<'_> {
         // Leaving the world (death, a screen, the title) ends movement tasks.
         let interrupted = if self.title.is_some() || self.player.is_none() {
             Some("the world closed")
-        } else if self.screen == Screen::Dead {
-            Some("the player died")
         } else {
-            None
+            (self.screen == Screen::Dead).then_some("the player died")
         };
+        if let Some(why) = interrupted
+            && kind.moves_player()
+        {
+            return Some(json!({ "error": why, "position": self.position() }));
+        }
+        if self.pause_for_chat(kind) {
+            return None;
+        }
         match kind {
             TaskKind::Move { keys, until, from } => {
-                if let Some(why) = interrupted {
-                    return Some(json!({ "error": why, "position": self.position() }));
-                }
                 for &k in keys.iter() {
                     self.keys.press(k, Source::Agent);
                 }
@@ -2050,9 +2092,6 @@ impl Game<'_> {
                 None
             }
             TaskKind::Goto(goto) => {
-                if let Some(why) = interrupted {
-                    return Some(json!({ "error": why, "position": self.position() }));
-                }
                 if self.screen != Screen::Playing {
                     return Some(
                         json!({ "error": format!("the {} screen opened", self.screen_label()), "position": self.position() }),
@@ -2073,6 +2112,8 @@ impl Game<'_> {
                 if let Some(s) = sneak
                     && let Some(at) = s.click_tick
                 {
+                    // Again after a chat screen released it.
+                    self.keys.press(KeyCode::ShiftLeft, Source::Agent);
                     if self.ticks < at && !timed_out && interrupted.is_none() {
                         return None;
                     }
@@ -2259,7 +2300,7 @@ impl Game<'_> {
         };
         let d = [aim[0] - p[0], aim[2] - p[2]];
         if d[0].abs() + d[1].abs() > 1e-3 {
-            self.yaw = (-d[0]).atan2(d[1]).to_degrees() as f32;
+            self.face_yaw((-d[0]).atan2(d[1]).to_degrees() as f32);
         }
         self.keys.press(KeyCode::KeyW, Source::Agent);
         if g.sprint {
@@ -2335,7 +2376,8 @@ impl Game<'_> {
                     let _ = self.agent_mouse(MouseButton::Left, false);
                     return Some(json!({ "error": e.to_string(), "pos": b.pos }));
                 }
-                if !self.left {
+                // After a screen, the miss time clears on a tick with attack up.
+                if !self.left && self.clicks.miss_time == 0 {
                     let _ = self.agent_mouse(MouseButton::Left, true);
                 }
                 return None;
@@ -2382,6 +2424,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn click_at_names_left_right_and_middle() {
+        let button = |line: &[&str]| click_at_button(&parse_args(line));
+        assert_eq!(button(&["10", "20"]).unwrap(), MouseButton::Left);
+        assert_eq!(button(&["10", "20", "right"]).unwrap(), MouseButton::Right);
+        assert_eq!(
+            button(&["10", "20", "middle"]).unwrap(),
+            MouseButton::Middle
+        );
+        assert!(button(&["10", "20", "shift"]).is_err());
+        assert!(
+            button(&["10", "20", "--middle"]).is_err(),
+            "an option is no button"
+        );
+        assert!(button(&["10", "20", "right", "middle"]).is_err());
+    }
+
+    #[test]
     #[ignore = "daily"]
     fn region_adoption_agent_state_reports_the_actual_title_mode() {
         crate::game::native_entity_refs::tests::with_game(|game| {
@@ -2425,6 +2484,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn death_or_world_close_interrupts_a_jump_even_at_the_deadline() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let release_tick = game.ticks + 3;
+            let jump = || TaskKind::Jump {
+                release_tick,
+                from_y: 64.0,
+            };
+            // Immediate respawn can leave no death screen for the next frame to see.
+            let (reply, received) = std::sync::mpsc::channel();
+            game.agent.task = Some(Task {
+                kind: jump(),
+                name: "jump",
+                reply,
+                deadline: Instant::now(),
+            });
+            game.agent_player_died();
+            assert!(!game.agent_busy());
+            let reply: Value = serde_json::from_str(&received.try_recv().unwrap()).unwrap();
+            assert_eq!(reply["error"], "the player died");
+            assert!(reply.get("ok").is_none());
+
+            game.player = None;
+            let reply = game.step_task(&mut jump(), true).unwrap();
+            assert_eq!(reply["error"], "the world closed");
+            assert!(reply.get("ok").is_none());
+        });
+    }
+
+    #[test]
     fn only_wait_keeps_held_input() {
         assert!(!TaskKind::Wait { until_tick: 40 }.releases_input());
         let jump = TaskKind::Jump {
@@ -2432,6 +2521,17 @@ mod tests {
             from_y: 64.0,
         };
         assert!(jump.releases_input());
+    }
+
+    #[test]
+    fn block_box_limits_inclusive_volume_without_overflow() {
+        assert_eq!(
+            block_box([31, 0, 31], [0, 31, 0]).unwrap(),
+            ([0; 3], [31; 3])
+        );
+        assert!(block_box([0; 3], [32768, 0, 0]).is_err());
+        assert!(block_box([0; 3], [2_097_151; 3]).is_err());
+        assert!(block_box([i32::MIN; 3], [i32::MAX; 3]).is_err());
     }
 
     #[test]

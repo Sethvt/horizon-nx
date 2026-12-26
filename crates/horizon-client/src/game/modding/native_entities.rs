@@ -174,7 +174,7 @@ enum Apart {
     Painting(usize),
     Frame(usize),
     Other(usize),
-    Dragon,
+    Dragon(usize),
 }
 
 /// One entity a mod is told of: in the walk, or apart from it.
@@ -310,24 +310,29 @@ impl Game<'_> {
         }
     }
 
+    /// Gives every stored entity without an id its id, list by list. A list that was not written since a pass
+    /// over it left none without an id (its `ListStamp` is the same) holds none now, and is not walked: a blast
+    /// that drops thousands of items flushes the joins once per item.
     fn assign_pending_join_ids(&mut self) {
         self.assign_dragon_and_crystal_ids();
         use super::entity_residency::assign_resident_ids;
-        assign_resident_ids!(self.tnts, t, &mut self.next_entity, None);
-        assign_resident_ids!(
-            self.falling,
-            f,
-            &mut self.next_entity,
-            Some(&f.attachment_lifetime)
-        );
-        assign_resident_ids!(
-            self.creatures.projectiles,
-            p,
-            &mut self.next_entity,
-            Some(&p.attachment_lifetime)
-        );
-        assign_resident_ids!(self.tridents, t, &mut self.next_entity, None);
-        assign_resident_ids!(self.rockets, r, &mut self.next_entity, None);
+        macro_rules! pass {
+            ($slot:expr, $($list:ident).+, $entity:ident, $lifetime:expr) => {
+                let unwritten =
+                    self.native_lifecycle.ids_assigned[$slot] == Some(self.$($list).+.stamp());
+                if !unwritten {
+                    assign_resident_ids!(self.$($list).+, $entity, &mut self.next_entity, $lifetime);
+                    let all = self.$($list).+.iter().all(|entity| entity.id != 0);
+                    self.native_lifecycle.ids_assigned[$slot] =
+                        all.then(|| self.$($list).+.stamp());
+                }
+            };
+        }
+        pass!(0, tnts, t, None);
+        pass!(1, falling, f, Some(&f.attachment_lifetime));
+        pass!(2, creatures.projectiles, p, Some(&p.attachment_lifetime));
+        pass!(3, tridents, t, None);
+        pass!(4, rockets, r, None);
     }
     /// The entity inserted earliest after `mark` (and, with a `through`, no later than it), but
     /// the `skipped`. Through the resident table's join order when it can say, else by a walk of every list.
@@ -354,6 +359,11 @@ impl Game<'_> {
         use horizon_client::join_seq::JoinSeq;
         let refused = |id: u32| {
             skipped.contains(&id)
+                || self
+                    .persist
+                    .live
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .is_ok()
                 || self
                     .persist
                     .removals
@@ -400,8 +410,13 @@ impl Game<'_> {
         for (i, f) in self.item_frames.iter().enumerate() {
             offer(Slot::Apart(Apart::Frame(i)), f.id, f.join);
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (i, o) in self.others.iter().enumerate() {
+            if is_joinable_other(&o.kind) {
+                offer(Slot::Apart(Apart::Other(i)), o.id, o.join);
+            }
+        }
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         Some(best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id)))
@@ -418,9 +433,21 @@ impl Game<'_> {
         use horizon_client::join_seq::{JoinSeq, Joined};
         let mut best: Option<(Slot, u32, JoinSeq)> = None;
         let mut offer = |slot: Slot, id: u32, seq: JoinSeq| {
-            if skipped.contains(&id) || self.persist.removals.iter().chain(self.persist.destroying_vehicles.iter()).any(|target| {
-                matches!(*target, super::commands::Target::Boat(n) | super::commands::Target::Cart(n) if n == id)
-            }) {
+            if skipped.contains(&id)
+                || self
+                    .persist
+                    .live
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .is_ok()
+                || self
+                    .persist
+                    .removals
+                    .iter()
+                    .chain(self.persist.destroying_vehicles.iter())
+                    .any(|target| {
+                        matches!(*target, super::commands::Target::Boat(n) | super::commands::Target::Cart(n) if n == id)
+                    })
+            {
                 return;
             }
             if seq > mark
@@ -451,20 +478,17 @@ impl Game<'_> {
                 offer(Slot::Apart(Apart::Other(i)), o.id, o.join);
             }
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id))
     }
 
     fn remember_join(&mut self, id: u32, kind: String) {
-        let index = self
-            .persist
-            .live
-            .binary_search_by_key(&id, |entry| entry.0)
-            .unwrap_or_else(|i| i);
-        self.persist.live.insert(index, (id, kind, true));
+        if let Err(index) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
+            self.persist.live.insert(index, (id, kind, true));
+        }
     }
     /// The type id and position a mod is told of.
     fn slot_kind_and_position(&self, slot: Slot) -> (std::borrow::Cow<'static, str>, Vec3) {
@@ -502,9 +526,12 @@ impl Game<'_> {
                 let o = &self.others[i];
                 (o.kind.clone().into(), o.position)
             }
-            Slot::Apart(Apart::Dragon) => (
+            Slot::Apart(Apart::Dragon(index)) => (
                 "minecraft:ender_dragon".into(),
-                self.dragon.as_ref().map_or(Vec3::ZERO, |d| d.position),
+                self.dragon
+                    .iter()
+                    .nth(index)
+                    .map_or(Vec3::ZERO, |d| d.position),
             ),
         }
     }
@@ -517,7 +544,11 @@ impl Game<'_> {
             Slot::Apart(Apart::Painting(i)) => drop(self.paintings.remove(i)),
             Slot::Apart(Apart::Frame(i)) => drop(self.item_frames.remove(i)),
             Slot::Apart(Apart::Other(i)) => drop(self.others.remove(i)),
-            Slot::Apart(Apart::Dragon) => self.discard_resident_dragon(),
+            Slot::Apart(Apart::Dragon(index)) => {
+                if let Some(id) = self.dragon.iter().nth(index).map(|d| d.id) {
+                    self.remove_resident_dragon(id);
+                }
+            }
         }
     }
     /// Entities that were moved, not added (a portal's arrival keeps being
@@ -544,9 +575,44 @@ impl Game<'_> {
         if let Ok(i) = self.persist.live.binary_search_by_key(&id, |l| l.0) {
             self.persist.live.remove(i);
         }
+        self.persist.leave_reasons.remove(&id);
+        self.persist.leave_items.remove(&id);
     }
-    /// Entity `id` has left the level: told once, if mods were told it joined.
-    pub(super) fn native_entity_left(&mut self, id: u32) {
+    /// Remembers that announced entity `id` leaves for `reason`, and an item
+    /// entity's stack when `stack` is given (or, without it, the stack the
+    /// level still holds for it), for its leave. Nothing is remembered for an
+    /// entity no join announced, or after its leave was told; a reason or
+    /// stack already remembered stays.
+    pub(in crate::game) fn note_leave(
+        &mut self,
+        id: u32,
+        reason: mod_api::LeaveReason,
+        stack: Option<&horizon_client::items::ItemStack>,
+    ) {
+        if self
+            .persist
+            .live
+            .binary_search_by_key(&id, |l| l.0)
+            .is_err()
+        {
+            return;
+        }
+        self.persist.leave_reasons.entry(id).or_insert(reason);
+        let stack = stack.cloned().or_else(|| {
+            self.dropped
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.stack.clone())
+        });
+        if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+            self.persist.leave_items.entry(id).or_insert(stack);
+        }
+    }
+    /// Entity `id` has left the level for `reason`: told once, if mods were
+    /// told it joined. An item entity's stack is remembered now, while its
+    /// list may still hold it, for the leave.
+    pub(super) fn native_entity_left(&mut self, id: u32, reason: mod_api::LeaveReason) {
+        self.note_leave(id, reason, None);
         if self.remote.is_some()
             || self.hold_announcement(super::transactions::Announcement::Left(id))
         {
@@ -561,7 +627,13 @@ impl Game<'_> {
         if let Ok(i) = self.persist.live.binary_search_by_key(&id, |l| l.0) {
             let (id, kind, _) = self.persist.live.remove(i);
             let dimension = self.dim.id();
-            self.native_entity_leave_level(dimension, id, &kind);
+            let reason = self
+                .persist
+                .leave_reasons
+                .remove(&id)
+                .unwrap_or(mod_api::LeaveReason::Discarded);
+            let item = self.persist.leave_items.remove(&id);
+            self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
         }
     }
     /// Tells `native_entity_leave_level` for every announced entity that is
@@ -641,7 +713,13 @@ impl Game<'_> {
                 let (id, kind, _) = self.persist.live.remove(i);
                 self.entity_section_forget(id);
                 let dimension = self.dim.id();
-                self.native_entity_leave_level(dimension, id, &kind);
+                let reason = self
+                    .persist
+                    .leave_reasons
+                    .remove(&id)
+                    .unwrap_or(mod_api::LeaveReason::Discarded);
+                let item = self.persist.leave_items.remove(&id);
+                self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
             }
         }
         true
@@ -671,7 +749,7 @@ impl Game<'_> {
                 .item_frames
                 .locate(join)
                 .is_some_and(|i| self.item_frames[i].id == id),
-            Kind::Dragon => self.dragon.as_ref().is_some_and(|d| d.id == id),
+            Kind::Dragon => self.dragon.get(id).is_some(),
             kind => match kind {
                 Kind::Mob
                 | Kind::Item
@@ -718,14 +796,18 @@ impl Game<'_> {
         self.paintings.iter().for_each(|p| seen(p.id));
         self.item_frames.iter().for_each(|f| seen(f.id));
         self.others.iter().for_each(|o| seen(o.id));
-        if let Some(d) = self.dragon.as_ref() {
-            seen(d.id);
-        }
+        self.dragon.iter().for_each(|d| seen(d.id));
         while let Some(i) = self.persist.live.iter().position(|l| !l.2) {
             let (id, kind, _) = self.persist.live.remove(i);
             self.entity_section_forget(id);
             let dimension = self.dim.id();
-            self.native_entity_leave_level(dimension, id, &kind);
+            let reason = self
+                .persist
+                .leave_reasons
+                .remove(&id)
+                .unwrap_or(mod_api::LeaveReason::Discarded);
+            let item = self.persist.leave_items.remove(&id);
+            self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
         }
     }
 }
@@ -1044,7 +1126,7 @@ mod tests {
                 game.mobs.push(Mob::new(base + 3, sheep, Vec3::ZERO, 0.0));
                 assert!(!game.native_joins_flush(true, base + 3));
                 assert!(!game.mobs.iter().any(|mob| mob.id == base + 3));
-                game.native_entity_left(base + 3);
+                game.native_entity_left(base + 3, mod_api::LeaveReason::Discarded);
                 assert!(leaves.lock().unwrap().is_empty());
                 assert_eq!(
                     joins.lock().unwrap().last(),
@@ -1075,6 +1157,7 @@ mod tests {
                     color: 0,
                     check_interval: 0,
                     custom_name: None,
+                    size_answer: None,
                 });
                 game.paintings.push(horizon_client::entities::Painting {
                     attachment_lifetime: Default::default(),
@@ -1086,6 +1169,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     check_interval: 0,
+                    size_answer: None,
                 });
                 game.item_frames.push(horizon_client::entities::ItemFrame {
                     attachment_lifetime: Default::default(),
@@ -1104,12 +1188,14 @@ mod tests {
                         horizon_core::random::LegacyRandom::new(0),
                     ),
                     check_interval: 0,
+                    size_answer: None,
                 });
                 let mut dragon = super::super::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
                 dragon.id = base + 8;
                 dragon.join = horizon_client::join_seq::JoinSeq::next();
                 game.dragon.replace(dragon);
-                game.next_entity = base + 8;
+                // The dragon's eight parts hold the ids after its own.
+                game.next_entity = base + 16;
                 game.native_joins_flush(true, 0);
                 game.native_joins_flush(true, 0);
                 let seen = joins.lock().unwrap();
@@ -1125,6 +1211,7 @@ mod tests {
                 );
                 drop(seen);
                 game.tnts.push(super::super::tnt::PrimedTnt {
+                    ticks: 0,
                     attachment_lifetime: Default::default(),
                     rotation: [0.0, 0.0],
                     join: Default::default(),
@@ -1134,22 +1221,25 @@ mod tests {
                     velocity: Vec3::ZERO,
                     fuse: 80,
                     on_ground: false,
+                    support: Default::default(),
                     in_water: false,
                     stuck: Vec3::ZERO,
                     fall_distance: 0.0,
                     owner: None,
                     guest: None,
+                    primer: None,
                     no_gravity: false,
                     power: 4.0,
                     used_portal: false,
                     block_state: None,
+                    size_answer: None,
                 });
                 game.native_joins_flush(false, 0);
                 game.native_joins_flush(false, 0);
-                assert_eq!(game.tnts.last().unwrap().id, base + 9);
+                assert_eq!(game.tnts.last().unwrap().id, base + 17);
                 assert_eq!(
                     joins.lock().unwrap().last(),
-                    Some(&(base + 9, "minecraft:tnt".into(), false))
+                    Some(&(base + 17, "minecraft:tnt".into(), false))
                 );
                 assert_eq!(joins.lock().unwrap().len(), 9);
             });

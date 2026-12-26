@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.ci import ignored_tests
+from tests.environment import patched_environment
 
 
 class PolicyFiles(unittest.TestCase):
@@ -105,7 +106,7 @@ class PolicyFiles(unittest.TestCase):
 
     def test_an_unset_variable_runs_nothing(self):
         self.write("wasm-fixture.txt", "pkg a::one VAR needs\n")
-        with patch.dict(os.environ), patch.object(ignored_tests.subprocess, "Popen") as popen:
+        with patched_environment(), patch.object(ignored_tests.subprocess, "Popen") as popen:
             os.environ.pop("VAR", None)
             self.assertIn("VAR is unset", self.exit_message(lambda: ignored_tests.run_one_process_each("VAR")))
         popen.assert_not_called()
@@ -113,9 +114,16 @@ class PolicyFiles(unittest.TestCase):
     def test_each_needs_test_runs_alone_and_must_report_one_pass(self):
         self.write("wasm-fixture.txt",
                    "pkg a::one VAR needs\npkg-lib b::two VAR needs-plain\npkg c::three VAR needs\npkg d::other OTHER needs\n")
-        one_pass = "test result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        def one_pass(name):
+            return (f"running 1 test\ntest {name} ... ok\n\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                    "8 filtered out; finished in 0.00s\n")
+
+        zero = ("running 0 tests\n\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+                "9 filtered out; finished in 0.00s\n")
         # Passes; matches nothing; reports its pass but the process exits non-zero (a crash after the summary).
-        runs = iter([(one_pass, 0), ("test result: ok. 0 passed; 0 failed; 0 ignored;\n", 0), (one_pass, 101)])
+        runs = iter([(one_pass("a::one"), 0), (zero, 0), (one_pass("c::three"), 101)])
         commands = []
 
         class Process:
@@ -127,7 +135,7 @@ class PolicyFiles(unittest.TestCase):
             def wait(self):
                 return self.code
 
-        with patch.dict(os.environ, {"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
+        with patched_environment({"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
             report = Path(self.folder.parent) / "report.json"
             self.assertEqual(ignored_tests.run_one_process_each("VAR", jobs=3, report=str(report)), 1)

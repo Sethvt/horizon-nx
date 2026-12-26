@@ -17,7 +17,8 @@ impl Game<'_> {
         if let Some(title) = self.remote.as_ref().and_then(|r| r.menu_title.clone()) {
             return Some(title);
         }
-        self.detached_menu().and_then(|detached| detached.title.clone())
+        self.detached_menu()
+            .and_then(|detached| detached.title.clone())
     }
     /// A language change reaches the server-sent components too: their titles
     /// are resolved when the packet arrives, with the session's language.
@@ -56,6 +57,43 @@ impl Game<'_> {
     }
     pub(super) fn remote_respawn_body(&mut self) {
         self.send(S::ClientCommand(play::ClientCommand { action: 0 }));
+    }
+    /// The death screen opens over the world (`DeathScreen`).
+    pub(super) fn open_remote_death_screen_body(&mut self) {
+        self.close_dialogs();
+        self.set_screen(Screen::Dead);
+        self.ui.death_confirm = None;
+        self.capture(false);
+    }
+    /// `Gui.tick`: a dead local player with no screen open gets
+    /// `Gui.setScreen(null)`, which opens the death screen, or asks for the
+    /// respawn at once (`LocalPlayer.respawn`) when the server hides it. A
+    /// player who joins dead, killed while away, hears its health but no death
+    /// packet. The level loading screen, a dialog, a book, the sign editor and
+    /// the prompts are screens too: the death screen waits for them to close.
+    pub(super) fn tick_remote_dead_player_body(&mut self) -> Result<()> {
+        let dead = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.health.dead_or_dying());
+        let screen_open = self.screen != Screen::Playing
+            || self.remote_screen_up()
+            || self.dialog_open()
+            || self.book.is_some()
+            || self.sign_edit.is_some()
+            || self.command_prompt.is_some()
+            || self.link_prompt.is_some()
+            || self.code_of_conduct.is_some()
+            || self.server_packs.prompt.is_some();
+        if !dead || screen_open || self.replay.playing() {
+            return Ok(());
+        }
+        if self.remote.as_ref().is_none_or(|r| r.show_death_screen) {
+            self.open_remote_death_screen();
+            Ok(())
+        } else {
+            self.respawn_player()
+        }
     }
 
     /// A connection's screen is over the world: connecting, reconfiguring, or
@@ -112,13 +150,28 @@ impl Game<'_> {
             }
             self.draw_level_loading_background(batch, r.level_load.reason);
             let atlas = &self.gui.atlas;
-            match self.integrated.as_ref().map(|i| i.load_view()) {
+            let view = self.integrated.as_ref().map(|i| i.load_view());
+            let progress = view
+                .filter(|v| v.has_progress())
+                .map(|_| self.loading_progress);
+            let mut style = mod_api::LevelLoadingStyle::new();
+            self.native_level_loading_style(
+                Self::dimension_transition_reason(r.level_load.reason),
+                progress,
+                &mut style,
+            );
+            match view {
                 Some(view) => {
                     let status = |x: i32, z: i32| view.status(x, z);
-                    let progress = view.has_progress().then_some(self.loading_progress);
-                    horizon_client::level_loading::draw(batch, atlas, Some(&status), progress);
+                    horizon_client::level_loading::draw(
+                        batch,
+                        atlas,
+                        Some(&status),
+                        progress,
+                        &style,
+                    );
                 }
-                None => horizon_client::level_loading::draw(batch, atlas, None, None),
+                None => horizon_client::level_loading::draw(batch, atlas, None, None, &style),
             }
             return true;
         }
@@ -149,7 +202,13 @@ impl Game<'_> {
         });
         let atlas = &self.gui.atlas;
         let status = horizon_client::text::Text::untrusted(r.status.as_str());
-        horizon_client::level_loading::draw_connecting(batch, atlas, &status, self.cursor, cancel);
+        horizon_client::level_loading::draw_connecting(
+            batch,
+            atlas,
+            &status,
+            self.cursor.pixel(),
+            cancel,
+        );
         true
     }
     /// Connected or connecting with no player yet: `ConnectScreen`, then
@@ -195,7 +254,7 @@ impl Game<'_> {
         // CommonComponents.GUI_DISCONNECT
         let label = horizon_client::text::Text::translate("menu.disconnect", &[]);
         let active = self.ticks.saturating_sub(since) >= 600;
-        let hover = horizon_client::ui::hovered(self.cursor, bx, by, 150.0, 20.0);
+        let hover = horizon_client::ui::hovered(self.cursor.pixel(), bx, by, 150.0, 20.0);
         horizon_client::ui::button(batch, atlas, bx, by, 150.0, 20.0, &label, active, hover);
     }
     /// `ConnectScreen`'s Cancel: a server's (single player's server isn't
@@ -209,11 +268,12 @@ impl Game<'_> {
     /// (`connect.aborted`) and goes back. Escape does nothing there
     /// (`shouldCloseOnEsc` is false).
     pub(super) fn connect_screen_click_body(&mut self) -> Result<()> {
+        let cursor = self.cursor.input();
         // ServerReconfigScreen's Disconnect, once it is active.
         if let Some(since) = self.remote.as_ref().and_then(|r| r.reconfiguring) {
             let (_, (x, y)) = self.reconfigure_layout(self.gui_size());
             if self.ticks.saturating_sub(since) >= 600
-                && horizon_client::ui::hovered(self.cursor, x, y, 150.0, 20.0)
+                && horizon_client::ui::hovered(cursor, x, y, 150.0, 20.0)
             {
                 self.audio.play_button_click();
                 self.leave_server(None)?;
@@ -223,7 +283,7 @@ impl Game<'_> {
         let Some((x, y)) = self.connect_cancel(self.gui_size()) else {
             return Ok(());
         };
-        if horizon_client::ui::hovered(self.cursor, x, y, 200.0, 20.0) {
+        if horizon_client::ui::hovered(cursor, x, y, 200.0, 20.0) {
             self.audio.play_button_click();
             self.leave_server(None)?;
         }
@@ -274,14 +334,14 @@ impl Game<'_> {
     /// Status for `horizon-ctl status`.
     /// The other players' entities in the level and their names (their
     /// profiles', which outlive the player list's entries).
-    pub(super) fn remote_player_names_body(&self) -> Vec<(u32, String)> {
+    pub(super) fn remote_player_names_body(&self) -> Vec<(u32, &str)> {
         let Some(r) = self.remote.as_ref() else {
             return Vec::new();
         };
         r.level_players
             .iter()
             .filter(|(_, uuid)| **uuid != r.profile)
-            .filter_map(|(id, uuid)| Some((*id as u32, r.level_player_name(*id, uuid)?.to_owned())))
+            .filter_map(|(id, uuid)| Some((*id as u32, r.level_player_name(*id, uuid)?)))
             .collect()
     }
     /// `ClientClockManager.tick`: the clock moves on by the game time that
@@ -291,6 +351,7 @@ impl Game<'_> {
         let Some(r) = self.remote.as_mut() else {
             return;
         };
+        self.sky_darken_memo.set(None);
         let delta = self.world.game_time - r.clock_game_time;
         r.clock_game_time = self.world.game_time;
         for clock in r.clocks.values_mut() {

@@ -1,8 +1,13 @@
 """Focused discovery, nesting and link-check regressions for the modding book."""
 import copy
+import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +34,31 @@ class ConceptPages(unittest.TestCase):
 
     def expand(self, book=None):
         return pages.expand(copy.deepcopy(book or self.book), self.src)
+
+    def test_book_command_reads_utf8_transport_under_a_legacy_pipe_encoding(self):
+        root = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((root / "docs/modding/book.toml").read_text(encoding="utf-8"))
+        command = shlex.split(config["preprocessor"]["concept-pages"]["command"])
+        command[0] = sys.executable
+        env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"}
+        for folder in ("plain", "résumé"):
+            with self.subTest(folder=folder):
+                project = self.src / folder
+                tools = project / "tools"
+                tools.mkdir(parents=True)
+                (tools / "modding_concept_pages.py").write_bytes(Path(pages.__file__).read_bytes())
+                book_root = project / "docs/modding"
+                concepts = book_root / "src/concepts"
+                concepts.mkdir(parents=True)
+                (concepts / "guide.md").write_text("# Guide\n", encoding="utf-8")
+                context = {"root": str(book_root), "config": {"book": {"src": "src"}}}
+                book = {"sections": [{"PartTitle": "Concepts"}, {"PartTitle": "How-to"}]}
+                protocol = json.dumps([context, book], ensure_ascii=False).encode("utf-8")
+                result = subprocess.run(command, cwd=book_root, env=env, input=protocol,
+                                        capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr.decode("cp1252", errors="replace"))
+                chapter = json.loads(result.stdout)["sections"][1]["Chapter"]
+                self.assertEqual(chapter["path"], "concepts/guide.md")
 
     def test_a_folder_beside_a_page_gives_its_sub_chapters_in_file_name_order(self):
         parts = self.expand()["sections"][1]["Chapter"]
@@ -244,7 +274,7 @@ class ConceptPages(unittest.TestCase):
                          ["hello-world", "foo_bar-baz-42", "duplicate", "duplicate-1"])
 
     def test_unicode_fragment_links_are_accepted_but_folded_ones_rejected(self):
-        (self.src / "concepts/parts/b-block.md").write_text("# Café guide\n")
+        (self.src / "concepts/parts/b-block.md").write_text("# Café guide\n", encoding="utf-8")
         link = "concepts/parts/a-item.md"
         for fragment in ("café-guide", "caf%C3%A9-guide"):
             pages.validate(f"[x](b-block.md#{fragment})", link, self.src, {})
@@ -262,6 +292,16 @@ class ConceptPages(unittest.TestCase):
         text = "{{#include ../../code.rs:missing}}"
         with self.assertRaisesRegex(AssertionError, "missing include anchor"):
             pages.validate(text, "concepts/parts/a-item.md", self.src, {})
+
+    def test_rendered_unicode_anchor_in_utf8_files(self):
+        src = self.src / "source"
+        output = self.src / "html"
+        src.mkdir()
+        output.mkdir()
+        (src / "index.md").touch()
+        (output / "index.html").write_text('<a href="guide.html#caf%C3%A9">Guide</a>', encoding="utf-8")
+        (output / "guide.html").write_text('<h1 id="café">Café</h1>', encoding="utf-8")
+        pages.check_html(output, src)
 
     def test_rendered_links_must_stay_in_the_book(self):
         output = self.src / "html"

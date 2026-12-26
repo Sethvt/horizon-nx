@@ -66,7 +66,7 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
     game
 }
 
-fn use_on_wolf(game: &mut Game<'_>, item: &str) -> (bool, u8, u32) {
+fn use_on_wolf(game: &mut Game<'_>, item: &str) -> (bool, bool, u8, u32) {
     game.inventory[0] = Some(ItemStack::new(item, 1));
     let target = Some(InteractTarget {
         id: WOLF as i32,
@@ -75,7 +75,12 @@ fn use_on_wolf(game: &mut Game<'_>, item: &str) -> (bool, u8, u32) {
     game.interact_mob(target).unwrap();
     let wolf = game.mobs.iter().find(|m| m.id == WOLF).unwrap();
     let left = game.inventory[0].as_ref().map_or(0, |s| s.count);
-    (wolf.extra.sitting, wolf.extra.color, left)
+    (
+        wolf.extra.sitting,
+        wolf.extra.sitting_pose,
+        wolf.extra.color,
+        left,
+    )
 }
 
 #[test]
@@ -90,10 +95,14 @@ fn the_collars_own_dye_leaves_a_wolf_as_it_was() {
         "a tamed wolf's collar starts red"
     );
     // The colour it already has: nothing happens, and the dye stays.
-    assert_eq!(use_on_wolf(&mut game, "minecraft:red_dye"), (false, red, 1));
+    assert_eq!(
+        use_on_wolf(&mut game, "minecraft:red_dye"),
+        (false, false, red, 1)
+    );
     // Another colour dyes the collar and is used up; the wolf keeps standing.
-    let (sitting, color, left) = use_on_wolf(&mut game, "minecraft:blue_dye");
+    let (sitting, sitting_pose, color, left) = use_on_wolf(&mut game, "minecraft:blue_dye");
     assert!(!sitting);
+    assert!(!sitting_pose);
     assert_eq!(
         horizon_client::mobs::render::DYE_NAMES[usize::from(color)],
         "blue"
@@ -103,4 +112,52 @@ fn the_collars_own_dye_leaves_a_wolf_as_it_was() {
     assert!(use_on_wolf(&mut game, "minecraft:stick").0);
     // And the collar's own dye leaves a sitting wolf sitting.
     assert!(use_on_wolf(&mut game, "minecraft:blue_dye").0);
+    // Standing a loaded sitting pose up clears the pose too.
+    game.mobs[0].extra.sitting = true;
+    game.mobs[0].extra.sitting_pose = true;
+    game.inventory[0] = None;
+    let target = Some(InteractTarget {
+        id: WOLF as i32,
+        location: [0.0, 0.5, 0.0],
+    });
+    game.interact_mob(target).unwrap();
+    let wolf = game.mobs.iter().find(|m| m.id == WOLF).unwrap();
+    assert!(!wolf.extra.sitting);
+    assert!(!wolf.extra.sitting_pose);
+}
+
+/// Dyeing a collar plays DYE_USE on the players' slider, bound to the pet.
+/// `Wolf.mobInteract` runs on both sides, so the server leaves out the player
+/// whose client played it; `Cat.mobInteract` plays it on the server, for
+/// everyone. The collar's own colour plays nothing.
+#[test]
+#[ignore = "daily"]
+fn a_dyed_collar_plays_the_dye_sound() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let actor = game.native_acting_entity();
+    for (kind, except) in [("minecraft:wolf", Some(actor)), ("minecraft:cat", None)] {
+        let ty = game.res.mob_types().get(kind).unwrap().clone();
+        let mut pet = Mob::new(WOLF, ty, Vec3::new(0.5, 64.0, 2.0), 0.0);
+        horizon_client::mobs::tame::set_tame(&mut pet, true);
+        pet.extra.owner = Some(game.acting_player_uuid());
+        game.mobs.clear();
+        game.mobs.push(pet);
+        let mut dyed = |item: &str| {
+            game.audio.capture = Some(Vec::new());
+            use_on_wolf(&mut game, item);
+            let sounds = game.audio.capture.take().unwrap();
+            sounds
+                .into_iter()
+                .filter(|s| s.event == "minecraft:item.dye.use")
+                .map(|s| (s.source, s.volume, s.pitch, s.entity, s.except_entity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dyed("minecraft:blue_dye"),
+            vec![(7, 1.0, 1.0, Some(WOLF), except)],
+            "{kind}"
+        );
+        assert_eq!(dyed("minecraft:blue_dye"), vec![], "{kind}: already blue");
+    }
 }

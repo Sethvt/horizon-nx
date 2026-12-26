@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -5,6 +6,7 @@ from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from tools.ci import stale_prs as sp
+from tests.environment import patched_environment
 
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
 DAYS = {sp.CONFLICT: 4, sp.CHANGES: 7, sp.DRAFT: 7, "grace": 3}
@@ -233,6 +235,13 @@ class NoticeTests(unittest.TestCase):
     def test_an_exclusion_label_clears(self):
         self.assertEqual(decide(pr(labels=["stale", "keep-open"], comments=[notice(ago(5))])), "clear")
 
+    def test_exclusion_does_not_clear_a_stale_label_without_our_notice(self):
+        for exclusion in ({"labels": ["stale", "keep-open"]}, {"queue": True, "labels": ["stale"]},
+                          {"base": "release", "labels": ["stale"]}):
+            for label_by in ("maintainer", sp.BOT):
+                with self.subTest(exclusion=exclusion, label_by=label_by):
+                    self.assertEqual(decide(pr(**exclusion, label_by=label_by)), "unclear")
+
     def test_a_draft_marked_ready_clears(self):
         for actor in ("author", "maintainer"):
             p = pr(draft=True, labels=["stale"], comments=[notice(ago(2), reasons=(sp.DRAFT,))])
@@ -390,6 +399,105 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(done["recheck"], [2])
         self.assertEqual(api.calls, [])
 
+    def test_excluded_stale_labels_use_current_notice_provenance(self):
+        class ListWithoutNotice(FakeApi):
+            def open_pulls(self):
+                # The actual list query omits comment bodies and label events.
+                return [{**{k: v for k, v in p.items() if k != "labelEvents"},
+                         "comments": {"nodes": [{k: v for k, v in c.items() if k != "body"}
+                                                     for c in p["comments"]["nodes"]]}}
+                        for p in self.prs]
+
+        requests = [
+            pr(1, labels=["stale", "keep-open"], label_by="maintainer"),
+            pr(2, labels=["stale", "keep-open"]),  # /label stale, no marker
+            pr(3, queue=True, labels=["stale"], label_by="maintainer"),
+            pr(4, base="release", labels=["stale"], label_by="maintainer"),
+            pr(5, labels=["stale"], label_by="maintainer"),
+            pr(6, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(7, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))]),
+            pr(8, labels=["stale"], comments=[notice(ago(5))]),
+        ]
+        api = ListWithoutNotice(requests)
+        done = sweep(api)
+        self.assertEqual(done["unclear"], [1, 2, 3, 4, 5])
+        self.assertEqual(done["clear"], [6, 7])
+        self.assertEqual(done["close"], [8])
+        self.assertEqual(api.calls, [("unlabel", 6), ("unlabel", 7), ("close", 8), ("comment", 8)])
+
+    def test_unreadable_excluded_labels_do_not_block_other_actions(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for excluded in (
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], base="release", comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], queue=True, comments=[notice(ago(5))]),
+        ):
+            with self.subTest(excluded=excluded):
+                api = Unreadable([
+                    excluded,
+                    pr(2, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+                    pr(3, labels=["stale"], comments=[notice(ago(5))]),
+                    pr(4),
+                ])
+                done = sweep(api)
+                self.assertEqual(done["excluded unreadable"], [1])
+                self.assertEqual(done["clear"], [2])
+                self.assertEqual(done["close"], [3])
+                self.assertEqual(done["warn"], [4])
+                self.assertEqual(api.calls, [("unlabel", 2), ("close", 3), ("comment", 3),
+                                             ("comment", 4), ("label", 4)])
+
+    def test_an_excluded_clear_that_becomes_unreadable_is_left_untouched(self):
+        class BecomesUnreadable(FakeApi):
+            def pull(self, n):
+                if n == 1 and n in self.reads:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        api = BecomesUnreadable([
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(2, labels=["stale"], comments=[notice(ago(5))]),
+        ])
+        done = sweep(api)
+        self.assertEqual(done["excluded unreadable"], [1])
+        self.assertEqual(done["close"], [2])
+        self.assertEqual(api.calls, [("close", 2), ("comment", 2)])
+
+    def test_a_nonexcluded_unreadable_pull_remains_an_error(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for first in (pr(1, labels=["stale"], comments=[notice(ago(5))]), pr(1)):
+            with self.subTest(first=first):
+                api = Unreadable([first, pr(2)])
+                with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                    sweep(api)
+                self.assertEqual(api.calls, [])
+
+    def test_a_clear_reads_the_pull_request_again(self):
+        old = pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))])
+        for fresh in (
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_by="maintainer", label_at=ago(0.1)),
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_at=ago(0.1)),  # triage relabel, old notice no longer matches
+            pr(1, labels=["stale"], comments=[notice(ago(5))]),  # no longer resolved
+            pr(1, mergeable="MERGEABLE"),  # already cleared
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))], state="CLOSED"),
+        ):
+            with self.subTest(fresh=fresh):
+                api = FakeApi([old], fresh={1: fresh})
+                self.assertEqual(sweep(api).get("recheck"), [1])
+                self.assertEqual(api.calls, [])
+
     def test_a_warning_reads_the_pull_request_again(self):
         for fresh in (pr(1, idle=1, draft=True), pr(1, mergeable="MERGEABLE", idle=10),
                       pr(1, idle=10, labels=["keep-open"]),
@@ -437,7 +545,7 @@ class SweepTests(unittest.TestCase):
             raise RuntimeError("a later write failed")
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out")
-            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out}), mock.patch.object(sp, "sweep", fake):
+            with patched_environment({"GITHUB_OUTPUT": out}), mock.patch.object(sp, "sweep", fake):
                 with self.assertRaises(RuntimeError):
                     sp.main(["--apply"])
             with open(out, encoding="utf-8") as f:
@@ -473,6 +581,38 @@ class SweepTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             sweep(FakeApi([pr(1)], labels=()))
         sweep(FakeApi([pr(1)], apply=False, labels=()))  # a dry run doesn't need it
+
+
+class ApiFailureTests(unittest.TestCase):
+    TRUNCATED = "gh api graphql: unexpected end of JSON input"
+
+    def test_truncated_list_page_retries_without_losing_items(self):
+        def page(number, cursor):
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "nodes": [{"number": number}],
+                "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+            }}}})
+
+        responses = [page(1, "next"), RuntimeError(self.TRUNCATED), page(2, None)]
+        with mock.patch.object(sp, "gh", side_effect=responses) as gh, mock.patch.object(sp.time, "sleep") as wait:
+            self.assertEqual(sp.Api("o/r", apply=False).open_pulls(), [{"number": 1}, {"number": 2}])
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+        wait.assert_called_once_with(sp.READ_RETRY_S)
+
+    def test_failed_reads_remain_errors(self):
+        for message, attempts in ((self.TRUNCATED, sp.READ_ATTEMPTS), ("gh api graphql: HTTP 403", 1)):
+            with self.subTest(message=message), mock.patch.object(sp, "gh", side_effect=RuntimeError(message)) as gh, \
+                    mock.patch.object(sp.time, "sleep") as wait:
+                with self.assertRaises(RuntimeError):
+                    sp.Api("o/r", apply=False).open_pulls()
+                self.assertEqual(gh.call_count, attempts)
+                self.assertEqual(wait.call_count, attempts - 1)
+
+    def test_comment_is_not_repeated_after_an_ambiguous_response(self):
+        with mock.patch.object(sp, "gh", side_effect=RuntimeError("gh api: unexpected end of JSON input")) as gh:
+            with self.assertRaises(RuntimeError):
+                sp.Api("o/r", apply=True).comment(1, "Fixture notice")
+        self.assertEqual(gh.call_count, 1)
 
 
 if __name__ == "__main__":

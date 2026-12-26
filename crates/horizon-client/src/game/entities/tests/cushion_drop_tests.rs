@@ -315,3 +315,141 @@ fn a_cushion_that_loses_its_support_is_discarded_silently() {
     assert_eq!(game.dropped.len(), 1, "it still drops its item");
     assert_eq!(game.dropped[0].stack.custom_name().as_deref(), Some("Seat"));
 }
+
+/// `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase` refuses a fire
+/// hurt and a lava hurt of a saved-`Invulnerable` cushion. A blast breaks it
+/// anyway, as it does a painting or frame (vanilla's blast kills blocklike
+/// entities without the refusal; a cushion shares that loop).
+#[test]
+#[ignore = "daily"]
+fn an_invulnerable_cushion_survives_fire_and_lava_but_not_a_blast() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.creative = true;
+    assert!(game.place_cushion(&top_hit(), &named_stack()));
+    let id = game.cushions[0].id;
+    game.persist
+        .raw
+        .insert(id, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+    game.creative = false;
+    game.combat = Default::default();
+    game.server_explode(
+        [4.5, 200.5, 4.5],
+        2.0,
+        super::super::explosion::BlockInteraction::Keep,
+        false,
+    )
+    .unwrap();
+    assert!(
+        game.cushions.is_empty(),
+        "the blast breaks it despite the flag"
+    );
+    assert_eq!(game.dropped.len(), 1, "and drops its item");
+
+    // A fresh invulnerable cushion for the fire and lava hurts.
+    game.dropped.clear();
+    game.creative = true;
+    assert!(game.place_cushion(&top_hit(), &named_stack()));
+    let id = game.cushions[0].id;
+    game.persist
+        .raw
+        .insert(id, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+    game.creative = false;
+
+    assert!(game.run_command("setblock 4 200 4 minecraft:fire"));
+    game.cushions[0].check_interval = 100;
+    game.tick_cushions();
+    assert_eq!(game.cushions.len(), 1, "the fire leaves it");
+    assert!(game.dropped.is_empty(), "and still drops nothing");
+    assert!(game.run_command("setblock 4 200 4 air strict"));
+
+    // The lava hurt is refused the same way (`minecraft:lava` is not in
+    // `#bypasses_invulnerability` either).
+    assert!(game.run_command("setblock 4 200 4 minecraft:lava"));
+    game.cushions[0].check_interval = 100;
+    game.tick_cushions();
+    assert_eq!(game.cushions.len(), 1, "the lava leaves it");
+    assert!(game.dropped.is_empty(), "and still drops nothing");
+    assert!(game.run_command("setblock 4 200 4 air strict"));
+
+    // Without the flag the same fire breaks it, as an ordinary cushion's does.
+    game.persist.raw.remove(&id);
+    assert!(game.run_command("setblock 4 200 4 minecraft:fire"));
+    game.cushions[0].check_interval = 100;
+    game.tick_cushions();
+    assert!(game.cushions.is_empty(), "unflagged, the fire breaks it");
+    assert_eq!(game.dropped.len(), 1, "and drops its item");
+
+    // A creative player's blast breaks it too, and drops nothing.
+    assert!(game.run_command("setblock 4 200 4 air strict"));
+    game.dropped.clear();
+    assert!(game.place_cushion(&top_hit(), &named_stack()));
+    let id = game.cushions[0].id;
+    game.persist
+        .raw
+        .insert(id, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+    game.creative = true;
+    game.combat = Default::default();
+    game.combat.blast_owner = Some((1, Text::literal("Steve")));
+    game.combat.blast_owner_player = true;
+    game.server_explode(
+        [4.5, 200.5, 4.5],
+        2.0,
+        super::super::explosion::BlockInteraction::Keep,
+        false,
+    )
+    .unwrap();
+    assert!(game.cushions.is_empty(), "a creative blast breaks it");
+    assert!(game.dropped.is_empty(), "a creative blast drops nothing");
+}
+
+/// `Entity.checkBelowWorld`: a cushion more than 64 blocks under the level
+/// floor is discarded silently on the next tick, without waiting for the
+/// 100-tick check and without dropping; one on the line stays.
+#[test]
+#[ignore = "daily"]
+fn a_cushion_below_the_world_is_discarded_without_a_drop() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.creative = true;
+    assert!(game.place_cushion(&top_hit(), &named_stack()));
+    // The overworld's floor is -64, so the line is -128.
+    game.cushions[0].position.y = -128.0;
+    game.cushions[0].pos[1] = -128;
+    game.tick_cushions();
+    assert_eq!(game.cushions.len(), 1, "on the line it stays");
+    game.cushions[0].position.y = -128.5;
+    capture();
+    game.tick_cushions();
+    assert!(
+        game.cushions.is_empty(),
+        "below the line it is gone at once"
+    );
+    assert_eq!(events(), [], "no game event");
+    assert!(game.dropped.is_empty(), "and no drop");
+}
+
+/// `ArmorStandItem.useOn` and `CushionItem.useOn` are FAIL where the item does not fit: nothing
+/// is placed and the click ends, so the off hand gets no turn. Another item passes.
+#[test]
+#[ignore = "daily"]
+fn an_unplaceable_stand_or_cushion_fails() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let used = |game: &mut Game<'_>, item: &str| {
+        let stack = ItemStack::new(item, 1);
+        game.use_failed = false;
+        let ended =
+            game.place_armor_stand(&top_hit(), &stack) || game.place_cushion(&top_hit(), &stack);
+        let placed = game.armor_stands.len() + game.cushions.len();
+        (ended, game.use_failed, placed)
+    };
+    assert!(game.run_command("setblock 4 200 4 stone"));
+    assert_eq!(used(&mut game, "minecraft:armor_stand"), (true, true, 0));
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, true, 0));
+    assert_eq!(used(&mut game, "minecraft:stick"), (false, false, 0));
+    assert!(game.run_command("setblock 4 200 4 air"));
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, false, 1));
+    // The cushion is in the way of a second one.
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, true, 1));
+}

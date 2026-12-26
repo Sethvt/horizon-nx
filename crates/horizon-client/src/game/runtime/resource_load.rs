@@ -2,6 +2,7 @@
 //! scoped threads each step runs on, and the core, gameplay and pack tables
 //! read from the prepared resources.
 use super::*;
+use std::borrow::Cow;
 
 #[cfg(test)]
 #[path = "incoming_tests/resource_load_scope.rs"]
@@ -45,6 +46,15 @@ impl Progress {
     pub(super) fn line(&self) -> &'static str {
         self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
     }
+    /// The checkpoint once: its stage, line and fraction all describe one value.
+    pub(super) fn checkpoint(&self) -> (u32, &'static str, f32) {
+        let value = self.value.load(Ordering::Relaxed);
+        (
+            value,
+            self.lines[(value as usize).min(self.lines.len() - 1)],
+            value as f32 / (self.lines.len() - 1) as f32,
+        )
+    }
 }
 
 /// Harness and dedicated runs keep the fully-synchronous startup so their
@@ -72,11 +82,16 @@ pub(super) fn owns_device_loss_marker(options: &Options) -> bool {
     !options.offscreen && !options.split_guest && !synchronous_startup(options)
 }
 
-/// The local world a client's launch opens at once (`--world`,
-/// `--quickPlaySingleplayer`), whose generator data can load with the game's.
-pub(super) fn launch_world(options: &Options) -> Option<&str> {
+/// The world a launch opens at once, whose generator data can load with the game's: a
+/// client's `--world` or `--quickPlaySingleplayer`, as its folder under `saves`, and a
+/// dedicated server's level, as its full path.
+pub(super) fn launch_world(options: &Options) -> Option<Cow<'_, str>> {
+    if options.execution_role.is_dedicated_server() {
+        return dedicated::setup_world_dir()
+            .and_then(|dir| dir.into_os_string().into_string().ok().map(Cow::Owned));
+    }
     (options.execution_role.is_client() && options.server.is_none() && !options.test_terrain)
-        .then_some(options.world.as_deref())
+        .then_some(options.world.as_deref().map(Cow::Borrowed))
         .flatten()
 }
 
@@ -97,6 +112,12 @@ pub(super) fn named_scope<'scope, T: Send + 'scope>(
     let inherited = mod_api::testing::inherit_mods(move |_: &()| f());
     #[cfg(test)]
     let f = move || inherited(&());
+    // Per-seat state (the LabPBR maps flag) is read on these threads too.
+    let seat = horizon_hooks::seat();
+    let f = move || {
+        horizon_hooks::engine::set_seat(seat);
+        f()
+    };
     horizon_guest_stack::builder()
         // Linux keeps 15 bytes of a thread name: a short prefix keeps them apart
         // ("horizon-load-core" and "horizon-load-collision" would both read
@@ -167,6 +188,26 @@ pub(super) struct GameplayTables {
     pub(super) motion: MotionResources,
 }
 
+/// `occlusion.nbt`, read once: the face visibility and the light tables both
+/// resolve it, and each used to decode it on its own thread.
+type SharedOcclusion = std::sync::OnceLock<
+    std::result::Result<horizon_world::collision::CachedCollisionRegistry<'static>, String>,
+>;
+
+fn shared_occlusion<'a>(
+    root: &std::path::Path,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    shared: &'a SharedOcclusion,
+) -> std::result::Result<&'a horizon_world::collision::CachedCollisionRegistry<'static>, String> {
+    shared
+        .get_or_init(|| {
+            startup::time("core.occlusion", || models::load_occlusion(root, registry))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
 /// the block models and sprites (then the item models, which share their
 /// parsed models), the face visibility, the collisions, the biomes and the
@@ -217,6 +258,8 @@ pub(super) fn load_core(
     let item_data =
         Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
     let registry = assets.registry;
+    let occlusion = SharedOcclusion::default();
+    let occlusion = &occlusion;
     let entity_models_for_render = entity_models.clone();
     let (render, gameplay, visibility, biomes, environment, collision) = std::thread::scope(
         |scope| {
@@ -265,8 +308,9 @@ pub(super) fn load_core(
                 if headless {
                     return Ok(horizon_world::block_render::FaceVisibility::empty());
                 }
+                let occlusion = shared_occlusion(root, registry, occlusion)?;
                 startup::time("core.visibility", || {
-                    models::load_visibility(root, registry)
+                    models::load_visibility_with_occlusion(root, occlusion)
                 })
                 .map_err(|e| e.to_string())
             });
@@ -305,7 +349,7 @@ pub(super) fn load_core(
                 startup::time("core.collision", || collisions::load(root, registry))
                     .map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, progress);
+            let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);
             (
                 render.join(),
                 gameplay,
@@ -344,6 +388,7 @@ pub(super) fn gameplay_tables(
     assets: &Assets,
     parallel: bool,
     progress: &Progress,
+    occlusion: &SharedOcclusion,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
     // The game folder's snapshot when it matches this build and these
@@ -354,8 +399,7 @@ pub(super) fn gameplay_tables(
             // Stamps of the sources before they are read, so the background
             // snapshot store can skip its write if they change under the
             // load (metadata only; the hash stays on the store's thread).
-            let stamps_before =
-                horizon_world::level::data::snapshots::source_stamps(root).ok();
+            let stamps_before = horizon_world::level::data::snapshots::source_stamps(root).ok();
             // Read whole, then parsed from the buffer: `serde_json::from_reader`
             // pulls through a `BufReader` and is measurably slower on a file this
             // size than one read plus `from_slice`, which is how `BlockFacts` next
@@ -376,8 +420,9 @@ pub(super) fn gameplay_tables(
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
         let light = Step::spawn(scope, parallel, "light", || {
+            let occlusion = shared_occlusion(root, assets.registry, occlusion)?;
             startup::time("core.light", || {
-                LightTables::load(root, assets.registry, &facts)
+                LightTables::load_with_occlusion(occlusion, &facts)
             })
             .map_err(|e| e.to_string())
         });
@@ -563,12 +608,17 @@ pub(super) fn take_modified_attribute_rows(
     }
 }
 
-/// The synchronous launch loads both phases; an ordinary launch returns the
-/// core bundle while the rest worker keeps loading. `launch_world`: the world
-/// the launch opens, whose data is preloaded meanwhile.
-#[allow(clippy::too_many_arguments)]
+/// Load a prepared root without a mod selection. Keep this entry point available
+/// to native mods even when the game itself uses the source-aware loader.
+#[cfg_attr(
+    not(any(test, feature = "commands-bench", feature = "mob-tick-bench")),
+    expect(
+        dead_code,
+        reason = "native mods can declare this loader as an internal"
+    )
+)]
 pub(super) fn load_resources(
-    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
     launch_world: Option<&str>,
     vanilla_root: &std::path::Path,
@@ -579,6 +629,79 @@ pub(super) fn load_resources(
     progress: &Progress,
     publish: &mut dyn FnMut(UiResources, &std::path::Path),
 ) -> Result<Loaded> {
+    load_resources_with_source(
+        resolved,
+        None,
+        additional_data,
+        launch_world,
+        vanilla_root,
+        settings,
+        started,
+        menu,
+        role,
+        progress,
+        &mut |ui, root, _| publish(ui, root),
+    )
+}
+
+/// Registries whose ids are saved in world or player data; network-only registries such as
+/// menus are left out.
+const PERSISTENT_REGISTRIES: [&str; 15] = [
+    "minecraft:item",
+    "minecraft:entity_type",
+    "minecraft:block_entity_type",
+    "minecraft:fluid",
+    "minecraft:mob_effect",
+    "minecraft:potion",
+    "minecraft:villager_profession",
+    "minecraft:villager_type",
+    "minecraft:attribute",
+    "minecraft:data_component_type",
+    "minecraft:game_rule",
+    "minecraft:custom_stat",
+    "minecraft:stat_type",
+    "minecraft:point_of_interest_type",
+    "minecraft:memory_module_type",
+];
+
+/// The mod namespaces with entries in the persistent registries named in `builtin` or among
+/// `extra` names, sorted and distinct; `minecraft` is left out.
+fn persistent_registry_namespaces<'a>(
+    builtin: &'a horizon_protocol::registry::Builtin,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let names = PERSISTENT_REGISTRIES
+        .iter()
+        .filter_map(|registry| builtin.get(registry))
+        .flat_map(|ids| ids.names.iter().map(String::as_str))
+        .chain(extra);
+    horizon_client::save::level_mods::mod_namespaces(names)
+}
+
+/// The synchronous launch loads both phases; an ordinary launch returns the
+/// core bundle while the rest worker keeps loading. `launch_world`: the world
+/// the launch opens, whose data is preloaded meanwhile.
+pub(super) fn load_resources_with_source(
+    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    mod_sources: Option<&mods::ModsState>,
+    additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
+    launch_world: Option<&str>,
+    vanilla_root: &std::path::Path,
+    settings: &Settings,
+    started: Instant,
+    menu: bool,
+    role: impl Into<mods::LoadRole>,
+    progress: &Progress,
+    publish: &mut dyn FnMut(
+        UiResources,
+        &std::path::Path,
+        &horizon_assets::resource_source::ResourceSource,
+    ),
+) -> Result<Loaded> {
+    // Another test's first `Game::new` would otherwise install the runtime, and move the
+    // phase to thread storage, while this load holds a phase guard.
+    #[cfg(test)]
+    super::Game::initialize_mod_runtime_for_tests();
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
     let mut root = resolved.prepared().to_path_buf();
@@ -600,7 +723,11 @@ pub(super) fn load_resources(
     let threads = settings.horizon.worker_threads();
     // One pool of workers for every level's streaming, the client's and the
     // server thread's (horizon_threads::jobs), sized before any world opens.
-    horizon_threads::jobs::configure(threads);
+    if settings.horizon.workers > 0 {
+        horizon_threads::jobs::configure(threads);
+    } else {
+        horizon_threads::jobs::configure_automatic(threads);
+    }
     horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
     horizon_client::sprites::set_pbr_budget(settings.horizon.pbr_budget_mib);
     horizon_client::sprites::set_labpbr_maps(shader_packs::picks_material_pack(settings));
@@ -629,13 +756,15 @@ pub(super) fn load_resources(
     // in either starts both again with the game's own resources
     // (Minecraft.rollbackResourcePacks).
     let parallel = threads > 1;
-    let mut offer = |ui: UiResources, root: &std::path::Path| {
+    let mut offer = |ui: UiResources,
+                     root: &std::path::Path,
+                     source: &horizon_assets::resource_source::ResourceSource| {
         if menu {
             log::info!(
                 "Horizon: UI bundle ready after {} ms",
                 started.elapsed().as_millis()
             );
-            publish(ui, root);
+            publish(ui, root, source);
             None
         } else {
             Some(ui)
@@ -660,7 +789,7 @@ pub(super) fn load_resources(
                     )
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root));
+            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root, resolved.source()));
             (ui, core.join())
         });
         let failure = match (ui, core) {
@@ -676,6 +805,8 @@ pub(super) fn load_resources(
             (_, Err(e)) => return Err(e.into()),
             (Err(e), Ok(Ok(_))) => return Err(e),
         };
+        let failure = horizon_client::mod_content::discard_if_named(resolved.prepared(), &failure)
+            .unwrap_or(failure);
         log::warn!(
             "Horizon: resource packs failed to load ({failure}); using the default resources"
         );
@@ -725,6 +856,46 @@ pub(super) fn load_resources(
             .map(|state| state.name.as_str());
         level_mods::set_block_namespaces(Some(level_mods::mod_namespaces(names)));
     }
+    // The namespaces of the mod entries in the persistent registries: item stacks, chunk
+    // entities, block entities, fluids and mob effects hold these ids, and saved data or item
+    // components name potions, villager professions and types, attributes, data component
+    // types, game rules, statistics, points of interest and memory modules by id. The
+    // data-driven world registries (mob variants, biomes, trims, ...) are named by id in saved
+    // data and item components so are recorded from their files below. A world can lose them
+    // when the mod that registered them is gone. Recorded beside `BlockNamespaces` and checked
+    // against a world before it opens (`level_mods`).
+    {
+        use horizon_client::save::level_mods;
+        use horizon_protocol::registry::Builtin;
+        let path = Builtin::find(resolved.prepared()).ok_or("registries.json not found")?;
+        // The content overlay already added the mods' entries to this report; native mods
+        // declare their custom statistics, attributes, game rules, general entity types and
+        // data component types outside it.
+        let builtin = horizon_client::lan::data::with_custom_stats(Builtin::load(&path)?);
+        let declared_attributes = mod_api::__private::attribute_declarations()
+            .iter()
+            .map(|declared| declared.id.as_str());
+        let declared_game_rules = mod_api::__private::game_rules()
+            .iter()
+            .map(|declared| declared.name.as_str());
+        let declared_entities = mod_api::__private::general_entity_type_declarations()
+            .iter()
+            .map(|declared| declared.id.as_str());
+        let custom_components = horizon_protocol::item::custom::entries().map(|(_, name)| name);
+        let mut namespaces = persistent_registry_namespaces(
+            &builtin,
+            declared_attributes
+                .chain(declared_game_rules)
+                .chain(declared_entities)
+                .chain(custom_components),
+        );
+        namespaces.extend(level_mods::registry_entry_namespaces(
+            resolved.data_changes(),
+        ));
+        namespaces.sort();
+        namespaces.dedup();
+        level_mods::set_registry_namespaces(Some(namespaces));
+    }
     if let Some(folder) = launch_world {
         world_loading::preload_launch_world(
             folder,
@@ -766,6 +937,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        item_data.defaults(),
         !headless,
     );
     pack.additional_data = additional_data.into();
@@ -807,6 +979,8 @@ pub(super) fn load_resources(
     // The block entity renderer's face visibility: the meshes' own, whose
     // shapes already hold their faces, not a second load of the same tables.
     let visibility = pack.context.tables.visibility.clone();
+    // Capture the owning load's registrations and switches before handing off to the worker.
+    let conditions = world_rest::initial_conditions(resolved.prepared(), mod_sources)?;
     let rest_loader = if menu {
         let resources = resources.clone();
         let resource_root = resolved.clone();
@@ -820,6 +994,7 @@ pub(super) fn load_resources(
                 let _step = startup::step("rest");
                 let rest = world_rest::load_world_rest(
                     &resource_root,
+                    conditions,
                     &resources,
                     &assets,
                     behaviour_sources.as_ref(),
@@ -830,7 +1005,11 @@ pub(super) fn load_resources(
                     started,
                     true,
                 )
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    let error = error.to_string();
+                    horizon_client::mod_content::discard_if_named(resource_root.prepared(), &error)
+                        .unwrap_or(error)
+                })?;
                 resources
                     .rest
                     .set(rest)
@@ -850,6 +1029,7 @@ pub(super) fn load_resources(
     } else {
         let rest = world_rest::load_world_rest(
             &resolved,
+            conditions,
             &resources,
             &assets,
             behaviour_sources.as_ref(),
@@ -867,11 +1047,12 @@ pub(super) fn load_resources(
         None
     };
     // The world tables load (above) while the handoff's CPU work is done: the
-    // world renderer's textures beside the game's own tables. A failure here
-    // waits for the tail, so no tail worker outlives its pack-loader generation.
+    // world renderer's textures, the item glint's layout and the sound events
+    // beside the game's own tables, so the menu keeps moving (#27765). A failure
+    // here waits for the tail, so no tail worker outlives its pack-loader generation.
     let prepared_at = Instant::now();
-    let (game_cpu, renderer_cpu) = if menu {
-        let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
+    let (game_cpu, renderer_cpu, sounds) = if menu {
+        let (game_cpu, renderer_cpu, sounds) = std::thread::scope(|scope| {
             // A role with no window never uploads these textures (a server
             // prepares none); `build_renderer` prepares its own when handed none.
             let textures = (!headless).then(|| {
@@ -881,10 +1062,38 @@ pub(super) fn load_resources(
                     })
                 })
             });
+            let glint = (!headless).then(|| {
+                Step::spawn(scope, parallel, "glint", || {
+                    startup::time("handoff.item_glint", || {
+                        // `build_renderer` asks again, and reports a failure.
+                        let _ = pack.item_renderer.prepare_glint_atlas(
+                            horizon_client::hud::atlas_limit(),
+                            (
+                                settings.file.int("textureFiltering"),
+                                settings.file.int("maxAnisotropyBit"),
+                            ),
+                        );
+                    })
+                })
+            });
+            let sounds = (!headless).then(|| {
+                Step::spawn(scope, parallel, "sounds", || {
+                    startup::time("handoff.sounds", || {
+                        horizon_client::sound_events::SoundRegistry::load(&pack.source)
+                    })
+                })
+            });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
             });
-            (game_cpu, textures.map(|textures| textures.join()))
+            if let Some(glint) = glint {
+                glint.join();
+            }
+            (
+                game_cpu,
+                textures.map(|textures| textures.join()),
+                sounds.map(|sounds| sounds.join()),
+            )
         });
         let game_cpu = match game_cpu {
             Ok(game_cpu) => game_cpu,
@@ -899,9 +1108,9 @@ pub(super) fn load_resources(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), renderer_cpu)
+        (Some(game_cpu), renderer_cpu, sounds)
     } else {
-        (None, None)
+        (None, None, None)
     };
     // The client reload listeners register once before any prepare runs (no
     // game exists yet) and prepare here beside the rest of the load, against
@@ -927,6 +1136,8 @@ pub(super) fn load_resources(
         game_cpu,
         entity_models,
         renderer_cpu,
+        renderer_upload: None,
+        sounds,
         root,
         pack_error,
         resources,
@@ -980,10 +1191,12 @@ pub(super) fn prepare_caches(
     vanilla_root: PathBuf,
     started: Instant,
 ) -> Result<()> {
-    let selected_root = packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
-        .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
-    let loaded = load_resources(
+    let selected_root =
+        packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
+            .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
+    let loaded = load_resources_with_source(
         selected_root,
+        Some(&options.mods),
         pack_finders::data_packs(&options.mods),
         None,
         &vanilla_root,
@@ -992,7 +1205,7 @@ pub(super) fn prepare_caches(
         false,
         mods::LoadRole::startup(options.execution_role),
         &Progress::new(),
-        &mut |_, _| {},
+        &mut |_, _, _| {},
     )?;
     // Finish the data file first: `sync_data` fingerprints the resources root for the
     // recipe snapshot's key, top-level files included, so a `horizon-data.bin` created

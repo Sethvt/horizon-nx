@@ -7,7 +7,7 @@
 use crate::hud_layout::{Blend, GuiDraw};
 use horizon_assets::animation::{AnimationClip, AnimationMetadata};
 use horizon_assets::resource_source::ResourceSource;
-use horizon_core::geometry::trig;
+use horizon_core::{geometry::trig, identifier::Identifier};
 use horizon_protocol::packets::play::{
     TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
 };
@@ -133,10 +133,11 @@ impl SpriteFrames {
 /// plus the animations of the bar's own sprites (the arrows blink).
 #[derive(Clone, Debug, Default)]
 pub struct WaypointStyles(
-    HashMap<String, WaypointStyle>,
+    HashMap<Identifier, WaypointStyle>,
     HashMap<String, SpriteFrames>,
 );
 impl WaypointStyles {
+    /// `WaypointStyleManager.apply`: index the loaded styles by resource key.
     pub fn load(root: &ResourceSource) -> Self {
         let mut frames = HashMap::new();
         let mc_base = "assets/minecraft/textures/gui/sprites/";
@@ -175,12 +176,16 @@ impl WaypointStyles {
                 else {
                     continue;
                 };
+                let Ok(id) = Identifier::from_parts(&namespace, name) else {
+                    log::warn!("Horizon: invalid waypoint style id {namespace}:{name}");
+                    continue;
+                };
                 if let Some(style) = root
                     .read_to_string(&path)
                     .ok()
                     .and_then(|text| WaypointStyle::parse(&text))
                 {
-                    out.insert(format!("{namespace}:{name}"), style);
+                    out.insert(id, style);
                 } else {
                     log::warn!("Horizon: invalid waypoint style {path}");
                 }
@@ -196,18 +201,16 @@ impl WaypointStyles {
         }
         d
     }
-    /// `get`: the style, or the missing one.
-    pub fn get(&self, id: &str) -> Cow<'_, WaypointStyle> {
-        let id = if id.contains(':') {
-            Cow::Borrowed(id)
-        } else {
-            Cow::Owned(format!("minecraft:{id}"))
-        };
-        self.0
-            .get(&*id)
-            .map_or_else(|| Cow::Owned(WaypointStyle::missing()), Cow::Borrowed)
+    /// `WaypointStyleManager.get`: the style, or the missing one.
+    pub fn get(&self, id: &Identifier) -> &WaypointStyle {
+        static MISSING: std::sync::LazyLock<WaypointStyle> =
+            std::sync::LazyLock::new(WaypointStyle::missing);
+        self.0.get(id).unwrap_or_else(|| &MISSING)
     }
 }
+
+/// The waypoints kept at once; a server can name one with 32,767 characters.
+const MOST_WAYPOINTS: usize = 4096;
 
 /// `ClientWaypointManager`: the tracked waypoints by identifier.
 #[derive(Clone, Debug, Default)]
@@ -221,7 +224,10 @@ impl ClientWaypoints {
         match packet.operation {
             waypoint_operation::TRACK => match at {
                 Some(i) => self.waypoints[i] = packet.clone(),
-                None => self.waypoints.push(packet.clone()),
+                None if self.waypoints.len() < MOST_WAYPOINTS => {
+                    self.waypoints.push(packet.clone())
+                }
+                None => {}
             },
             waypoint_operation::UNTRACK => {
                 if let Some(i) = at {
@@ -543,18 +549,24 @@ pub enum ContextualBar {
 impl ContextualBar {
     /// `Hud.nextContextualInfoState`: `recent_experience` is
     /// `willPrioritizeExperienceInfo` (experience changed in the last 100
-    /// ticks), `jumping` is `willPrioritizeJumpInfo`.
+    /// ticks), `jumping` is `willPrioritizeJumpInfo`. `experience_pinned`
+    /// is a mod's pin (`set_experience_bar_pinned`): it makes the experience
+    /// bar win over the locator bar, but is suppressed while the player
+    /// controls a jumpable vehicle, so the vanilla choice stands then.
     pub fn next(
         waypoints: bool,
         jumpable_vehicle: bool,
         jumping: bool,
         has_experience: bool,
         recent_experience: bool,
+        experience_pinned: bool,
     ) -> Self {
         if waypoints {
             if jumpable_vehicle && jumping {
                 Self::JumpableVehicle
-            } else if has_experience && recent_experience {
+            } else if has_experience
+                && (recent_experience || (experience_pinned && !jumpable_vehicle))
+            {
                 Self::Experience
             } else {
                 Self::Locator
@@ -577,7 +589,7 @@ mod tests {
         TrackedWaypoint {
             operation,
             id: WaypointId::Uuid(id),
-            style: "minecraft:default".into(),
+            style: Identifier::parse("minecraft:default").unwrap(),
             color: None,
             target,
         }
@@ -613,7 +625,9 @@ mod tests {
         ]));
         let styles = WaypointStyles::load(&source);
         assert_eq!(
-            styles.get("example:nested/custom").sprite(0.0),
+            styles
+                .get(&Identifier::parse("example:nested/custom").unwrap())
+                .sprite(0.0),
             "hud/locator_bar_dot/a"
         );
         assert_eq!(styles.1["hud/locator_bar_dot/a"].region(1), [1, 2, 0, 1]);
@@ -660,9 +674,24 @@ mod tests {
         assert!(WaypointStyle::parse(r#"{"sprites":[":empty_ns"]}"#).is_none());
         assert!(WaypointStyle::parse(r#"{"sprites":["ns:"]}"#).is_none());
         assert_eq!(
-            WaypointStyles::default().get("minecraft:none").sprite(5.0),
+            WaypointStyles::default()
+                .get(&Identifier::parse("minecraft:none").unwrap())
+                .sprite(5.0),
             "hud/locator_bar_dot/missingno"
         );
+    }
+
+    #[test]
+    fn a_server_cannot_track_waypoints_without_end() {
+        let mut w = ClientWaypoints::default();
+        for id in 0..=MOST_WAYPOINTS as u128 {
+            w.apply(&tracked(
+                waypoint_operation::TRACK,
+                id,
+                WaypointTarget::Block([0; 3]),
+            ));
+        }
+        assert_eq!(w.waypoints.len(), MOST_WAYPOINTS);
     }
 
     #[test]
@@ -724,7 +753,7 @@ mod tests {
     fn dots_sit_on_the_bar_by_angle() {
         let styles = WaypointStyles(
             [(
-                "minecraft:default".to_owned(),
+                Identifier::parse("minecraft:default").unwrap(),
                 WaypointStyle {
                     near_distance: 128,
                     far_distance: 332,
@@ -796,7 +825,7 @@ mod tests {
     fn a_spectated_camera_measures_from_its_entity() {
         let styles = WaypointStyles(
             [(
-                "minecraft:default".to_owned(),
+                Identifier::parse("minecraft:default").unwrap(),
                 WaypointStyle {
                     near_distance: 128,
                     far_distance: 332,
@@ -887,12 +916,40 @@ mod tests {
     #[test]
     fn contextual_bar_priorities() {
         use ContextualBar as B;
-        assert_eq!(B::next(true, false, false, true, false), B::Locator);
-        assert_eq!(B::next(true, false, false, true, true), B::Experience);
-        assert_eq!(B::next(true, true, true, true, true), B::JumpableVehicle);
-        assert_eq!(B::next(false, false, false, true, true), B::Experience);
-        assert_eq!(B::next(false, false, false, false, false), B::Empty);
+        assert_eq!(B::next(true, false, false, true, false, false), B::Locator);
+        assert_eq!(
+            B::next(true, false, false, true, true, false),
+            B::Experience
+        );
+        assert_eq!(
+            B::next(true, true, true, true, true, false),
+            B::JumpableVehicle
+        );
+        assert_eq!(
+            B::next(false, false, false, true, true, false),
+            B::Experience
+        );
+        assert_eq!(B::next(false, false, false, false, false, false), B::Empty);
         // Creative players see the bar too.
-        assert_eq!(B::next(true, false, false, false, false), B::Locator);
+        assert_eq!(B::next(true, false, false, false, false, false), B::Locator);
+        // A pin holds the experience bar over the locator bar with no recent change.
+        assert_eq!(
+            B::next(true, false, false, true, false, true),
+            B::Experience
+        );
+        // The pin never beats a charging jump bar.
+        assert_eq!(
+            B::next(true, true, true, true, false, true),
+            B::JumpableVehicle
+        );
+        // Suppressed on an idle jumpable mount: the locator bar stands.
+        assert_eq!(B::next(true, true, false, true, false, true), B::Locator);
+        // No experience bar to pin in creative.
+        assert_eq!(B::next(true, false, false, false, false, true), B::Locator);
+        assert_eq!(
+            B::next(false, false, false, true, false, true),
+            B::Experience
+        );
+        assert_eq!(B::next(false, false, false, false, false, true), B::Empty);
     }
 }

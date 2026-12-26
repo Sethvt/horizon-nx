@@ -17,6 +17,7 @@ fn effect_tick_adding_effect_stops_pass_and_counts_current_once() {
         fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
         fn tick_mod_effect(
             &self,
+            _: Option<&crate::mobs::MobWorld<'_>>,
             _: &mut DamageLevel<'_>,
             _: usize,
             m: &mut Mob,
@@ -87,6 +88,7 @@ fn effect_tick_removing_earlier_or_self_stops_pass_without_miscounting() {
         fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
         fn tick_mod_effect(
             &self,
+            _: Option<&crate::mobs::MobWorld<'_>>,
             _: &mut DamageLevel<'_>,
             _: usize,
             m: &mut Mob,
@@ -181,6 +183,7 @@ fn effect_tick_inplace_update_does_not_stop_pass() {
         fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
         fn tick_mod_effect(
             &self,
+            _: Option<&crate::mobs::MobWorld<'_>>,
             _: &mut DamageLevel<'_>,
             _: usize,
             m: &mut Mob,

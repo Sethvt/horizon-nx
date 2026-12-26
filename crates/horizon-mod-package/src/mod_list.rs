@@ -27,6 +27,9 @@ pub struct ModList {
     /// Ids of the native mods the player turned off: they rest
     /// (`on`) until the launcher's next build leaves them out.
     pub disabled: BTreeSet<String>,
+    /// Ids of built-in mods whose manifest sets `default_enabled = false`: off until
+    /// `enabled` holds their id (not serialized to `horizon-mods.txt`).
+    pub default_off: BTreeSet<String>,
     /// The keys the player chose for mods' keys, mod id → key name → key
     /// (`key.<id>.<name>:key.keyboard.x` lines).
     pub keys: BTreeMap<String, BTreeMap<String, String>>,
@@ -164,6 +167,14 @@ pub enum NativeSettingValue {
     },
     /// A colour, `0xRRGGBB`: a click moves to the next of the sixteen dye colours.
     Color(u32),
+    /// One line of text of at most `max_len` UTF-16 units, in a text field.
+    Text { value: String, max_len: usize },
+    /// At most `most` lines of text, each in a field of its own.
+    TextList {
+        values: Vec<String>,
+        max_len: usize,
+        most: usize,
+    },
 }
 
 /// The sixteen dye colours (`DyeColor.getTextureDiffuseColor`, white to black), a colour
@@ -187,7 +198,7 @@ impl NativeSettingValue {
                     .map_or(0, |i| i + 1);
                 *rgb = DYE_COLORS[next % DYE_COLORS.len()];
             }
-            Self::Range { .. } => {}
+            Self::Range { .. } | Self::Text { .. } | Self::TextList { .. } => {}
         }
     }
     /// A range's value as the slider's handle place, 0 to 1; 0 for the other kinds.
@@ -430,6 +441,7 @@ impl ModList {
         Self {
             enabled,
             disabled,
+            default_off: BTreeSet::new(),
             keys,
             wasm_memory_cap_mib,
             installed: Vec::new(),
@@ -490,13 +502,29 @@ impl ModList {
         {
             return;
         }
-        let _ = fs::write(path, self.serialize());
+        let _ = horizon_core::settings_file::write(&path, &self.serialize());
+    }
+    /// Whether a native/built-in code mod is currently off.
+    pub fn is_native_disabled(&self, id: &str) -> bool {
+        self.disabled.contains(id) || (self.default_off.contains(id) && !self.enabled.contains(id))
+    }
+    /// Effective disabled code-mod set, including built-ins with `default_enabled = false`
+    /// that have not been explicitly enabled yet.
+    pub fn effective_disabled(&self, native: &crate::runtime::Runtime) -> BTreeSet<String> {
+        let mut disabled = self.disabled.clone();
+        for package in native.packages() {
+            let m = &package.manifest;
+            if !m.default_enabled && !self.enabled.contains(&m.id) {
+                disabled.insert(m.id.clone());
+            }
+        }
+        disabled
     }
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
             m.dev
                 || if m.native.is_some() {
-                    !self.disabled.contains(&m.id)
+                    !self.is_native_disabled(&m.id)
                 } else {
                     self.enabled.contains(&m.id)
                 }
@@ -518,7 +546,8 @@ impl ModList {
             return;
         };
         if m.native.is_some() {
-            if self.disabled.remove(&m.id) {
+            if self.is_native_disabled(&m.id) {
+                self.disabled.remove(&m.id);
                 self.enabled.insert(m.id.clone());
             } else {
                 self.enabled.remove(&m.id);

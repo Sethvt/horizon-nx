@@ -96,9 +96,11 @@ fn a_soils_answer_comes_before_the_plants_may_place_on() {
             face: Direction::Up,
             hit: horizon_core::geometry::Vec3::new(1.5, 2.0, 1.5),
             inside: false,
-            yaw: 0.0,
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 0.0,
+                sneaking: false,
+            },
             item: "minecraft:dandelion".into(),
             can_use_game_master_blocks: false,
         };
@@ -226,6 +228,13 @@ fn declared_growing_plant_pairs_survive_and_pop_in_both_directions() {
         assert!(b.can_survive(&mut level, &mut ticks, body_pos, body_state));
 
         b.set_block(&mut level, &mut ticks, support_pos, air, flags::UPDATE_ALL);
+        // `GrowingPlantBlock.tick`: the head pops a tick later, and its body a tick after it.
+        for _ in 0..2 {
+            level.time += 1;
+            ticks.begin_handling_tick();
+            b.tick_scheduled(&mut level, &mut ticks);
+            ticks.end_handling_tick();
+        }
         assert_eq!(
             level.block_state(head_pos),
             air,

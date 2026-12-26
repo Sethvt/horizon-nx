@@ -39,6 +39,8 @@ pub struct WorldOptions {
     pub presets: std::collections::BTreeMap<String, horizon_core::nbt::Tag>,
     /// The enabled `minecraft:normal` world-preset tag's selection order.
     pub preset_order: Vec<String>,
+    /// The enabled `minecraft:extended` world-preset tag's Alt-selection order.
+    pub alt_preset_order: Vec<String>,
     /// The open tab: Game, World or More.
     pub tab: usize,
     /// Survival locked to Hard, one life (`SelectedGameMode.HARDCORE`).
@@ -110,6 +112,10 @@ impl Default for WorldOptions {
             restored_preset: None,
             presets: Default::default(),
             preset_order: crate::save::WorldPreset::ALL
+                .iter()
+                .map(|p| p.id().into())
+                .collect(),
+            alt_preset_order: crate::save::WorldPreset::EXTENDED
                 .iter()
                 .map(|p| p.id().into())
                 .collect(),
@@ -260,6 +266,57 @@ impl WorldOptions {
             }
         }
     }
+    /// `ResourceManagerRegistryLoadTask.REGISTRATION_INFO_CACHE` over the selected packs: the
+    /// world creation's registry lifecycle (lifecycleFromRegistries) is not stable. An entry of a
+    /// world registry comes from a pack that is no known vanilla pack (`KnownPack.isVanilla`, so
+    /// it is registered as experimental), or the baked dimensions are not stable
+    /// (`WorldDimensions.bake`).
+    ///
+    /// For registry entries, the built-in vanilla pack and the feature packs are known vanilla
+    /// packs, and so are the packs installed mods supply (vanilla has none; a mod's content is no
+    /// experiment of the player's). The world's own packs (`file/`) are not. An entry counts for
+    /// the pack that wins it, the highest selected one that has it. Dimensions are judged by
+    /// content alone, as `bake` does, whichever pack supplies a stem.
+    pub fn registries_unstable(&self, resources: &std::path::Path) -> bool {
+        let packs = self.available_packs(resources);
+        let known_vanilla: Vec<String> = crate::datapack::feature_packs(resources)
+            .into_iter()
+            .map(|pack| pack.id)
+            .chain(
+                self.additional_data_packs
+                    .iter()
+                    .map(|pack| pack.id.clone()),
+            )
+            .collect();
+        let selected: Vec<&crate::datapack::DataPack> = (self.data_packs.iter())
+            .filter_map(|id| packs.iter().find(|pack| &pack.id == id))
+            .collect();
+        let mut winners = std::collections::BTreeMap::new();
+        for pack in &selected {
+            let vanilla = known_vanilla.contains(&pack.id);
+            for file in pack.list_kinds(&crate::save::level_mods::WORLD_REGISTRY_DIRS) {
+                if file.ends_with(".json") {
+                    winners.insert(file, vanilla);
+                }
+            }
+        }
+        // `WorldDimensions.bake`: the dimensions creation will use (a restored or edited preset, else
+        // the built-in world type), with each data-pack stem replacing the stem of its key.
+        let mut dimensions: std::collections::BTreeMap<String, horizon_core::nbt::Tag> =
+            match self.editor_dimensions() {
+                Some(horizon_core::nbt::Tag::Compound(dimensions)) => dimensions
+                    .into_iter()
+                    .map(|(key, stem)| (key.to_string_lossy(), stem))
+                    .collect(),
+                _ => std::collections::BTreeMap::new(),
+            };
+        dimensions.extend(
+            crate::datapack::dimension_stems(&selected)
+                .into_iter()
+                .map(|(key, json)| (key, crate::save::json_tag(&json))),
+        );
+        winners.values().any(|vanilla| !vanilla) || crate::save::dimensions_unstable(&dimensions)
+    }
     pub(super) fn available_packs(
         &self,
         resources: &std::path::Path,
@@ -385,7 +442,7 @@ fn tabs(w: f32) -> (f32, f32) {
 pub(super) fn tab_at(w: f32, (x, y): (f32, f32)) -> Option<usize> {
     let (x0, width) = tabs(w);
     ((0.0..TAB_BAR).contains(&y) && x >= x0)
-        .then(|| ((x - x0) / width) as usize)
+        .then_some(((x - x0) / width) as usize)
         .filter(|i| *i < TABS.len())
 }
 /// `TabNavigationBar.tabs.size()`: the last tab Ctrl+0 and Ctrl+4..9 land on.
@@ -497,6 +554,7 @@ pub(super) fn buttons(
         y,
         w,
         label,
+        label_key: None,
         enabled,
         id,
         agent_id: None,
@@ -708,7 +766,6 @@ pub(super) fn button_narration(
 
 impl Title {
     /// Everything but the buttons, which `draw` adds after.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_create(
         &self,
         atlas: &HudAtlas,

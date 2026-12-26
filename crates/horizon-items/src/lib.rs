@@ -21,9 +21,12 @@ pub mod firework;
 pub mod flowers;
 pub mod item_abilities;
 pub mod item_data;
+pub mod item_json;
 pub mod item_nbt;
 pub mod items;
 pub mod kinetic_weapon;
+#[cfg(test)]
+mod loot_functions_tests;
 #[cfg(test)]
 mod loot_predicate_tests;
 mod loot_tags;

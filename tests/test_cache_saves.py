@@ -12,19 +12,22 @@ setting stops.
 """
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .environment import workflow_bash
+else:
+    from environment import workflow_bash
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml  # noqa: E402
 WORKFLOWS = ROOT / ".github/workflows"
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 # Checkout refs that are the run's own commit.
 OWN_COMMIT = {None, "${{ github.sha }}"}
 # `git -C dir fetch`, `git -c k=v checkout`: options that take a separate value are skipped with it.
@@ -95,11 +98,20 @@ class CacheSaveTests(unittest.TestCase):
         "parity-hosted.yml run",
         # Builds any `base`: saves only when that base is main's own commit of the run.
         "pack-bench.yml bench",
+        # Builds only the run's own commit: its fetch brings the base to compare with, never checked out. It runs in
+        # forks only (test_the_self_check_never_runs_here), so no entry reaches this repository's cache.
+        "self-check.yml part",
     }
 
     def test_every_job_that_builds_other_code_and_can_save_is_classified(self):
         found = {where for where, _, _ in saving_jobs_with_other_code()}
         self.assertEqual(found, self.CLASSIFIED)
+
+    def test_the_self_check_never_runs_here(self):
+        jobs = yaml.safe_load((WORKFLOWS / "self-check.yml").read_text())["jobs"]
+        self.assertEqual(jobs["plan"]["if"], "github.repository != 'horizon-rust/horizon'")
+        self.assertEqual(jobs["part"]["needs"], "plan")
+        self.assertNotIn("if", jobs["part"])
 
     def test_the_game_build_saves_only_for_a_trusted_caller_and_no_caller_trusts_another_commit(self):
         job = yaml.safe_load((WORKFLOWS / "game-build.yml").read_text())["jobs"]["build"]

@@ -78,7 +78,9 @@ fn event_sound(
     let (id, pos, data) = (parts.next()?, parts.next()?, parts.next()?);
     let sound = match id {
         "1501" => "minecraft:block.lava.extinguish".to_owned(),
-        "1500" if data.parse::<i32>().ok()? > 0 => "minecraft:block.composter.fill_success".to_owned(),
+        "1500" if data.parse::<i32>().ok()? > 0 => {
+            "minecraft:block.composter.fill_success".to_owned()
+        }
         "1500" => "minecraft:block.composter.fill".to_owned(),
         "1505" => "minecraft:item.bone_meal.use".to_owned(),
         "1009" => match data.parse::<i32>().ok()? {
@@ -208,6 +210,10 @@ impl Game<'_> {
         // The oracle level has world seed 0 and fresh random sequences.
         self.level.seed = 0;
         self.rand_sequences = Default::default();
+        // The oracle level is built fresh for every case: no earlier case's
+        // teams or entity UUIDs leak into this one's team lookups.
+        self.score.board = Default::default();
+        self.persist.uuids.retain(|_, _| false);
     }
 
     fn dispense_case(&mut self, case: &Value) -> Result<Vec<String>> {
@@ -326,6 +332,24 @@ impl Game<'_> {
                 m.extra.leash = Some(holder);
             }
         }
+        // A teamed target: registered under its UUID name on the case's team
+        // (`Entity.getScoreboardName`/`getTeam`), as the oracle registers it.
+        for (e, t) in case["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(&targets)
+        {
+            let (Some(team), Target::Mob(id)) = (e["team"].as_str(), t) else {
+                continue;
+            };
+            let uuid = [0, 0, 0, *id as i32];
+            self.persist.uuids.insert(*id, uuid);
+            self.score.board.add_team(team);
+            self.score
+                .board
+                .add_to_team(&horizon_client::save::uuid_text(uuid), team);
+        }
         // Creating the targets must not move the stream the dispenser draws from.
         self.world.random.set_seed(seed);
         self.world.block_log = Some(Vec::new());
@@ -349,6 +373,12 @@ impl Game<'_> {
             used = self.fixture_shield_hit(op)?;
         } else if let Some(op) = case.get("special_attack") {
             used = self.fixture_special_attack(op)?;
+        } else if let Some(op) = case.get("spear_stab") {
+            used = self.fixture_spear_stab(op)?;
+        } else if case.get("reach").is_some() {
+            // The guest reach probe runs on the lan side (guest.rs's
+            // fixture test); the game has nothing to do for these cases.
+            used = Vec::new();
         } else if let Some(op) = case.get("wind_burst") {
             let center = [
                 op["center"][0].as_f64().ok_or("wind center x")?,
@@ -948,6 +978,11 @@ impl Game<'_> {
         }
         let feet = [player.position.x, player.position.y, player.position.z];
         self.player = Some(player);
+        if let Some(team) = op["team"].as_str() {
+            let name = self.acting_player_name().to_owned();
+            self.score.board.add_team(team);
+            self.score.board.add_to_team(&name, team);
+        }
         self.inventory[self.selected] = stack.clone();
         let used_before = stack
             .as_ref()
@@ -978,7 +1013,11 @@ impl Game<'_> {
                     }
                 }
                 if hurt {
-                    self.weapon_hit(index);
+                    self.weapon_hit(
+                        index,
+                        None,
+                        super::creatures::damage_type(source.kind, true),
+                    );
                 }
                 (bonus, hurt)
             }
@@ -1135,6 +1174,7 @@ impl Game<'_> {
                         ticks: 0,
                         playing: false,
                         loaded_clock: false,
+                        playlist_slot: None,
                     }),
                 );
             }
@@ -1162,7 +1202,7 @@ impl Game<'_> {
             return;
         };
         let chunk = Arc::make_mut(chunk);
-        let saved = Arc::make_mut(chunk.saved.get_or_insert_with(Default::default));
+        let saved = Arc::make_mut(chunk.saved.get_or_insert_default());
         let at = |t: &Tag| {
             t.get("x") == Some(&Tag::Int(p.0))
                 && t.get("y") == Some(&Tag::Int(p.1))
@@ -1608,6 +1648,7 @@ impl Game<'_> {
                 } => "minecraft:spectral_arrow",
                 ProjectileKind::Arrow { .. } => "minecraft:arrow",
                 ProjectileKind::Snowball => "minecraft:snowball",
+                ProjectileKind::IceBall => "minecraft:ice_ball",
                 ProjectileKind::Egg => "minecraft:egg",
                 ProjectileKind::SmallFireball => "minecraft:small_fireball",
                 ProjectileKind::WindCharge => "minecraft:wind_charge",

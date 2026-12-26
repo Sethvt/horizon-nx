@@ -1,5 +1,5 @@
 use super::*;
-impl<R: RandomSource> Context<'_, R> {
+impl<R: RandomSource> Context<'_, '_, R> {
     /// The context a mod's own loot kinds see: drawn lazily, only when
     /// the table has a mod's kind, so the random stays untouched without.
     pub(super) fn native_ctx(&mut self) -> LootContext<'_> {
@@ -48,7 +48,7 @@ impl LootData {
         let mut c = Context {
             query: query::current_query(),
             data: self,
-            random: random.clone(),
+            random,
             biome,
             visited: Vec::new(),
             luck,
@@ -57,11 +57,11 @@ impl LootData {
             enchanted_level: None,
             origin: None,
             enchant_level: 0,
+            thrown: false,
         };
         let mut items = Vec::new();
         c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
-        c.query.finish(Some(table));
-        *random = c.random;
+        c.finish_root(Some(table), &mut items);
         items
     }
 
@@ -74,7 +74,7 @@ impl LootData {
         let mut c = Context {
             query: query::current_query(),
             data: self,
-            random: random.clone(),
+            random,
             biome: None,
             visited: Vec::new(),
             luck: 0.0,
@@ -83,13 +83,13 @@ impl LootData {
             enchanted_level: None,
             origin: None,
             enchant_level: 0,
+            thrown: false,
         };
         let mut items = Vec::new();
         c.table_raw("<root>", table, &mut |c, stack| {
             c.data.split(stack, &mut items)
         });
-        c.query.finish(None);
-        *random = c.random;
+        c.finish_root(None, &mut items);
         items
     }
 }

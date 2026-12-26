@@ -7,12 +7,14 @@
 //! the player's `CommandResultCallback`; `tick` advances the game; `settle`
 //! waits until the terrain and entities around the player are loaded;
 //! `use_item` dispatches the main-hand server packet; `map_state` reads saved map metadata;
-//! `use_block` uses the main hand at a block top;
+//! `use_block` uses the main hand at a block, on its top unless told;
 //! `break` destroys a block as the server player; `portal` sends the player
 //! through the nether portal it stands in; `random_tick` runs the sampled
 //! single-position block and fluid random-tick kernel (optionally with its own
 //! seed); `falling` counts physical falling blocks by dimension, block and
-//! gravity.
+//! gravity; `entity_interact` clicks any entity and `menu_click` a slot of
+//! the open menu, through the player's packets; `block_states` records the
+//! states in a box.
 use super::Game;
 use horizon_client::{Result, text::Text};
 use serde_json::{Value, json};
@@ -92,19 +94,42 @@ impl Game<'_> {
         let Some(guest) = guest else {
             return Err("command harness: owner is not connected".into());
         };
-        let (conn, dim, back) = (guest.conn, super::Dim::from_name(guest.dimension), self.dim);
-        self.enter_level(dim)?;
-        let swap = self
-            .enter_guest_in_dimension(conn, back)
-            .ok_or("command harness: owner is already acting")?;
-        let result = self.in_entered_turn(swap, f);
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.sync_all_effects();
+        let conn = guest.conn;
+        self.in_guest_level(guest.dimension, |game, back| {
+            let swap = game.enter_guest_in_dimension(conn, back)?;
+            let result = game.in_entered_turn(swap, f);
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.sync_all_effects();
+            }
+            game.run_level_teleports();
+            Some(result)
+        })
+        .ok_or("command harness: cannot enter the owner's turn")?
+    }
+
+    /// The oracle's player has no connection, so a `/tp` never leaves it
+    /// waiting on a client. Let this guest's client accept the teleport
+    /// (handleAcceptTeleportPacket) on connection-only passes before it
+    /// clicks, since a click is refused while one is pending.
+    fn harness_accept_teleport(&mut self, deadline: Instant) -> Result<()> {
+        let owner = self
+            .serving
+            .as_ref()
+            .ok_or("command harness: no server")?
+            .owner;
+        while self.lan.as_ref().is_some_and(|h| {
+            h.hub
+                .guests
+                .iter()
+                .any(|g| g.uuid == owner && g.awaiting_teleport.is_some())
+        }) {
+            self.tick_server(true)?;
+            if Instant::now() > deadline {
+                return Err("command harness: owner never accepted its teleport".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
-        self.run_level_teleports();
-        let restored = self.enter_level(back);
-        restored?;
-        result
+        Ok(())
     }
 
     /// The connected owner's authoritative block/crafting menu, without
@@ -132,7 +157,9 @@ impl Game<'_> {
             if let Some(station) = host.menus.get(&guest.conn).and_then(|p| p.station.as_ref()) {
                 return Ok((guest.conn, station.menu.slot_count() - 36, station.window));
             }
-            Ok((guest.conn, 0, 0))
+            // A merchant's, a lectern's or a mount's window; else its own inventory.
+            let window = g.guest_open_windows(guest.conn).last().copied();
+            Ok((guest.conn, 0, window.unwrap_or(0)))
         })
     }
 
@@ -271,6 +298,7 @@ impl Game<'_> {
                     let command = op["cmd"].as_str().unwrap_or("");
                     self.chat_capture = Some(Vec::new());
                     self.cmds.results = Some(Vec::new());
+                    self.cmds.record_own_chat = true;
                     let earlier = self.adv.announced.len();
                     self.cmds.broadcast_announced = earlier;
                     self.harness_owner(|g| {
@@ -298,16 +326,20 @@ impl Game<'_> {
                         self.adv.announced.drain(earlier.min(len)..end).collect()
                     };
                     if let Some(host) = self.lan.as_mut() {
-                        for text in &earned {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
+                        for (player, text) in &earned {
+                            let content =
+                                horizon_client::lan::data::component_nbt(&text.component());
+                            if let Some(uuid) = *player {
+                                host.hub.system_message_about(uuid, content, |_| true);
+                            } else {
+                                host.hub.system_message(content);
+                            }
                         }
                     }
-                    let mut messages = earned;
+                    let mut messages: Vec<_> = earned.into_iter().map(|(_, text)| text).collect();
                     messages.extend(self.chat_capture.take().unwrap_or_default());
                     let results = self.cmds.results.take().unwrap_or_default();
+                    self.cmds.record_own_chat = false;
                     if op["record"].as_bool() != Some(false) || op["trace"].as_bool() == Some(true)
                     {
                         let record = json!({
@@ -358,6 +390,31 @@ impl Game<'_> {
                     let state = self.harness_owner(|g| g.raid_fixture_state(&op))?;
                     let row = json!({"cmd":format!("#raid_state {} {}",op["label"].as_str().unwrap_or(""),op["id"]),
                         "messages":[],"results":[],"state":state});
+                    out.push_str(&row.to_string());
+                    out.push('\n');
+                }
+                "mob_repellent" => {
+                    // NEAREST_REPELLENT is not serialized by Brain.Packed.
+                    let uuid = u128::from_str_radix(
+                        &op["uuid"]
+                            .as_str()
+                            .ok_or("repellent state: missing UUID")?
+                            .replace('-', ""),
+                        16,
+                    )?;
+                    let present = self.harness_owner(|g| {
+                        let Some(super::commands::Target::Mob(id)) = g.target_by_uuid(uuid) else {
+                            return Err("repellent state: UUID is not a loaded mob".into());
+                        };
+                        let m = g
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id && m.alive() && !m.removed)
+                            .ok_or("repellent state: missing live actor")?;
+                        Ok(m.extra.repellent.is_some())
+                    })?;
+                    let row = json!({"cmd":format!("#mob_repellent {uuid:032x}"),
+                        "messages":[],"results":[],"state":{"repellent":present}});
                     out.push_str(&row.to_string());
                     out.push('\n');
                 }
@@ -439,7 +496,7 @@ impl Game<'_> {
                     let [x, z] =
                         std::array::from_fn(|i| op["chunk"][i].as_i64().unwrap_or(0) as i32);
                     let state = self.harness_owner(|g| {
-                        let resident = g.world.chunks.contains_key(&(x, z));
+                        let resident = g.streaming.probe_full_column(&g.world, (x, z));
                         Ok([
                             resident,
                             g.streaming.is_lit(x, z),
@@ -473,9 +530,11 @@ impl Game<'_> {
                     self.harness_owner(|g| {
                         loop {
                             g.update_world();
+                            // Vanilla ticks while waiting; publish the ticket levels here too.
+                            g.update_chunk_tickets();
                             g.spawn_loaded_entities();
                             if targets.iter().all(|&(x, z)| {
-                                g.world.chunks.contains_key(&(x, z))
+                                g.streaming.probe_full_column(&g.world, (x, z))
                                     && g.streaming.is_lit(x, z)
                                     && !g
                                         .world
@@ -1139,6 +1198,81 @@ impl Game<'_> {
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }
+                "menu_click" => {
+                    // The owner's real click in whatever menu is open, its own
+                    // inventory (window 0) included.
+                    self.harness_accept_teleport(deadline)?;
+                    let number =
+                        |key: &str| op[key].as_i64().ok_or(format!("menu click: no {key}"));
+                    let click = horizon_protocol::packets::play::ContainerClick {
+                        container: self.harness_owner_menu()?.2,
+                        state: 0,
+                        slot: number("slot")? as i16,
+                        button: number("button")? as i8,
+                        input: number("input")? as i32,
+                        changed: Vec::new(),
+                        carried: None,
+                    };
+                    let conn = self.harness_owner_menu()?.0;
+                    self.in_owner_level(|g| -> Result<()> {
+                        g.lan_guest_packet(
+                            conn,
+                            horizon_protocol::packets::play::Serverbound::ContainerClick(click),
+                        );
+                        Ok(())
+                    })?;
+                }
+                "entity_interact" => {
+                    // The owner's real Interact packet on any live entity, by UUID.
+                    self.harness_accept_teleport(deadline)?;
+                    let uuid = op["uuid"].as_str().ok_or("entity click: missing UUID")?;
+                    let uuid = u128::from_str_radix(&uuid.replace('-', ""), 16)?;
+                    let location = std::array::from_fn(|i| op["at"][i].as_f64().unwrap_or(0.0));
+                    let conn = self.harness_owner_menu()?.0;
+                    self.in_owner_level(|g| -> Result<()> {
+                        // One that is gone takes no click, as in the oracle.
+                        let target = g.target_by_uuid(uuid);
+                        if let Some(id) = target.and_then(super::native_entities::target_id) {
+                            g.lan_guest_packet(
+                                conn,
+                                horizon_protocol::packets::play::Serverbound::Interact(
+                                    horizon_protocol::packets::play::Interact {
+                                        id: id as i32,
+                                        hand: 0,
+                                        location,
+                                        secondary: false,
+                                    },
+                                ),
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                "block_states" => {
+                    let corner = |key: &str| -> [i32; 3] {
+                        std::array::from_fn(|i| op[key][i].as_i64().unwrap_or(0) as i32)
+                    };
+                    let ([x0, y0, z0], [x1, y1, z1]) = (corner("from"), corner("to"));
+                    let state = self.in_owner_level(|g| -> Result<Value> {
+                        let mut blocks = serde_json::Map::new();
+                        for y in y0..=y1 {
+                            for z in z0..=z1 {
+                                for x in x0..=x1 {
+                                    let state = g.block_state_string(g.world.block(x, y, z));
+                                    let state = state.ok_or("block states: unknown state")?;
+                                    if state != "minecraft:air" {
+                                        let at = format!("{} {} {}", x - x0, y - y0, z - z0);
+                                        blocks.insert(at, json!(state));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Value::Object(blocks))
+                    })?;
+                    let record = json!({"cmd": "#block_states", "messages": [], "results": [], "state": state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
                 "close_menu" => {
                     let (conn, _, window) = self.harness_owner_menu()?;
                     self.in_owner_level(|g| -> Result<()> {
@@ -1158,11 +1292,15 @@ impl Game<'_> {
                     let pos = std::array::from_fn(|i| op["pos"][i].as_i64().unwrap_or(0) as i32);
                     let sequence = op["sequence"].as_i64().unwrap_or(0) as i32;
                     let face = op["face"].as_i64().unwrap_or(1) as i32;
+                    let cursor = std::array::from_fn(|i| {
+                        op["cursor"][i].as_f64().unwrap_or([0.5, 1.0, 0.5][i]) as f32
+                    });
                     let owner = self
                         .serving
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
+                    self.harness_accept_teleport(deadline)?;
                     self.in_owner_level(|g| -> Result<()> {
                         let conn = g
                             .lan
@@ -1182,7 +1320,7 @@ impl Game<'_> {
                                     hand: 0,
                                     pos,
                                     face,
-                                    cursor: [0.5, 1.0, 0.5],
+                                    cursor,
                                     inside: false,
                                     world_border: false,
                                     sequence,
@@ -1235,6 +1373,12 @@ impl Game<'_> {
                             &mut g.world.random,
                             level_seed,
                         );
+                        // What the player throws draws from the player's own random.
+                        if let (Some(seed), Some(player)) =
+                            (op["player_seed"].as_i64(), g.player.as_mut())
+                        {
+                            horizon_core::random::RandomSource::set_seed(&mut player.random, seed);
+                        }
                         Ok(())
                     })?;
                 }
@@ -1371,97 +1515,5 @@ fn parse_random_tick_op(op: &Value) -> Result<RandomTickOp> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_core::position::BlockPos;
-    use horizon_core::random::{LegacyRandom, LevelRandom, RandomSource};
-
-    #[test]
-    fn parse_random_tick_op_validates_pos_n_and_seed() {
-        let parsed = parse_random_tick_op(&json!({
-            "op": "random_tick",
-            "pos": [12, 64, -8],
-            "n": 7,
-            "seed": 123456789_i64,
-            "record": true,
-        }))
-        .unwrap();
-        assert_eq!(
-            parsed,
-            RandomTickOp {
-                pos: BlockPos::new(12, 64, -8),
-                n: 7,
-                seed: Some(123456789),
-                record: true,
-            }
-        );
-
-        let defaults = parse_random_tick_op(&json!({
-            "op": "random_tick",
-            "pos": [-30_000_000, -2032, 30_000_000],
-        }))
-        .unwrap();
-        assert_eq!(
-            defaults,
-            RandomTickOp {
-                pos: BlockPos::new(-30_000_000, -2032, 30_000_000),
-                n: 1,
-                seed: None,
-                record: false,
-            }
-        );
-
-        for invalid in [
-            json!({"op": "random_tick"}),
-            json!({"op": "random_tick", "pos": [1, 2]}),
-            json!({"op": "random_tick", "pos": [1.5, 2, 3]}),
-            json!({"op": "random_tick", "pos": [30_000_001, 0, 0]}),
-            json!({"op": "random_tick", "pos": [0, 2032, 0]}),
-            json!({"op": "random_tick", "pos": [0, -2033, 0]}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": -1}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": 4097}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "n": "1"}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "seed": 1.5}),
-            json!({"op": "random_tick", "pos": [0, 0, 0], "seed": null}),
-        ] {
-            assert!(
-                parse_random_tick_op(&invalid).is_err(),
-                "expected error for {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn seeded_random_tick_op_ticks_position_and_restores_level_random() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            let level_seed = 987654321_i64;
-            game.world.random = LevelRandom::for_level(LegacyRandom::new(level_seed));
-            let expected_next = LevelRandom::for_level(LegacyRandom::new(level_seed)).next_long();
-
-            let pos = BlockPos::new(5, 64, 5);
-            assert!(game.run_command("setblock 5 64 5 minecraft:farmland[moisture=7]"));
-            let before = game.world.block(pos.x, pos.y, pos.z);
-
-            let op = parse_random_tick_op(&json!({
-                "op": "random_tick",
-                "pos": [pos.x, pos.y, pos.z],
-                "n": 1,
-                "seed": 42,
-            }))
-            .unwrap();
-            game.run_random_tick_op(op).unwrap();
-
-            assert_eq!(
-                game.world.random.next_long(),
-                expected_next,
-                "seeded random_tick must not disturb the level random source"
-            );
-            assert_ne!(
-                game.world.block(pos.x, pos.y, pos.z),
-                before,
-                "seeded random_tick should advance farmland moisture at the chosen position"
-            );
-        });
-    }
-}
+#[path = "command_harness/tests.rs"]
+mod tests;
