@@ -5,6 +5,7 @@
 //! Only while the scene shows (the glass look, dark, with its scene): every other look keeps the
 //! original frame.
 use super::*;
+use horizon_launcher::bundled_game;
 use horizon_launcher::instances::{Instance, Kind as InstanceKind};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -431,10 +432,111 @@ impl Launcher {
                 .items_center()
                 .gap(px(20.))
                 .font_family(horizon_theme::glass::FONT)
-                .child(div().relative().child(picker).children(list))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(self.love_version_switch(cx))
+                        .child(div().relative().child(picker).children(list)),
+                )
                 .child(div().w(px(260.)).child(play))
                 .into_any_element(),
         )
+    }
+
+    /// The game version the switch shows: the selected instance's when it is one of the two,
+    /// else the remembered choice.
+    pub(crate) fn love_game_version(&self) -> &'static str {
+        self.selected_instance()
+            .and_then(bundled_game::version_of)
+            .unwrap_or_else(bundled_game::wanted)
+    }
+
+    /// Plays `version` from now on (remembered): selects its instance, or imports the bundled
+    /// builds first when the 26.3 instance isn't made yet.
+    pub(crate) fn select_game_version(&mut self, version: &'static str) {
+        bundled_game::set_wanted(version);
+        let found = self
+            .instances
+            .list
+            .iter()
+            .find(|i| bundled_game::plays_in(version, i))
+            .cloned();
+        match found {
+            Some(instance) => self.select_instance(&instance),
+            None => self.import_bundled_game(),
+        }
+    }
+
+    /// After the bundled builds are imported: the remembered game version's instance plays, unless
+    /// the player picked another instance of their own.
+    pub(crate) fn follow_game_version(&mut self) {
+        let wanted = bundled_game::wanted();
+        let mine = self
+            .selected_instance()
+            .is_some_and(|i| bundled_game::version_of(i).is_none());
+        if mine || self.selected_instance().and_then(bundled_game::version_of) == Some(wanted) {
+            return;
+        }
+        if let Some(instance) = self
+            .instances
+            .list
+            .iter()
+            .find(|i| bundled_game::plays_in(wanted, i))
+            .cloned()
+        {
+            self.select_instance(&instance);
+        }
+    }
+
+    /// "Game version  26.3 | 26.4.1" over the picker, in the love look: which Minecraft Play
+    /// starts. 26.4.1 unless the player chose 26.3, and remembered.
+    fn love_version_switch(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.love_game_version();
+        let mut row = div()
+            .id("love-version-switch")
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(14.))
+            .pr(px(4.))
+            .py(px(4.))
+            .rounded(px(12.))
+            .bg(gpui::rgba(0x1c1030d9))
+            .border_1()
+            .border_color(gpui::rgba(0xffffff2e))
+            .child(
+                label(14., FontWeight::NORMAL, LAVENDER)
+                    .mr(px(8.))
+                    .child(tr("Game version")),
+            );
+        for version in bundled_game::VERSIONS {
+            let chosen = version == on;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("love-version-{version}")))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .when(chosen, |d| {
+                        d.bg(gpui::rgb(PILL)).border_1().border_color(gpui::rgb(PILL_EDGE))
+                    })
+                    .when(!chosen, |d| d.hover(|s| s.bg(gpui::rgba(0xffffff17))))
+                    .child(label(
+                        15.,
+                        FontWeight::BOLD,
+                        if chosen { 0xffffff } else { 0xd8ccf5 },
+                    ).child(version))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        PICKER_OPEN.store(false, AtomicOrdering::Relaxed);
+                        this.select_game_version(version);
+                        cx.notify();
+                    })),
+            );
+        }
+        div().flex().child(row).into_any_element()
     }
 
     /// The picker's list, above it: every instance to play, then editing the chosen one.

@@ -30,6 +30,23 @@ export HORIZON_GAME_BUILD_ID=${HORIZON_GAME_BUILD_ID:-always-and-forever-android
 cargo ndk -t arm64-v8a --platform 28 build -Zbuild-std=std,panic_unwind --profile "$PROFILE" -p horizon-android
 cp "target/aarch64-linux-android/$PROFILE/libhorizon_android.so" "$OUT/lib/arm64-v8a/"
 "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug "$OUT/lib/arm64-v8a/libhorizon_android.so"
+
+# Minecraft 26.3: the Always and Forever build from before 26.4.1 (commit d667149, checked out in
+# GAME_263_DIR by the workflow), as its own library for GameActivity263. Its crate is renamed so
+# the two libraries never share a name.
+GAME_263_DIR=${GAME_263_DIR:-}
+if [ -n "$GAME_263_DIR" ] && [ -d "$GAME_263_DIR/crates/horizon-android" ]; then
+  echo "== the 26.3 game library ($GAME_263_DIR)"
+  T263=${GAME_263_TARGET:-$ROOT/target-263}
+  sed -i 's/^crate-type = \["cdylib"\]/name = "horizon_android_263"\ncrate-type = ["cdylib"]/' \
+    "$GAME_263_DIR/crates/horizon-android/Cargo.toml"
+  grep -q 'horizon_android_263' "$GAME_263_DIR/crates/horizon-android/Cargo.toml"
+  (cd "$GAME_263_DIR" && HORIZON_GAME_BUILD_ID=always-and-forever-android-26.3 CARGO_TARGET_DIR="$T263" \
+    cargo ndk -t arm64-v8a --platform 28 build -Zbuild-std=std,panic_unwind --profile "$PROFILE" -p horizon-android)
+  cp "$T263/aarch64-linux-android/$PROFILE/libhorizon_android_263.so" "$OUT/lib/arm64-v8a/"
+  "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug "$OUT/lib/arm64-v8a/libhorizon_android_263.so"
+fi
+ls -l "$OUT/lib/arm64-v8a/"
 SHARED="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 [ -f "$SHARED" ] && cp "$SHARED" "$OUT/lib/arm64-v8a/"
 

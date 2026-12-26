@@ -260,17 +260,17 @@ impl Launcher {
     /// (`bundled_game`), on a thread; `Msg::Imported` ends it. Nothing when there is none, no
     /// release or Nightly to take its game files from yet, or an import is already running.
     pub(crate) fn import_bundled_game(&mut self) {
-        if self.importing_build
-            || horizon_launcher::bundled_game::path().is_none()
-            || !build_import::has_base(&self.installed)
-        {
+        // Each game version's build (26.4.1, 26.3) goes on a base of its own Minecraft version
+        // (`bundled_game::import`), which says when one is missing.
+        if self.importing_build || !horizon_launcher::bundled_game::any() {
             return;
         }
         self.importing_build = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = horizon_launcher::bundled_game::import()
-                .unwrap_or_else(|| Err(tr("No game files to import the Ely.by build on yet.").into()));
+            // Nothing to import yet (the 26.4.1 base is still being installed): no error, the
+            // install's end imports again. An empty tag only reloads the instances.
+            let result = horizon_launcher::bundled_game::import().unwrap_or_else(|| Ok(String::new()));
             let _ = tx.send(Msg::Imported(result));
         });
     }

@@ -1418,7 +1418,10 @@ impl Title {
         } else {
             0.0
         };
-        let rust = if mode.oxidation() {
+        // Always and Forever: the banner's rust weathering misplaces letters on the longer
+        // "ALWAYS AND FOREVER" wordmark, so it stays off (the tilt still follows the cursor).
+        const OXIDATION: bool = false;
+        let rust = if OXIDATION && mode.oxidation() {
             crate::title_edition::oxidation(state.main_secs)
         } else {
             0.0

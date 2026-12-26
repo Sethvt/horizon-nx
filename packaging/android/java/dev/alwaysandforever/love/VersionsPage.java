@@ -13,7 +13,7 @@ import java.util.Arrays;
 import java.util.Date;
 
 /**
- * Versions: the one instance the phone plays ("Horizon Ely"), the Minecraft version of the game
+ * Versions: the game version the phone plays (26.3 or 26.4.1, each its own game library), the game
  * files imported from the PC, importing or replacing them (export-game-files.ps1 makes the zip),
  * and the worlds in the game folder, each of which can be opened straight from here.
  */
@@ -31,6 +31,8 @@ final class VersionsPage {
         LinearLayout list = ui.column();
         scroll.addView(list);
 
+        list.addView(a.versionSwitch(false), ui.margins(ui.wrap(), 0, 0, 0, ui.dp(12)));
+        final String selected = a.selectedVersion();
         File resources = a.resourcesDir();
         String version = a.gameVersion();
         LinearLayout card = ui.card();
@@ -38,7 +40,7 @@ final class VersionsPage {
         card.setPadding(ui.dp(18), ui.dp(14), ui.dp(18), ui.dp(14));
         LinearLayout top = ui.row();
         LinearLayout names = ui.column();
-        names.addView(ui.bold("Horizon Ely", 20, Color.WHITE));
+        names.addView(ui.bold("Always and Forever \u00B7 " + selected, 20, Color.WHITE));
         names.addView(ui.text(resources == null ? "Game files not imported yet"
                 : "Minecraft " + (version == null ? "(version unknown)" : version), 14, Ui.SUB_TEXT));
         top.addView(names, ui.weight());
@@ -46,15 +48,17 @@ final class VersionsPage {
         top.addView(state);
         card.addView(top, ui.fill());
 
-        long at = a.prefs.getLong("importedAt", 0);
+        long at = a.prefs.getLong(a.slotKey("importedAt", selected), 0);
         if (resources != null && at > 0) {
-            int files = a.prefs.getInt("importedFiles", 0);
+            int files = a.prefs.getInt(a.slotKey("importedFiles", selected), 0);
             card.addView(ui.text("Imported " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(new Date(at))
                     + (files > 0 ? "  \u00B7  " + files + " files" : ""), 13, Ui.LAVENDER), ui.margins(ui.fill(), 0, 6, 0, 0));
         }
-        card.addView(ui.text("The game files come from your PC: open the PC launcher and press Play once, then run "
-                + "packaging\\android\\export-game-files.ps1. Copy \"Always and Forever game files.zip\" to the phone "
-                + "and import it here.", 13, 0xCCFFFFFF), ui.margins(ui.fill(), 0, 10, 0, 0));
+        card.addView(ui.text("The game files come from your PC: in the PC launcher pick Game version " + selected
+                + " and press Play once, then run packaging\\android\\export-game-files.ps1 -Version " + selected
+                + ". Copy \"Always and Forever game files " + selected + ".zip\" to the phone and import it here. "
+                + "Each game version keeps its own game files, worlds and settings.", 13, 0xCCFFFFFF),
+                ui.margins(ui.fill(), 0, 10, 0, 0));
 
         LinearLayout buttons = ui.row();
         Button importButton = ui.button(resources == null ? "Import game files" : "Replace game files", Ui.Kind.PRIMARY);

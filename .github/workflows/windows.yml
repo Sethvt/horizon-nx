@@ -1,7 +1,8 @@
 name: windows
 # Builds Always and Forever's Windows installer on every push, and on demand from the Actions tab.
 # Download it from the run's Artifacts: always-and-forever-windows (unzip, keep both files together,
-# run horizon-launcher-setup.exe).
+# run horizon-launcher-setup.exe). It carries two games: horizon-client.exe (Minecraft 26.4.1) and
+# horizon-client-26.3.exe (the last 26.3 build, d667149), picked by Game version beside Play.
 on:
   push:
   workflow_dispatch:
@@ -16,6 +17,10 @@ jobs:
     timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: d667149af3c2d4724ef068d0547cff2774683e81
+          path: game-26.3
       - name: Rust
         shell: pwsh
         run: |
@@ -32,12 +37,15 @@ jobs:
         env:
           HORIZON_GAME_BUILD_ID: always-forever-${{ github.sha }}
           CARGO_INCREMENTAL: '0'
+          GAME_263_DIR: ${{ github.workspace }}\game-26.3
+          GAME_263_TARGET: D:\t263
         run: |
           ./make-installer.ps1
           $out = Join-Path ([Environment]::GetFolderPath("Desktop")) "Horizon Ely Setup"
           New-Item -ItemType Directory dist-win -Force | Out-Null
           Copy-Item "$out\*" dist-win\
           Get-ChildItem dist-win
+          Get-PSDrive C, D | Format-Table -AutoSize
       - uses: actions/upload-artifact@v4
         with:
           name: always-and-forever-windows

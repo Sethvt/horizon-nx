@@ -366,15 +366,18 @@ pub fn install(options: &Options, progress: impl Fn(Step, f32)) -> Result<PathBu
     if !same_path(&source, &exe) {
         place(&source, &exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     }
-    // The Ely.by game build beside the setup goes beside the launcher (`bundled_game`).
-    if let Some(game) = source
-        .parent()
-        .map(|d| d.join(crate::bundled_game::FILE))
-        .filter(|g| g.is_file())
-    {
-        let dest = dir.join(crate::bundled_game::FILE);
-        if !same_path(&game, &dest) {
-            place(&game, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    // The Ely.by game builds beside the setup (26.4.1 and 26.3) go beside the launcher
+    // (`bundled_game`).
+    for file in [crate::bundled_game::FILE, crate::bundled_game::FILE_263] {
+        if let Some(game) = source
+            .parent()
+            .map(|d| d.join(file))
+            .filter(|g| g.is_file())
+        {
+            let dest = dir.join(file);
+            if !same_path(&game, &dest) {
+                place(&game, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            }
         }
     }
     progress(Step::Shortcuts, 0.6);
@@ -414,7 +417,9 @@ fn remove_install_files(dir: &Path, left: &mut Vec<String>) {
         if name.strip_prefix(BINARY).is_some_and(|suffix| {
             matches!(suffix, "" | ".lock") || backend::is_windows_update_copy(suffix)
         }) || name == crate::bundled_game::FILE
+            || name == crate::bundled_game::FILE_263
             || name.starts_with("horizon-client.exe.")
+            || name.starts_with("horizon-client-26.3.exe.")
         {
             remove_file(&entry.path(), left);
         }

@@ -34,6 +34,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -92,14 +93,144 @@ public class LauncherActivity extends Activity {
         ui = new Ui(this);
         images = new Images(this);
         accounts = new Accounts(prefs);
-        File gameDir = new File(getFilesDir(), "game");
-        gameDir.mkdirs();
-        game = new GameFiles(gameDir);
+        Catalog.GAME = selectedVersion();
+        openGameFolder();
         catalog = new Catalog(getCacheDir(), prefs);
         modsPage = new ModsPage(this);
         settingsPage = new SettingsPage(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         rebuild();
+        prepareGameFolder(selectedVersion());
+    }
+
+    // ---------------------------------------------------------------- the game version (26.3 / 26.4.1)
+
+    /** The Minecraft version Always and Forever plays by default: upstream Horizon's current one. */
+    static final String NEW_VERSION = "26.4.1";
+    /** The version the phone played before 26.4.1, kept to switch back to (libhorizon_android_263.so). */
+    static final String OLD_VERSION = "26.3";
+    /** Marks a 26.4.1 game folder whose copy of the 26.3 one finished. */
+    private static final String COPIED = ".from-26.3";
+    private volatile boolean copyingWorlds;
+
+    static boolean isOld(String version) {
+        return OLD_VERSION.equals(version);
+    }
+
+    /** The game version Play starts, 26.4.1 unless the player chose 26.3. */
+    String selectedVersion() {
+        return isOld(prefs.getString("gameVersion", NEW_VERSION)) ? OLD_VERSION : NEW_VERSION;
+    }
+
+    /** A preference of one version's game files: 26.3 keeps the names it always had. */
+    String slotKey(String key, String version) {
+        return isOld(version) ? key : key + "@" + version;
+    }
+
+    /** Where a version's imported game files go. */
+    File resourcesBase(String version) {
+        return new File(getFilesDir(), isOld(version) ? "resources" : "resources-" + version);
+    }
+
+    /** A version's game folder (worlds, options, servers, mods): 26.3 keeps files/game. */
+    File gameDirFor(String version) {
+        return new File(getFilesDir(), isOld(version) ? "game" : "game-" + version);
+    }
+
+    /** The game's own settings folder for a version (HORIZON_HOME, set by its library). */
+    File homeDirFor(String version) {
+        return new File(getFilesDir(), isOld(version) ? "home" : "home-" + version);
+    }
+
+    void openGameFolder() {
+        File dir = gameDirFor(selectedVersion());
+        dir.mkdirs();
+        game = new GameFiles(dir);
+    }
+
+    /** Switches Play, the worlds, servers and mods to `version`; remembered between runs. */
+    void selectVersion(String version) {
+        if (busy || version.equals(selectedVersion())) return;
+        prefs.edit().putString("gameVersion", isOld(version) ? OLD_VERSION : NEW_VERSION).apply();
+        Catalog.GAME = selectedVersion();
+        openGameFolder();
+        say("Game version: Minecraft " + selectedVersion());
+        rebuild();
+        prepareGameFolder(selectedVersion());
+    }
+
+    /**
+     * The first time 26.4.1 is chosen its game folder starts as a copy of the 26.3 one (worlds,
+     * options, servers, mods), so nothing is lost and 26.3 keeps its own untouched copy.
+     */
+    void prepareGameFolder(final String version) {
+        if (isOld(version) || copyingWorlds) return;
+        final File target = gameDirFor(version);
+        if (new File(target, COPIED).isFile()) return;
+        final File source = gameDirFor(OLD_VERSION);
+        final File home = homeDirFor(OLD_VERSION);
+        copyingWorlds = true;
+        setBusy(true);
+        say("Copying your worlds and settings for Minecraft " + version + "\u2026");
+        new Thread(() -> {
+            String problem = null;
+            try {
+                File staging = new File(getFilesDir(), "game-copy-" + version);
+                deleteTree(staging);
+                copyTree(source, staging);
+                File stagingHome = new File(getFilesDir(), "home-copy-" + version);
+                deleteTree(stagingHome);
+                copyTree(home, stagingHome);
+                File keep = new File(getFilesDir(), "game-" + version + "-before-copy");
+                deleteTree(keep);
+                // Anything the player already made in the empty 26.4.1 folder stays, under the copy.
+                if (target.isDirectory()) target.renameTo(keep);
+                if (!staging.renameTo(target)) throw new IOException("couldn't move the copy into place");
+                if (keep.isDirectory()) {
+                    copyTree(keep, target);
+                    deleteTree(keep);
+                }
+                File newHome = homeDirFor(version);
+                if (!newHome.isDirectory()) stagingHome.renameTo(newHome);
+                deleteTree(stagingHome);
+                writeText(new File(target, COPIED), "copied from " + source.getName() + "\n");
+            } catch (Exception e) {
+                problem = e.getMessage();
+            }
+            final String failed = problem;
+            runOnUiThread(() -> {
+                copyingWorlds = false;
+                setBusy(false);
+                openGameFolder();
+                say(failed == null ? "" : "Couldn't copy the worlds: " + failed);
+                rebuild();
+            });
+        }).start();
+    }
+
+    /** Copies `from` into `to` (merging), leaving out logs and caches. */
+    static void copyTree(File from, File to) throws IOException {
+        if (!from.exists()) {
+            to.mkdirs();
+            return;
+        }
+        if (from.isDirectory()) {
+            String name = from.getName();
+            if (name.equals("logs") || name.equals(".horizon-cache") || name.equals("crash-reports")) return;
+            to.mkdirs();
+            File[] children = from.listFiles();
+            if (children == null) return;
+            for (File child : children) copyTree(child, new File(to, child.getName()));
+            return;
+        }
+        if (to.exists()) return;
+        to.getParentFile().mkdirs();
+        byte[] buffer = new byte[1 << 16];
+        try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+            int n;
+            while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+        }
+        to.setLastModified(from.lastModified());
     }
 
     @Override
@@ -361,7 +492,10 @@ public class LauncherActivity extends Activity {
         int playWidth = Math.min(ui.dp(260), half);
         int height = ui.dp(compact ? 58 : 64);
 
+        LinearLayout bottom = ui.column();
+        bottom.addView(versionSwitch(compact), ui.margins(ui.wrap(), 0, 0, 0, ui.dp(compact ? 8 : 12)));
         LinearLayout bar = ui.row();
+        bottom.addView(bar);
         bar.addView(picker(), new LinearLayout.LayoutParams(pickerWidth, height));
         playButton = ui.playButton("PLAY");
         playButton.setOnClickListener(v -> play(null, null));
@@ -372,8 +506,28 @@ public class LauncherActivity extends Activity {
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
         bp.leftMargin = left;
         bp.bottomMargin = ui.dp(compact ? 18 : 36);
-        frame.addView(bar, bp);
+        frame.addView(bottom, bp);
         return frame;
+    }
+
+    /** "Game version: 26.3 | 26.4.1", over Play: which Minecraft Play starts. */
+    View versionSwitch(boolean compact) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(ui.dp(12), ui.dp(4), ui.dp(4), ui.dp(4));
+        row.setBackground(ui.round(0xB31C1030, 12, Ui.ROW_EDGE));
+        row.addView(ui.text("Game version", compact ? 13 : 14, Ui.LAVENDER), ui.margins(ui.wrap(), 0, 0, ui.dp(10), 0));
+        String selected = selectedVersion();
+        for (final String version : new String[] {OLD_VERSION, NEW_VERSION}) {
+            boolean on = version.equals(selected);
+            TextView pill = ui.bold(version, compact ? 14 : 15, on ? Color.WHITE : Ui.NAV_TEXT);
+            pill.setPadding(ui.dp(14), ui.dp(6), ui.dp(14), ui.dp(6));
+            pill.setBackground(on ? ui.round(Ui.ACCENT, 10, Ui.PILL_EDGE)
+                    : ui.ripple(ui.round(0x00000000, 10, 0x00000000), 10));
+            pill.setOnClickListener(v -> selectVersion(version));
+            row.addView(pill, ui.margins(ui.wrap(), ui.dp(2), 0, ui.dp(2), 0));
+        }
+        return row;
     }
 
     /** What Play still waits for, or null. */
@@ -381,7 +535,7 @@ public class LauncherActivity extends Activity {
         Accounts.Account a = accounts.active();
         if (a == null) return "Sign in with Ely.by to play. Tap here.";
         if (a.needsSignIn) return a.name + "'s sign-in ran out. Tap to sign in again.";
-        if (resourcesDir() == null) return "Import the game files first (Versions). Tap here.";
+        if (resourcesDir() == null) return "Import the Minecraft " + selectedVersion() + " game files first (Versions). Tap here.";
         return null;
     }
 
@@ -391,17 +545,24 @@ public class LauncherActivity extends Activity {
         picker.setPadding(ui.dp(20), 0, ui.dp(18), 0);
         picker.setBackground(ui.ripple(ui.round(0x1FFFFFFF, 12, Ui.ROW_EDGE), 12));
         LinearLayout text = ui.column();
-        text.addView(ui.oneLine(ui.bold("Horizon Ely", 17, Color.WHITE)));
-        String version = gameVersion();
-        text.addView(ui.oneLine(ui.text(version == null ? "Latest build" : version, 13, Ui.SUB_TEXT)));
+        text.addView(ui.oneLine(ui.bold("Always and Forever", 17, Color.WHITE)));
+        final String selected = selectedVersion();
+        text.addView(ui.oneLine(ui.text("Minecraft " + selected, 13, Ui.SUB_TEXT)));
         picker.addView(text, ui.weight());
         picker.addView(ui.text("\u25BC", 13, Color.WHITE));
         picker.setOnClickListener(v -> {
             LinearLayout list = menuColumn();
-            LinearLayout chosen = menuRow("Horizon Ely", version == null ? "Latest build" : version, true);
-            chosen.setBackground(Ui.round(Ui.PILL, ui.dp(8)));
-            chosen.setOnClickListener(x -> dismissMenu());
-            list.addView(chosen, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+            for (final String version : new String[] {NEW_VERSION, OLD_VERSION}) {
+                boolean on = version.equals(selected);
+                LinearLayout row = menuRow("Minecraft " + version,
+                        resourcesDir(version) == null ? "Game files not imported" : "Ready", on);
+                if (on) row.setBackground(Ui.round(Ui.PILL, ui.dp(8)));
+                row.setOnClickListener(x -> {
+                    dismissMenu();
+                    selectVersion(version);
+                });
+                list.addView(row, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+            }
             LinearLayout edit = menuRow("Edit this instance\u2026", null, false);
             ((TextView) ((LinearLayout) edit.getChildAt(0)).getChildAt(0)).setTextColor(Ui.LAVENDER);
             edit.setOnClickListener(x -> go(Page.VERSIONS));
@@ -608,9 +769,11 @@ public class LauncherActivity extends Activity {
             signInDialog(account);
             return;
         }
+        if (copyingWorlds) return;
         final File resources = resourcesDir();
+        final String version = selectedVersion();
         if (resources == null) {
-            say("Import the game files first: Versions > Import game files.");
+            say("Import the Minecraft " + version + " game files first: Versions > Import game files.");
             return;
         }
         setBusy(true);
@@ -648,7 +811,9 @@ public class LauncherActivity extends Activity {
                 writeText(new File(getFilesDir(), "touch-controls.txt"), SettingsPage.touchControlsText(prefs));
                 runOnUiThread(() -> {
                     say("");
-                    startActivity(new Intent(this, GameActivity.class));
+                    // Each version is its own game library: 26.3 is the build the phone played
+                    // before (libhorizon_android_263.so), 26.4.1 upstream's current one.
+                    startActivity(new Intent(this, isOld(version) ? GameActivity263.class : GameActivity.class));
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -732,7 +897,7 @@ public class LauncherActivity extends Activity {
         say("Importing game files\u2026");
         new Thread(() -> {
             File staging = new File(getFilesDir(), "resources-import");
-            File target = new File(getFilesDir(), "resources");
+            String slot = selectedVersion();
             try {
                 deleteTree(staging);
                 staging.mkdirs();
@@ -769,18 +934,24 @@ public class LauncherActivity extends Activity {
                     deleteTree(staging);
                     throw new IOException("that zip has no horizon-resources.json. Use the zip export-game-files.ps1 makes.");
                 }
+                // The files say which Minecraft they are: they go to that version's place.
+                String found = versionOf(manifest);
+                if (OLD_VERSION.equals(found) || NEW_VERSION.equals(found)) slot = found;
+                File target = resourcesBase(slot);
                 deleteTree(target);
                 if (!staging.renameTo(target)) throw new IOException("couldn't move the files into place");
                 String relative = manifest.getParentFile().getCanonicalPath()
                         .substring(staging.getCanonicalPath().length());
-                prefs.edit().putString("resourcesRelative", relative)
-                        .putLong("importedAt", System.currentTimeMillis())
-                        .putInt("importedFiles", count).apply();
+                prefs.edit().putString(slotKey("resourcesRelative", slot), relative)
+                        .putLong(slotKey("importedAt", slot), System.currentTimeMillis())
+                        .putInt(slotKey("importedFiles", slot), count).apply();
                 final int total = count;
+                final String into = slot;
                 runOnUiThread(() -> {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     setBusy(false);
-                    say("Imported " + total + " files.");
+                    say("Imported " + total + " files for Minecraft " + into + "."
+                            + (into.equals(selectedVersion()) ? "" : " Switch the game version to " + into + " to play them."));
                     if (page == Page.VERSIONS) show(Page.VERSIONS);
                 });
             } catch (Exception e) {
@@ -795,8 +966,13 @@ public class LauncherActivity extends Activity {
 
     /** The folder holding horizon-resources.json, or null before an import. */
     File resourcesDir() {
-        File base = new File(getFilesDir(), "resources");
-        String relative = prefs.getString("resourcesRelative", null);
+        return resourcesDir(selectedVersion());
+    }
+
+    /** `version`'s folder holding horizon-resources.json, or null before its import. */
+    File resourcesDir(String version) {
+        File base = resourcesBase(version);
+        String relative = prefs.getString(slotKey("resourcesRelative", version), null);
         if (relative == null) return null;
         File dir = new File(base.getAbsolutePath() + relative);
         return new File(dir, "horizon-resources.json").isFile() ? dir : null;
@@ -806,11 +982,19 @@ public class LauncherActivity extends Activity {
     String gameVersion() {
         File dir = resourcesDir();
         if (dir == null) return null;
-        String cached = prefs.getString("gameVersionFor:" + prefs.getLong("importedAt", 0), null);
+        String slot = selectedVersion();
+        String key = "gameVersionFor:" + slot + ":" + prefs.getLong(slotKey("importedAt", slot), 0);
+        String cached = prefs.getString(key, null);
         if (cached != null) return cached.isEmpty() ? null : cached;
+        String version = versionOf(new File(dir, "horizon-resources.json"));
+        prefs.edit().putString(key, version).apply();
+        return version.isEmpty() ? null : version;
+    }
+
+    /** The Minecraft version a horizon-resources.json was prepared from, or its folder's name. */
+    String versionOf(File manifest) {
         String version = "";
         try {
-            File manifest = new File(dir, "horizon-resources.json");
             if (manifest.length() < 8 * 1024 * 1024) {
                 JSONObject json = new JSONObject(readFileQuiet(manifest));
                 JSONObject origin = json.optJSONObject("origin");
@@ -819,14 +1003,15 @@ public class LauncherActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
-        if (version.isEmpty()) version = dir.getName();
-        prefs.edit().putString("gameVersionFor:" + prefs.getLong("importedAt", 0), version).apply();
-        return version.isEmpty() ? null : version;
+        if (version.isEmpty()) version = manifest.getParentFile().getName();
+        return version;
     }
 
     void removeGameFiles() {
-        deleteTree(new File(getFilesDir(), "resources"));
-        prefs.edit().remove("resourcesRelative").remove("importedAt").remove("importedFiles").apply();
+        String slot = selectedVersion();
+        deleteTree(resourcesBase(slot));
+        prefs.edit().remove(slotKey("resourcesRelative", slot)).remove(slotKey("importedAt", slot))
+                .remove(slotKey("importedFiles", slot)).apply();
     }
 
     private static File findManifest(File dir, int depth) {

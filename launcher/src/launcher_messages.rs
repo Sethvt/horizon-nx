@@ -399,6 +399,9 @@ impl Launcher {
                         // Import already used the build for the selected instance on disk.
                         Ok(tag) => {
                             self.reload_instances();
+                            // Game version (the switch beside Play): its instance plays, unless
+                            // the player picked another instance of their own.
+                            self.follow_game_version();
                             if dropped {
                                 self.importing.note = Some(Ok(trf(
                                     "Imported build {version}.",
@@ -433,13 +436,14 @@ impl Launcher {
                         self.install_update();
                     }
                     // A bundled Ely.by build needs a release or Nightly's game files first.
+                    // The bundled 26.4.1 build needs a 26.4.1 release or Nightly's game files
+                    // first; the 26.3 build goes on its own base meanwhile.
                     if horizon_launcher::bundled_game::waiting_for_base(&self.installed) {
                         if let Some(release) = self.updates.horizon.clone() {
                             self.install(&release);
                         }
-                    } else {
-                        self.import_bundled_game();
                     }
+                    self.import_bundled_game();
                     if let Some(release) = self.updates.launcher.clone() {
                         self.update_launcher(release);
                     }

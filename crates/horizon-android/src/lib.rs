@@ -11,6 +11,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use winit::platform::android::activity::AndroidApp;
 
+/// This build's game folder (worlds, options, servers) and settings folder (`HORIZON_HOME`).
+const GAME_DIR: &str = "game-26.4.1";
+const HOME_DIR: &str = "home-26.4.1";
+/// Its imported game files, when the launcher screen names none.
+const RESOURCES_DIR: &str = "resources-26.4.1";
+
 /// Written by the launcher screen: one argument per line.
 const LAUNCH_ARGS: &str = "launch-args.txt";
 /// The game's standard output and error, kept for the launcher screen.
@@ -65,8 +71,10 @@ fn android_main(app: AndroidApp) {
     ));
 
     let args = launch_args(&private);
-    let game = private.join("game");
-    let home = private.join("home");
+    // Minecraft 26.4.1's own folders: the 26.3 build (libhorizon_android_263.so) keeps `game` and
+    // `home`, and the launcher screen starts this one's as a copy of them (LauncherActivity).
+    let game = private.join(GAME_DIR);
+    let home = private.join(HOME_DIR);
     let _ = std::fs::create_dir_all(&game);
     let _ = std::fs::create_dir_all(&home);
     // SAFETY: no other thread of ours runs yet; the game reads these afterwards.
@@ -129,11 +137,11 @@ fn launch_args(private: &Path) -> Vec<OsString> {
         .collect();
     if !args.iter().any(|a| a == "--resources") {
         args.push("--resources".into());
-        args.push(private.join("resources").into_os_string());
+        args.push(private.join(RESOURCES_DIR).into_os_string());
     }
     if !args.iter().any(|a| a == "--game-dir") {
         args.push("--game-dir".into());
-        args.push(private.join("game").into_os_string());
+        args.push(private.join(GAME_DIR).into_os_string());
     }
     if !args.iter().any(|a| a == "--fullscreen") {
         args.push("--fullscreen".into());

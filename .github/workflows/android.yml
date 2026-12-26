@@ -15,6 +15,12 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      # Minecraft 26.3: the last Always and Forever build before 26.4.1, packaged beside it as
+      # libhorizon_android_263.so (Game version 26.3 on the Play page).
+      - uses: actions/checkout@v4
+        with:
+          ref: d667149af3c2d4724ef068d0547cff2774683e81
+          path: game-26.3
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -34,6 +40,7 @@ jobs:
       # The game's crate is large: swap so the 16 GB runner doesn't run out while compiling it.
       - name: Make room
         run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           sudo swapoff -a || true
           sudo fallocate -l 12G /mnt/build.swap || sudo fallocate -l 12G "$RUNNER_TEMP/build.swap"
           f=/mnt/build.swap; [ -f "$f" ] || f="$RUNNER_TEMP/build.swap"
@@ -43,7 +50,11 @@ jobs:
       - name: Build the APK
         env:
           VERSION_CODE: ${{ github.run_number }}
-        run: bash packaging/android/build_apk.sh
+        run: |
+          sudo mkdir -p /mnt/target-263 && sudo chown "$USER" /mnt/target-263
+          export GAME_263_DIR="$GITHUB_WORKSPACE/game-26.3" GAME_263_TARGET=/mnt/target-263
+          bash packaging/android/build_apk.sh
+          df -h / /mnt
       - uses: actions/upload-artifact@v4
         with:
           name: always-and-forever-apk

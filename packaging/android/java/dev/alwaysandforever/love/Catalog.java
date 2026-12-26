@@ -17,13 +17,13 @@ import java.util.Locale;
  * launcher's browser uses (launcher/src/browser.rs `sources()`):
  * <ul>
  * <li>Modrinth's public API, api.modrinth.com/v2/search, with the PC launcher's facets
- *     (browser/modrinth.rs `facets`): mods `project_type:mod` + `versions:26.3` +
+ *     (browser/modrinth.rs `facets`): mods `project_type:mod` + `versions:<GAME>` +
  *     `server_side:required` + loaders neoforge/fabric/forge/quilt; resource packs
- *     `project_type:resourcepack` + `versions:26.3` + `categories!=modded`; shaders
+ *     `project_type:resourcepack` + `versions:<GAME>` + `categories!=modded`; shaders
  *     `project_type:shader` + loaders iris/optifine. Sorted by downloads with no text, by
  *     relevance with text. Files are checked against Modrinth's SHA-512.</li>
  * <li>Horizon's registry, the index.json horizon-rust/horizon-mods publishes
- *     (https://horizon-rust.github.io/horizon-mods/index.json): the newest version for game 26.3
+ *     (https://horizon-rust.github.io/horizon-mods/index.json): the newest version for the chosen game (26.4.1 or 26.3)
  *     that isn't revoked (and, for a Horizon shader pack, made for shader API 0.2). Files are
  *     checked against the index's size and SHA-256.</li>
  * </ul>
@@ -32,7 +32,8 @@ import java.util.Locale;
  * launcher, so the phone can't install those either.
  */
 final class Catalog {
-    static final String GAME = "26.3";
+    /** The Minecraft version mods and packs must be made for: the launcher's chosen game version. */
+    static volatile String GAME = "26.4.1";
     static final String SHADER_API = "0.2";
     static final String MODRINTH = "https://api.modrinth.com/v2";
     static final String REGISTRY = "https://horizon-rust.github.io/horizon-mods/index.json";

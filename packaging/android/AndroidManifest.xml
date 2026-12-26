@@ -43,5 +43,18 @@
             android:resizeableActivity="false">
             <meta-data android:name="android.app.lib_name" android:value="horizon_android" />
         </activity>
+
+        <!-- Minecraft 26.3 (Game version 26.3 on the Play page): the build the phone played
+             before 26.4.1, its own library, in its own process so the two libraries never share one. -->
+        <activity
+            android:name=".GameActivity263"
+            android:exported="false"
+            android:process=":game263"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|screenLayout|smallestScreenSize|uiMode|density"
+            android:launchMode="singleTask"
+            android:resizeableActivity="false">
+            <meta-data android:name="android.app.lib_name" android:value="horizon_android_263" />
+        </activity>
     </application>
 </manifest>
