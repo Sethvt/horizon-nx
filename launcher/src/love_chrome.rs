@@ -171,7 +171,7 @@ impl Launcher {
             .overflow_hidden()
             .child(
                 self.profile_heads
-                    .draw(face.as_deref(), 48., self.scale, &t),
+                    .draw(face.as_deref(), 48., 4., self.scale, &t),
             );
         let card = div()
             .id("love-account")
@@ -337,6 +337,7 @@ impl Launcher {
 
     /// Home's head: "Welcome back" over "Ready to play?", then what Play still needs.
     pub(crate) fn love_home_head(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
         div()
             .flex()
             .flex_col()
@@ -353,7 +354,7 @@ impl Launcher {
             .children(
                 self.client_error
                     .clone()
-                    .map(|error| glass_home::play_notice(error).mt(px(12.))),
+                    .map(|error| glass_home::play_notice(error, &t).mt(px(12.))),
             )
     }
 

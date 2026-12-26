@@ -153,7 +153,7 @@ impl Launcher {
             .px(px(12.))
             .overflow_hidden()
             .border_2()
-            .border_color(if focused { t.accent } else { t.outline })
+            .border_color(if focused { t.accent } else { t.rule })
             .bg(t.well)
             .text_size(px(13.))
             .cursor_text()
