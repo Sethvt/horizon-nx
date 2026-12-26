@@ -50,6 +50,7 @@ final class SettingsPage {
         accounts(list);
         game(list);
         controls(list);
+        graphics(list);
         launcher(list);
         logs(list);
         about(list);
@@ -396,6 +397,50 @@ final class SettingsPage {
             out.append(sl.key).append('=').append(String.format(Locale.ROOT, "%.2f", v / 100f)).append('\n');
         }
         return out.toString();
+    }
+
+    // ------------------------------------------------------------------ graphics (26.4.1)
+
+    /**
+     * Rendering choices for the Minecraft 26.4.1 build, written to files/render-settings.txt as
+     * HORIZON_ variables its library sets before the game starts. All off is the safe path that
+     * matches the 26.3 build on Adreno (Dec 26: the 26.4.1 build drew scrambled terrain there).
+     */
+    static final String[][] RENDER = {
+            {"renderNarrow", "HORIZON_NARROW_QUADS=1", "Compact terrain records (experimental)",
+                    "26.4.1's 12-byte terrain records. Less memory, but scrambled terrain on Adreno."},
+            {"renderGpuCulling", "HORIZON_ANDROID_GPU_CULLING=1", "Offer GPU Culling (experimental)",
+                    "Lets the game's GPU Culling setting turn on. Off matches the 26.3 build."},
+            {"renderWide", "HORIZON_PACKED_QUADS=0", "Wide terrain vertices",
+                    "Try this if terrain still looks wrong: the older layout, uses more memory."},
+    };
+
+    static String renderSettingsText(SharedPreferences prefs) {
+        StringBuilder out = new StringBuilder("# Written by the launcher (Settings > Graphics).\n");
+        for (String[] r : RENDER) if (prefs.getBoolean(r[0], false)) out.append(r[1]).append('\n');
+        return out.toString();
+    }
+
+    private void graphics(LinearLayout list) {
+        list.addView(ui.heading("Graphics (Minecraft 26.4.1)"));
+        for (final String[] r : RENDER) {
+            LinearLayout card = ui.card();
+            LinearLayout text = ui.column();
+            text.addView(ui.bold(r[2], 15, Color.WHITE));
+            text.addView(ui.text(r[3], 12, Ui.LAVENDER));
+            card.addView(text, ui.weight());
+            Switch sw = new Switch(a);
+            sw.setChecked(a.prefs.getBoolean(r[0], false));
+            sw.setOnCheckedChangeListener((b, on) -> {
+                a.prefs.edit().putBoolean(r[0], on).apply();
+                try {
+                    LauncherActivity.writeText(new File(a.getFilesDir(), "render-settings.txt"), renderSettingsText(a.prefs));
+                } catch (Exception ignored) {
+                }
+            });
+            card.addView(sw);
+            list.addView(card, ui.margins(ui.fill(), 0, 0, 0, ui.dp(8)));
+        }
     }
 
     // ------------------------------------------------------------------ launcher

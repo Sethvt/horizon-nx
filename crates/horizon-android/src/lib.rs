@@ -178,8 +178,9 @@ fn repair_writable(dir: &Path, depth: u32) -> usize {
 /// records, not narrow: `HORIZON_NARROW_QUADS`, gfx.rs `narrow_allowed`) and does not offer GPU
 /// Culling (`HORIZON_ANDROID_GPU_CULLING`, gpu_culling.rs `supported`).
 ///
-/// To try other choices without a new APK, write `render-settings.txt` in the app's files folder
-/// (the launcher's Settings can't yet), one `HORIZON_NAME=value` a line, e.g.
+/// To try other choices without a new APK, the launcher's Settings > Graphics (Minecraft 26.4.1)
+/// switches write `render-settings.txt` in the app's files folder, one `HORIZON_NAME=value` a
+/// line, e.g.
 /// `HORIZON_NARROW_QUADS=1` (narrow records back on), `HORIZON_ANDROID_GPU_CULLING=1` (GPU
 /// Culling offered again), `HORIZON_PACKED_QUADS=0` (wide vertices, as upstream does on Windows
 /// Vulkan; more memory) or `HORIZON_GPU_CULL=0` (no occlusion culling). Lines naming anything but a

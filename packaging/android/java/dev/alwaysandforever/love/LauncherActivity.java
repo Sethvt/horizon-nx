@@ -825,6 +825,8 @@ public class LauncherActivity extends Activity {
                 for (String extra : splitArgs(prefs.getString("gameArgs", ""))) args.append(extra).append('\n');
                 writeText(new File(getFilesDir(), "launch-args.txt"), args.toString());
                 writeText(new File(getFilesDir(), "touch-controls.txt"), SettingsPage.touchControlsText(prefs));
+                // Read by the 26.4.1 library only (horizon-android `render_settings`).
+                writeText(new File(getFilesDir(), "render-settings.txt"), SettingsPage.renderSettingsText(prefs));
                 runOnUiThread(() -> {
                     say("");
                     // Each version is its own game library: 26.3 is the build the phone played
