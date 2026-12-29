@@ -308,6 +308,8 @@ final class ModsPage {
         } else if (installed != null) {
             install.setText("Installed \u2713");
             install.setEnabled(false);
+        } else if (a.catalog.outdated(hit, a.game) != null) {
+            install.setText("Update");
         }
         install.setOnClickListener(v -> install(hit, install));
         row.addView(install, ui.margins(ui.wrap(), 8, 0, 0, 0));

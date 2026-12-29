@@ -1,7 +1,7 @@
 //! Modrinth's public API (api.modrinth.com/v2): no key, files with SHA-512 and SHA-1.
 use super::{
     details::{self, Dependency, DependencyKind},
-    FileRef, Kind, Project, Query, SearchPage, Source, SourceId, Version, GAME,
+    FileRef, Kind, Project, Query, SearchPage, Source, SourceId, Version, played_game,
 };
 pub(super) use horizon_modrinth::encode;
 use serde_json::Value;
@@ -41,7 +41,7 @@ pub(super) fn facets(query: &Query) -> String {
         None if !query.everything
             && matches!(query.kind, Kind::ResourcePack | Kind::Mod | Kind::DataPack) =>
         {
-            all.push(vec![format!("versions:{GAME}")]);
+            all.push(vec![format!("versions:{}", played_game())]);
             // A mod that runs ships blocks, items, recipes, loot or worldgen, which the server
             // must have: client-only mods (`optional`/`unsupported`) almost never run (#18616).
             if query.kind == Kind::Mod {
@@ -95,7 +95,7 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 /// The game versions a `Project` must retain. Nothing displays the full list: its only
-/// reader is `support`, which observes whether [`GAME`] is listed, the newest plain
+/// reader is `support`, which observes whether [`played_game()`] is listed, the newest plain
 /// release (`browser::newest_release`: every dotted part digits, last of equals wins),
 /// and whether any version is portable (`super::portable_version`). Keeping exactly
 /// those entries leaves every verdict (and its wording) unchanged while a long-lived
@@ -114,7 +114,7 @@ fn project_game_versions(v: &Value) -> Vec<String> {
     let mut portable = None;
     for s in arr {
         let Some(s) = s.as_str() else { continue };
-        if s == GAME {
+        if s == played_game() {
             keep(s);
         }
         if portable.is_none() && super::portable_version(s) {
@@ -683,7 +683,7 @@ mod search_page_tests {
         let pack = json!({
             "id": "oKsOeGEg", "slug": "pvc-plus", "project_type": "resourcepack",
             "status": "unlisted", "title": "PVC+", "loaders": ["minecraft"],
-            "game_versions": ["26.3", GAME],
+            "game_versions": ["26.3", played_game()],
         });
         assert_eq!(named(&pack, Kind::ResourcePack)[0].id, "oKsOeGEg");
         for kind in [Kind::Mod, Kind::Modpack, Kind::Shader, Kind::DataPack] {
@@ -696,7 +696,7 @@ mod search_page_tests {
 
         let both = json!({
             "id": "8oi3bsk5", "slug": "terralith", "project_type": "mod",
-            "loaders": ["datapack", "fabric"], "game_versions": [GAME],
+            "loaders": ["datapack", "fabric"], "game_versions": [played_game()],
         });
         assert_eq!(named(&both, Kind::Mod)[0].kind, Kind::Mod);
         let as_pack = &named(&both, Kind::DataPack)[0];

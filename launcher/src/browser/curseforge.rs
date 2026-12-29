@@ -6,7 +6,7 @@
 use super::{
     details::{self, Dependency, DependencyKind},
     modrinth::encode,
-    FileRef, Kind, Project, Query, SearchPage, Source, SourceId, Version, GAME,
+    FileRef, Kind, Project, Query, SearchPage, Source, SourceId, Version, played_game,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -146,7 +146,7 @@ pub(super) fn search_url(query: &Query) -> String {
     if let Some(v) = &query.filters.game_version {
         url.push_str(&format!("&gameVersion={}", encode(v)));
     } else if !query.everything && matches!(query.kind, Kind::ResourcePack | Kind::Mod) {
-        url.push_str(&format!("&gameVersion={GAME}"));
+        url.push_str(&format!("&gameVersion={}", played_game()));
     }
     if !query.text.is_empty() {
         url.push_str("&searchFilter=");

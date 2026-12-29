@@ -3776,7 +3776,7 @@ mod tests {
             let mut mods = Mods::new(cx);
             let mut p = project(PackKind::Mod, SourceId::Horizon);
             p.loaders.push(horizon::LOADER.into());
-            p.game_versions.push(browser::GAME.into());
+            p.game_versions.push(browser::played_game().into());
             mods.results.push(p.clone());
             assert_eq!(mods.shown(), [0]);
             assert!(mods.checking(&p));
@@ -3882,7 +3882,7 @@ mod tests {
                 mods.begin_page(PAGE).unwrap();
                 let mut row = project(kind, SourceId::Horizon);
                 row.loaders.push(horizon::LOADER.into());
-                row.game_versions.push(browser::GAME.into());
+                row.game_versions.push(browser::played_game().into());
                 mods.results.push(row);
                 mods.about.insert("example".into(), None);
                 mods.next_offset = Some(2 * PAGE);

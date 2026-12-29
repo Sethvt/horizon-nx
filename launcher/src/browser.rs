@@ -25,6 +25,37 @@ use serde::{Deserialize, Serialize};
 /// `crates/horizon-core/src/version.rs` moves it with everything else (docs/version-ports.md).
 pub const GAME: &str = horizon_platform::version::VERSION_ID;
 
+/// Always and Forever: the game version the selected instance plays, which the browser's
+/// sources filter by and install for: [`GAME`] (26.4.1) unless the Game version switch is on
+/// 26.3 (`bundled_game::OLD`, the 26.3 instance). 0 = not read yet, 1 = [`GAME`], 2 = 26.3.
+static PLAYED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The Minecraft version mods and packs must be made for: the selected instance's game
+/// ([`play`]), else the remembered Game version switch, else [`GAME`]. The tests keep [`GAME`].
+pub fn played_game() -> &'static str {
+    use std::sync::atomic::Ordering;
+    if cfg!(test) {
+        return GAME;
+    }
+    let mut on = PLAYED.load(Ordering::Relaxed);
+    if on == 0 {
+        on = if crate::bundled_game::wanted() == crate::bundled_game::OLD { 2 } else { 1 };
+        PLAYED.store(on, Ordering::Relaxed);
+    }
+    if on == 2 && GAME != crate::bundled_game::OLD {
+        crate::bundled_game::OLD
+    } else {
+        GAME
+    }
+}
+
+/// The browser goes by `version` from now on (the selected instance's game version, one of
+/// `bundled_game::VERSIONS`; anything else is [`GAME`]).
+pub fn play(version: &str) {
+    let on = if version == crate::bundled_game::OLD { 2 } else { 1 };
+    PLAYED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What a project is, as far as Horizon is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -269,7 +300,7 @@ impl Version {
 pub struct Query {
     pub text: String,
     pub kind: Kind,
-    /// Off: only what runs (made for [`GAME`]). On: everything of the kind, each result marked
+    /// Off: only what runs (made for [`played_game()`]). On: everything of the kind, each result marked
     /// with how well it runs.
     pub everything: bool,
     pub offset: usize,
@@ -371,13 +402,13 @@ pub fn source(id: SourceId) -> Option<Box<dyn Source>> {
 }
 
 fn previous_registry_game(kind: Kind, game: &str) -> bool {
-    kind != Kind::Modpack && horizon_platform::mod_package::index::previous_game(game, GAME)
+    kind != Kind::Modpack && horizon_platform::mod_package::index::previous_game(game, played_game())
 }
 
 /// How well a project of `kind` made for `game_versions` and `loaders` runs in Horizon.
 pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Support {
     if loaders.iter().any(|l| l == horizon::LOADER) {
-        if !game_versions.iter().any(|v| v == GAME)
+        if !game_versions.iter().any(|v| v == played_game())
             && game_versions
                 .iter()
                 .any(|v| previous_registry_game(kind, v))
@@ -390,7 +421,7 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
             };
         }
         return match newest_release(game_versions)
-            .filter(|_| !game_versions.iter().any(|v| v == GAME))
+            .filter(|_| !game_versions.iter().any(|v| v == played_game()))
         {
             Some(other) => Support::No(format!("Made for Horizon on {other}.")),
             None => Support::Works,
@@ -400,7 +431,7 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
         Kind::ResourcePack => {
             use crate::i18n::{tr, trf};
             let mut warnings = Vec::new();
-            if !game_versions.iter().any(|v| v == GAME) {
+            if !game_versions.iter().any(|v| v == played_game()) {
                 warnings.push(match newest_release(game_versions) {
                     Some(newest) => trf(
                         "Made for {newest}: it loads with vanilla's compatibility warning, and \
@@ -427,7 +458,7 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
         ),
         Kind::DataPack => {
             let made_for = match newest_release(game_versions) {
-                _ if game_versions.iter().any(|v| v == GAME) => String::new(),
+                _ if game_versions.iter().any(|v| v == played_game()) => String::new(),
                 Some(newest) => format!("Made for {newest}: the game may refuse it. "),
                 None => "Lists no Minecraft version. ".into(),
             };
@@ -498,7 +529,7 @@ pub fn pick(kind: Kind, versions: &[Version], everything: bool) -> Option<&Versi
         return usable.find(|v| {
             v.game_versions
                 .iter()
-                .any(|g| g == GAME || previous_registry_game(kind, g))
+                .any(|g| g == played_game() || previous_registry_game(kind, g))
         });
     }
     if kind == Kind::Mod {
@@ -507,7 +538,7 @@ pub fn pick(kind: Kind, versions: &[Version], everything: bool) -> Option<&Versi
                 .iter()
                 .any(|l| java::LOADERS.contains(&l.as_str()))
         };
-        let made_for = |v: &&Version| v.game_versions.iter().any(|g| g == GAME);
+        let made_for = |v: &&Version| v.game_versions.iter().any(|g| g == played_game());
         let ported = |v: &&Version| v.game_versions.iter().any(|g| portable_version(g));
         return usable
             .clone()
@@ -518,7 +549,7 @@ pub fn pick(kind: Kind, versions: &[Version], everything: bool) -> Option<&Versi
     if kind == Kind::DataPack {
         // Most data packs on Modrinth ship a mod build too: only the data pack files.
         let mut packs = usable.filter(|v| v.loaders.iter().any(|l| l == "datapack"));
-        let made_for = |v: &&Version| v.game_versions.iter().any(|g| g == GAME);
+        let made_for = |v: &&Version| v.game_versions.iter().any(|g| g == played_game());
         return packs
             .clone()
             .find(made_for)

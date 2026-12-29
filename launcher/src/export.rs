@@ -12,7 +12,9 @@
 //! listed by its download (`files`, with its SHA-1 and SHA-512) instead of being copied; the
 //! rest goes under `overrides/`, which a launcher copies into the game folder.
 use crate::browser::installed::{Entry, Installed};
-use crate::browser::{FileRef, Kind, SourceId, GAME};
+use crate::browser::{played_game, FileRef, Kind, SourceId};
+#[cfg(test)]
+use crate::browser::GAME;
 use horizon_platform::world::nbt::{self, Limits, Tag};
 use sha2::Digest;
 use std::fs;
@@ -224,7 +226,7 @@ fn index(name: &str, linked: &[&Linked]) -> serde_json::Value {
         "name": name,
         "summary": format!("{name}, exported from Horizon."),
         "files": files,
-        "dependencies": { "minecraft": GAME },
+        "dependencies": { "minecraft": played_game() },
     })
 }
 

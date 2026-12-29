@@ -825,7 +825,7 @@ pub fn install_datapack(
                 format!(
                     "{} has no data pack for {}{}.",
                     project.title,
-                    super::GAME,
+                    super::played_game(),
                     if everything {
                         " or any other version"
                     } else {

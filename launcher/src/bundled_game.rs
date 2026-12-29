@@ -80,6 +80,7 @@ pub fn set_wanted(version: &str) {
     let dir = backend::data_dir();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::write(dir.join(WANTED), if version == OLD { OLD } else { NEW });
+    crate::browser::play(version);
 }
 
 /// Whether `instance` is the one `version` plays in.
