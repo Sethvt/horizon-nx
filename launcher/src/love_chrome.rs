@@ -14,6 +14,8 @@ pub(crate) const SIDE: f32 = 240.;
 /// How far Home's bottom row sits from the sidebar and the window's foot.
 const BAR_LEFT: f32 = 50.;
 const BAR_BOTTOM: f32 = 36.;
+/// The instance picker's height, and Play's beside it.
+const PICKER_H: f32 = 64.;
 
 const PANEL: u32 = 0x140b20;
 const LAVENDER: u32 = 0xc4b5fd;
@@ -385,7 +387,7 @@ impl Launcher {
             .flex()
             .items_center()
             .w(px(310.))
-            .h(px(64.))
+            .h(px(PICKER_H))
             .px(px(22.))
             .rounded(px(12.))
             .bg(gpui::rgba(0xffffff1f))
@@ -423,14 +425,15 @@ impl Launcher {
                 cx.notify();
             }));
         let list = open.then(|| self.love_picker_list(instance.as_ref(), cx));
-        let play = self.play_group(&tag, prepared, cx);
+        // As high as the picker, and on its row: the Game version row sits above them both.
+        let play = self.play_group_sized(&tag, prepared, PICKER_H, cx);
         Some(
             div()
                 .absolute()
                 .left(px(SIDE + BAR_LEFT))
                 .bottom(px(BAR_BOTTOM))
                 .flex()
-                .items_center()
+                .items_end()
                 .gap(px(20.))
                 .font_family(horizon_theme::glass::FONT)
                 .child(
