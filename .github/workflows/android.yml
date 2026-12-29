@@ -47,10 +47,16 @@ jobs:
           sudo chmod 600 "$f" && sudo mkswap "$f" > /dev/null && sudo swapon "$f"
           echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
           free -h
+      # versionCode = minutes since 1970 at build time: always higher than any APK built before
+      # (run numbers restart per repo and were lower than older builds, which Android refuses as
+      # a downgrade and tempts an uninstall that wipes the worlds and sign-in). Same key, so an
+      # install over the old app keeps everything.
       - name: Build the APK
         env:
-          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 0.2.${{ github.run_number }}
         run: |
+          export VERSION_CODE=$(( $(date -u +%s) / 60 ))
+          echo "versionCode $VERSION_CODE, versionName $VERSION_NAME"
           sudo mkdir -p /mnt/target-263 && sudo chown "$USER" /mnt/target-263
           export GAME_263_DIR="$GITHUB_WORKSPACE/game-26.3" GAME_263_TARGET=/mnt/target-263
           bash packaging/android/build_apk.sh
