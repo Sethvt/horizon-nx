@@ -99,6 +99,7 @@ public class LauncherActivity extends Activity {
         modsPage = new ModsPage(this);
         settingsPage = new SettingsPage(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        ensureTouchControls();
         rebuild();
         prepareGameFolder(selectedVersion());
     }
@@ -109,8 +110,12 @@ public class LauncherActivity extends Activity {
     static final String NEW_VERSION = "26.4.1";
     /** The version the phone played before 26.4.1, kept to switch back to (libhorizon_android_263.so). */
     static final String OLD_VERSION = "26.3";
-    /** Marks a 26.4.1 game folder whose copy of the 26.3 one finished. */
-    private static final String COPIED = ".from-26.3";
+    /** Every game version this launcher knows, oldest first: a new one carries the last one's things forward. */
+    static final String[] VERSIONS = {OLD_VERSION, NEW_VERSION};
+    /** Marks a game folder whose carry-forward from the version before it finished. ".from-26.3" is
+     * the name 26.4.1 folders were marked with before (Dec 26), so they are never copied twice. */
+    private static final String CARRIED = ".carried-forward";
+    private static final String COPIED_263 = ".from-26.3";
     private volatile boolean copyingWorlds;
 
     static boolean isOld(String version) {
@@ -160,40 +165,31 @@ public class LauncherActivity extends Activity {
     }
 
     /**
-     * The first time 26.4.1 is chosen its game folder starts as a copy of the 26.3 one (worlds,
-     * options, servers, mods), so nothing is lost and 26.3 keeps its own untouched copy.
+     * The first time a newer game version's folder is used (game-26.4.1, and any later one), it is
+     * filled from the newest older version that has a folder: worlds, options.txt, servers.dat,
+     * horizon-mods, resourcepacks, shaderpacks and the rest, plus that version's home folder (the
+     * game's own settings). It only merges: a file already in the new folder is never overwritten,
+     * the older version's files are only read, and every copy is the app's to write. Updates of the
+     * app never touch any of this (same package, same key: Android keeps files/ and the settings).
      */
     void prepareGameFolder(final String version) {
-        if (isOld(version) || copyingWorlds) return;
+        if (copyingWorlds) return;
         final File target = gameDirFor(version);
-        if (new File(target, COPIED).isFile()) return;
-        final File source = gameDirFor(OLD_VERSION);
-        final File home = homeDirFor(OLD_VERSION);
+        if (new File(target, CARRIED).isFile() || new File(target, COPIED_263).isFile()) return;
+        final String from = previousVersion(version);
+        if (from == null) return;
+        final File source = gameDirFor(from);
+        final File sourceHome = homeDirFor(from);
         copyingWorlds = true;
         setBusy(true);
-        say("Copying your worlds and settings for Minecraft " + version + "\u2026");
+        say("Bringing your worlds, mods, packs and settings to Minecraft " + version + "\u2026");
         new Thread(() -> {
             String problem = null;
             try {
-                File staging = new File(getFilesDir(), "game-copy-" + version);
-                deleteTree(staging);
-                copyTree(source, staging);
-                File stagingHome = new File(getFilesDir(), "home-copy-" + version);
-                deleteTree(stagingHome);
-                copyTree(home, stagingHome);
-                File keep = new File(getFilesDir(), "game-" + version + "-before-copy");
-                deleteTree(keep);
-                // Anything the player already made in the empty 26.4.1 folder stays, under the copy.
-                if (target.isDirectory()) target.renameTo(keep);
-                if (!staging.renameTo(target)) throw new IOException("couldn't move the copy into place");
-                if (keep.isDirectory()) {
-                    copyTree(keep, target);
-                    deleteTree(keep);
-                }
-                File newHome = homeDirFor(version);
-                if (!newHome.isDirectory()) stagingHome.renameTo(newHome);
-                deleteTree(stagingHome);
-                writeText(new File(target, COPIED), "copied from " + source.getName() + "\n");
+                target.mkdirs();
+                copyTree(source, target);
+                copyTree(sourceHome, homeDirFor(version));
+                writeText(new File(target, CARRIED), "carried forward from " + source.getName() + "\n");
             } catch (Exception e) {
                 problem = e.getMessage();
             }
@@ -202,10 +198,36 @@ public class LauncherActivity extends Activity {
                 copyingWorlds = false;
                 setBusy(false);
                 openGameFolder();
-                say(failed == null ? "" : "Couldn't copy the worlds: " + failed);
+                say(failed == null ? "" : "Couldn't bring everything over: " + failed);
                 rebuild();
             });
         }).start();
+    }
+
+    /** The newest version older than `version` that has a game folder to carry forward, or null. */
+    String previousVersion(String version) {
+        int at = -1;
+        for (int i = 0; i < VERSIONS.length; i++) if (VERSIONS[i].equals(version)) at = i;
+        for (int i = at - 1; i >= 0; i--) {
+            File dir = gameDirFor(VERSIONS[i]);
+            String[] inside = dir.list();
+            if (inside != null && inside.length > 0) return VERSIONS[i];
+        }
+        return null;
+    }
+
+    /**
+     * files/touch-controls.txt belongs to the game's own Settings > Touch Controls page now, which
+     * writes it while playing. The launcher only makes it when it's missing (a fresh install), from
+     * the choices the old launcher page saved, so earlier settings carry over and are never undone.
+     */
+    void ensureTouchControls() {
+        File file = new File(getFilesDir(), "touch-controls.txt");
+        if (file.isFile()) return;
+        try {
+            writeText(file, SettingsPage.touchControlsText(prefs));
+        } catch (Exception ignored) {
+        }
     }
 
     /** Copies `from` into `to` (merging), leaving out logs and caches. */
@@ -224,18 +246,28 @@ public class LauncherActivity extends Activity {
             for (File child : children) copyTree(child, new File(to, child.getName()));
             return;
         }
+        String fileName = from.getName();
+        // Markers and half-made copies belong to the folder they're in, never carried along.
+        if (fileName.equals(CARRIED) || fileName.equals(COPIED_263) || fileName.endsWith(".af-part")) return;
         if (to.exists()) {
             ownerWritable(to, false);
             return;
         }
         to.getParentFile().mkdirs();
         byte[] buffer = new byte[1 << 16];
-        // Only `from` is read: the 26.3 originals are never written, renamed or re-permissioned.
-        try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+        // Only `from` is read: the older version's originals are never written, renamed or
+        // re-permissioned. The copy lands under a temporary name first, so a copy cut short
+        // (the app closed mid-way) is never mistaken for a finished file and is simply redone.
+        File part = new File(to.getParentFile(), to.getName() + ".af-part");
+        try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(part)) {
             int n;
             while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
         }
-        to.setLastModified(from.lastModified());
+        part.setLastModified(from.lastModified());
+        if (!part.renameTo(to)) {
+            part.delete();
+            throw new IOException("couldn't copy " + from.getName());
+        }
         // The copy is the 26.4.1 game's own: it upgrades and saves the worlds in place, so every
         // file must be the app's to write whatever the original's mode was (the native library
         // repairs older copies the same way at launch: horizon-android `repair_writable`).
@@ -472,20 +504,23 @@ public class LauncherActivity extends Activity {
 
     private View playPage() {
         boolean compact = compact() || portrait();
-        FrameLayout frame = new FrameLayout(this);
         int left = ui.dp(compact ? 22 : 50);
+        // One column, top to bottom: the greeting, the couple's art in whatever room is left, then
+        // the game version row and the picker with PLAY. Nothing is layered, so the art can never
+        // cover the controls, and the controls never sit on the characters.
+        LinearLayout column = ui.column();
+        column.setPadding(left, ui.dp(compact ? 14 : 40), left, ui.dp(compact ? 14 : 32));
 
         LinearLayout head = ui.column();
-        head.setPadding(left, ui.dp(compact ? 16 : 40), ui.dp(20), 0);
         head.addView(ui.text("Welcome back", compact ? 14 : 16, Ui.LAVENDER));
-        TextView ready = ui.bold("Ready to play?", compact ? 28 : 36, Color.WHITE);
-        ready.setPadding(0, ui.dp(4), 0, 0);
+        TextView ready = ui.bold("Ready to play?", compact ? 26 : 36, Color.WHITE);
+        ready.setPadding(0, ui.dp(2), 0, 0);
         head.addView(ready);
         status = ui.text(lastSaid, 14, Color.WHITE);
         status.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
         status.setBackground(ui.round(0xB31C1030, 10, Ui.ROW_EDGE));
         status.setVisibility(lastSaid.isEmpty() ? View.GONE : View.VISIBLE);
-        head.addView(status, ui.margins(ui.wrap(), 0, 12, 0, 0));
+        head.addView(status, ui.margins(ui.wrap(), 0, 8, 0, 0));
         String need = needs();
         if (need != null) {
             TextView notice = ui.text(need, 14, Ui.WARN);
@@ -495,35 +530,49 @@ public class LauncherActivity extends Activity {
                 if (accounts.active() == null || accounts.active().needsSignIn) signInDialog(accounts.active());
                 else go(Page.VERSIONS);
             });
-            head.addView(notice, ui.margins(ui.wrap(), 0, 12, 0, 0));
+            head.addView(notice, ui.margins(ui.wrap(), 0, 8, 0, 0));
         }
-        frame.addView(head, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        column.addView(head, ui.fill());
 
-        // The bottom row: the instance picker and PLAY.
-        DisplayMetrics m = getResources().getDisplayMetrics();
-        int contentWidth = m.widthPixels - (portrait() ? 0 : sideWidth());
+        // The two of them on the obsidian, as large as the room between the greeting and the
+        // controls allows (cut out of the approved art, so the stars behind show around them).
+        ImageView hero = new ImageView(this);
+        hero.setImageResource(R.drawable.love_hero);
+        hero.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        hero.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        column.addView(hero, ui.margins(new LinearLayout.LayoutParams(-1, 0, 1f), 0, 6, 0, 8));
+
+        // The controls: never wider than the PC's (310 dp picker + 260 dp PLAY), and on a narrow
+        // screen they share the width, so PLAY is always whole.
+        final int maxWidth = ui.dp(310 + 260 + (compact ? 12 : 20));
+        LinearLayout bottom = new LinearLayout(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int w = View.MeasureSpec.getSize(widthSpec);
+                if (View.MeasureSpec.getMode(widthSpec) == View.MeasureSpec.UNSPECIFIED || w > maxWidth) {
+                    widthSpec = View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.addView(versionSwitch(compact), ui.margins(ui.wrap(), 0, 0, 0, compact ? 8 : 10));
         int gap = ui.dp(compact ? 12 : 20);
-        int half = (contentWidth - 2 * left - gap) / 2;
-        int pickerWidth = Math.min(ui.dp(310), half);
-        int playWidth = Math.min(ui.dp(260), half);
         int height = ui.dp(compact ? 58 : 64);
-
-        LinearLayout bottom = ui.column();
-        bottom.addView(versionSwitch(compact), ui.margins(ui.wrap(), 0, 0, 0, ui.dp(compact ? 8 : 12)));
         LinearLayout bar = ui.row();
-        bottom.addView(bar);
-        bar.addView(picker(), new LinearLayout.LayoutParams(pickerWidth, height));
+        bar.addView(picker(), new LinearLayout.LayoutParams(0, height, 310f));
         playButton = ui.playButton("PLAY");
+        playButton.setSingleLine(true);
         playButton.setOnClickListener(v -> play(null, null));
         playButton.setEnabled(!busy);
-        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(playWidth, height + ui.dp(8));
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(0, height + ui.dp(4), 260f);
         pp.leftMargin = gap;
         bar.addView(playButton, pp);
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
-        bp.leftMargin = left;
-        bp.bottomMargin = ui.dp(compact ? 18 : 36);
-        frame.addView(bottom, bp);
-        return frame;
+        // Explicit full width: a default child of a wrap-content column is cut to the widest
+        // sibling (the game version row), which is what clipped PLAY on the phone.
+        bottom.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        column.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+        return column;
     }
 
     /** "Game version: 26.3 | 26.4.1", over Play: which Minecraft Play starts. */
@@ -532,7 +581,7 @@ public class LauncherActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(12), ui.dp(4), ui.dp(4), ui.dp(4));
         row.setBackground(ui.round(0xB31C1030, 12, Ui.ROW_EDGE));
-        row.addView(ui.text("Game version", compact ? 13 : 14, Ui.LAVENDER), ui.margins(ui.wrap(), 0, 0, ui.dp(10), 0));
+        row.addView(ui.text("Game version", compact ? 13 : 14, Ui.LAVENDER), ui.margins(ui.wrap(), 0, 0, 10, 0));
         String selected = selectedVersion();
         for (final String version : new String[] {OLD_VERSION, NEW_VERSION}) {
             boolean on = version.equals(selected);
@@ -824,7 +873,7 @@ public class LauncherActivity extends Activity {
                 else if (world != null && !world.isEmpty()) args.append("--quickPlaySingleplayer\n").append(world).append('\n');
                 for (String extra : splitArgs(prefs.getString("gameArgs", ""))) args.append(extra).append('\n');
                 writeText(new File(getFilesDir(), "launch-args.txt"), args.toString());
-                writeText(new File(getFilesDir(), "touch-controls.txt"), SettingsPage.touchControlsText(prefs));
+                ensureTouchControls();
                 // Read by the 26.4.1 library only (horizon-android `render_settings`).
                 writeText(new File(getFilesDir(), "render-settings.txt"), SettingsPage.renderSettingsText(prefs));
                 runOnUiThread(() -> {

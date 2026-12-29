@@ -27,8 +27,8 @@ import java.util.Locale;
 /**
  * Settings: the Ely.by accounts (add, use, refresh, remove: the PC's "Manage accounts"), the game
  * options the game takes as arguments (--render-distance, and extra arguments as the PC
- * launcher's "Game arguments"), the touch controls (written to files/touch-controls.txt, which
- * the game reads as it starts), keeping the screen on, and the last run's log with Copy, for
+ * launcher's "Game arguments"), a pointer to the in-game Touch Controls page (the game owns
+ * files/touch-controls.txt now), keeping the screen on, and the last run's log with Copy, for
  * finding out why a start failed.
  */
 final class SettingsPage {
@@ -49,7 +49,7 @@ final class SettingsPage {
         scroll.addView(list);
         accounts(list);
         game(list);
-        controls(list);
+        controlsMoved(list);
         graphics(list);
         launcher(list);
         logs(list);
@@ -282,103 +282,15 @@ final class SettingsPage {
         return MODES[0];
     }
 
-    private final List<Runnable> modeWatchers = new ArrayList<>();
-
-    private void controls(LinearLayout list) {
+    /** The touch controls are set in the game now (its Settings > Touch Controls page writes
+     * files/touch-controls.txt); the launcher only says where they went. */
+    private void controlsMoved(LinearLayout list) {
         list.addView(ui.heading("Controls"));
         LinearLayout card = ui.card();
         card.setOrientation(LinearLayout.VERTICAL);
-        modeWatchers.clear();
-
-        card.addView(ui.bold("Control style", 15, Color.WHITE));
-        card.addView(ui.text("How you move and aim with touch. Applies the next time the game starts. "
-                + "A controller plugged in still works when the game's Controllers option is on.", 12, Ui.LAVENDER));
-        LinearLayout modes = ui.column();
-        final List<Button> modeButtons = new ArrayList<>();
-        for (int i = 0; i < MODES.length; i++) {
-            final String m = MODES[i];
-            Button b = ui.button(MODE_NAMES[i], Ui.Kind.GLASS);
-            b.setOnClickListener(v -> {
-                a.prefs.edit().putString(pref("mode"), m).apply();
-                for (Runnable r : modeWatchers) r.run();
-            });
-            modeButtons.add(b);
-            modes.addView(b, ui.margins(ui.fill(), 0, 6, 0, 0));
-        }
-        modeWatchers.add(() -> {
-            String now = mode(a.prefs);
-            for (int i = 0; i < MODES.length; i++) {
-                Button b = modeButtons.get(i);
-                boolean on = MODES[i].equals(now);
-                b.setBackground(ui.ripple(on ? ui.round(0x664C2A85, 12, Ui.PILL_EDGE) : ui.round(Ui.ROW, 12, Ui.ROW_EDGE), 12));
-                b.setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            }
-        });
-        card.addView(modes, ui.margins(ui.fill(), 0, 4, 0, 10));
-
-        for (final Toggle t : TOGGLES) {
-            final LinearLayout row = ui.row();
-            LinearLayout text = ui.column();
-            text.addView(ui.bold(t.title, 15, Color.WHITE));
-            text.addView(ui.text(t.help, 12, Ui.LAVENDER));
-            row.addView(text, ui.weight());
-            final Switch sw = new Switch(a);
-            sw.setChecked(a.prefs.getBoolean(pref(t.key), t.def));
-            sw.setOnCheckedChangeListener((b, on) -> a.prefs.edit().putBoolean(pref(t.key), on).apply());
-            row.addView(sw);
-            card.addView(row, ui.margins(ui.fill(), 0, 6, 0, 6));
-            if (t.modes != null) {
-                modeWatchers.add(() -> {
-                    boolean applies = false;
-                    String now = mode(a.prefs);
-                    for (String m : t.modes) applies |= m.equals(now);
-                    sw.setEnabled(applies);
-                    row.setAlpha(applies ? 1f : 0.45f);
-                });
-            }
-        }
-
-        for (final Slider sl : SLIDERS) {
-            int value = clamp(a.prefs.getInt(pref(sl.key), sl.def), sl.min, sl.max);
-            LinearLayout head = ui.row();
-            head.addView(ui.bold(sl.title, 15, Color.WHITE), ui.weight());
-            final TextView shown = ui.text(value + "%", 13, Ui.LAVENDER);
-            head.addView(shown);
-            card.addView(head, ui.margins(ui.fill(), 0, 8, 0, 0));
-            SeekBar bar = new SeekBar(a);
-            bar.setMax(sl.max - sl.min);
-            bar.setProgress(value - sl.min);
-            bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override
-                public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-                    if (!fromUser) return;
-                    a.prefs.edit().putInt(pref(sl.key), progress + sl.min).apply();
-                    shown.setText((progress + sl.min) + "%");
-                }
-
-                @Override
-                public void onStartTrackingTouch(SeekBar s) {
-                }
-
-                @Override
-                public void onStopTrackingTouch(SeekBar s) {
-                }
-            });
-            card.addView(bar, ui.margins(ui.fill(), 0, 2, 0, 2));
-        }
-
-        Button reset = ui.button("Reset controls", Ui.Kind.GLASS);
-        reset.setOnClickListener(v -> a.confirm("Reset controls?", "Every control setting goes back to its factory value.",
-                "Reset", () -> {
-                    SharedPreferences.Editor e = a.prefs.edit();
-                    e.remove(pref("mode"));
-                    for (Toggle t : TOGGLES) e.remove(pref(t.key));
-                    for (Slider sl : SLIDERS) e.remove(pref(sl.key));
-                    e.apply();
-                    a.go(LauncherActivity.Page.SETTINGS);
-                }));
-        card.addView(reset, ui.margins(ui.wrap(), 0, 10, 0, 0));
-        for (Runnable r : modeWatchers) r.run();
+        card.addView(ui.bold("Touch controls are in the game now", 15, Color.WHITE));
+        card.addView(ui.text("Start the game and open Settings > Touch Controls to change the control style, "
+                + "buttons, sensitivity and size. Your earlier choices came along.", 12, Ui.LAVENDER));
         list.addView(card, ui.fill());
     }
 

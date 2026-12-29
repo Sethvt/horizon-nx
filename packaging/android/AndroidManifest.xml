@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Always and Forever on Android. LauncherActivity is the start screen, the PC launcher's love
-     edition (Play, Versions, Mods, Servers, Skins, Settings; Ely.by accounts), in landscape or
-     portrait; GameActivity runs the game in its own process, so the game's
+     edition (Play, Versions, Mods, Servers, Skins, Settings; Ely.by accounts), always in landscape
+     (either way up, never portrait); GameActivity runs the game in its own process, so the game's
      end never closes the launcher and every game start is a fresh process. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.alwaysandforever.love">
@@ -24,7 +24,7 @@
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
-            android:screenOrientation="fullUser"
+            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
