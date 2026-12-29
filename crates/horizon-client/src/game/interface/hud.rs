@@ -282,6 +282,12 @@ impl Game<'_> {
                     &mut |phase, batch| self.draw_screen_phase(batch, phase),
                     decorate,
                 );
+                // Always and Forever: the player's 3D skin and name on the main page.
+                if matches!(title.mode, horizon_client::title::Mode::Main)
+                    && self.title_screen_render_uncovered()
+                {
+                    self.draw_title_skin(batch);
+                }
             }
             // ScreenEvent.Render.Post over the title's own screens: a mod draws
             // over them here (a pack browser over Create New World, say), and the

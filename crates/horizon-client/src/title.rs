@@ -33,6 +33,7 @@ mod missing_biome_regions;
 mod missing_mods;
 mod onboarding;
 pub mod preset_editors;
+pub mod skin_view;
 mod splash;
 #[cfg(test)]
 mod tests;
@@ -1199,10 +1200,7 @@ impl Title {
             .collect();
         if matches!(self.mode, Mode::Main) {
             let (cw, ch) = (w.ceil(), h.ceil());
-            let notice = lang::get_or(
-                "horizon.title.not_affiliated",
-                "Not affiliated with Mojang or Microsoft",
-            );
+            let notice = lang::get_or("horizon.title.not_affiliated", "I LOVE YOU!!!");
             let tw = HudBatch::text_width(atlas, &notice).ceil();
             let rect = [cw - tw - 2.0, ch - 10.0, tw, 10.0];
             self.credits_button.set(rect);
@@ -1956,6 +1954,10 @@ impl Title {
     }
     /// The pointer moved with the button held (`mouseDragged`).
     pub fn drag(&mut self, cursor: (f32, f32), size: (f32, f32)) {
+        // Always and Forever: a drag that began on the player's model turns it.
+        if skin_view::drag(cursor.0) {
+            return;
+        }
         if let Some(rules) = self.rules.get_mut() {
             return rules.drag(cursor.1, size.1.ceil());
         }
@@ -1991,6 +1993,7 @@ impl Title {
     /// The button was released (`onRelease`). True when a Realms slider was let
     /// go, so the caller plays its down sound.
     pub fn release(&mut self) -> bool {
+        skin_view::release();
         if let Some(rules) = self.rules.get_mut() {
             rules.release();
         }
@@ -3254,6 +3257,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             || self.confirm_experiments.get_mut().is_some()
             || self.preparing
         {
+            return (Action::None, false);
+        }
+        // Always and Forever: a press on the player's model (main page) starts turning it.
+        if matches!(self.mode, Mode::Main) && skin_view::press(x, y) {
             return (Action::None, false);
         }
         let (w, h) = (size.0.ceil(), size.1.ceil());
