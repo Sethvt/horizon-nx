@@ -274,10 +274,7 @@ impl Title {
 
     pub fn draw_notice(&self, atlas: &HudAtlas, batch: &mut HudBatch, cursor: (f32, f32)) {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
-        let notice = &lang::get_or(
-            "horizon.title.not_affiliated",
-            "Not affiliated with Mojang or Microsoft",
-        );
+        let notice = &lang::get_or("horizon.title.not_affiliated", "I LOVE YOU!!!");
         // TitleScreen.init's `PlainTextButton`: the text's width wide, 10
         // high at `height - 10`; `extractContents` underlines it while
         // hovered or focused, and its press opens the credits.
@@ -308,10 +305,7 @@ impl Title {
     /// since the credits press is unreachable from the replacement.
     pub fn draw_notice_text(&self, atlas: &HudAtlas, batch: &mut HudBatch) {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
-        let notice = &lang::get_or(
-            "horizon.title.not_affiliated",
-            "Not affiliated with Mojang or Microsoft",
-        );
+        let notice = &lang::get_or("horizon.title.not_affiliated", "I LOVE YOU!!!");
         let tw = HudBatch::text_width(atlas, notice).ceil();
         let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
         batch.text_styled(
