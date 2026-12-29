@@ -21,6 +21,15 @@ jobs:
         with:
           ref: d667149af3c2d4724ef068d0547cff2774683e81
           path: game-26.3
+      # The 26.3 game stays at d667149 plus Always and Forever's later changes to it (title skin,
+      # Luvy Duvy Settings, I LOVE YOU!!!, sunset loading art): packaging/patches/game-26.3.patch.
+      # Applied to the index, then checked out, so Windows' CRLF checkout doesn't break the hunks.
+      - name: Patch the 26.3 game
+        shell: pwsh
+        run: |
+          git -C game-26.3 apply --cached --binary "${{ github.workspace }}/packaging/patches/game-26.3.patch"
+          git -C game-26.3 checkout -- .
+          git -C game-26.3 status --short
       - name: Rust
         shell: pwsh
         run: |
