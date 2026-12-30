@@ -47,15 +47,18 @@ pub fn face(skin_png: &[u8]) -> Option<Vec<[u8; 4]>> {
     if skin.width() < 64 || skin.height() < 32 {
         return None;
     }
+    // An HD skin (Ely.by allows 128x128 and up): the same layout, `k` pixels per texel.
+    let k = skin.width() / 64;
     // `doNotchTransparencyHack`, for 64x32 skins only.
     let no_hat =
-        skin.height() == 32 && (32..64).all(|x| (0..32).all(|y| skin.get_pixel(x, y).0[3] >= 128));
+        skin.height() == 32 * k
+            && (32..64).all(|x| (0..32).all(|y| skin.get_pixel(x * k, y * k).0[3] >= 128));
     let mut out = Vec::with_capacity(64);
     for y in 0..8 {
         for x in 0..8 {
-            let mut base = skin.get_pixel(8 + x, 8 + y).0;
+            let mut base = skin.get_pixel((8 + x) * k, (8 + y) * k).0;
             base[3] = 255;
-            let hat = skin.get_pixel(40 + x, 8 + y).0;
+            let hat = skin.get_pixel((40 + x) * k, (8 + y) * k).0;
             out.push(if hat[3] > 0 && !no_hat { hat } else { base });
         }
     }
@@ -83,15 +86,39 @@ fn profile_pixels(png: &[u8]) -> Option<Vec<[u8; 4]>> {
         image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
             .into_dimensions()
             .ok()?;
-    matches!(dimensions, (64, 32 | 64))
-        .then(|| face(png))
+    // 64x64 or 64x32, or an HD skin of the same shape up to 512 wide.
+    let (w, h) = dimensions;
+    let hd = matches!(w, 64 | 128 | 256 | 512) && (h == w || h * 2 == w);
+    hd.then(|| face(png))
         .flatten()
+}
+
+/// `url` as an https Ely.by skin address, when it is one: Ely.by's session server lists skins
+/// as `http://ely.by/storage/skins/<file>.png` (or on another `*.ely.by` host), which are fetched
+/// over https like Minecraft's. A path that could climb out, a query or another host is None.
+fn ely_texture(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let ely = host == "ely.by" || host.ends_with(".ely.by");
+    let clean = !path.is_empty()
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    (ely && clean && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+        .then(|| format!("https://{host}/{path}"))
 }
 
 /// `url` as an https Minecraft texture address, when it is one: the session server answers with
 /// plain http (`http://textures.minecraft.net/texture/<hash>`), and fetched as-is a network
 /// attacker could substitute the skin (and poison its cache entry). Anything else is None.
 fn https_texture(url: &str) -> Option<String> {
+    if let Some(url) = ely_texture(url) {
+        return Some(url);
+    }
     let hash = url
         .strip_prefix("https://textures.minecraft.net/texture/")
         .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"))?;

@@ -127,6 +127,14 @@ pub fn old_instance() -> Result<Instance, String> {
         instances::find_id(instances::DEFAULT).ok()
     };
     let made = instances::create(OLD_INSTANCE, from.as_ref())?;
+    // Made again empty (the player removed it): the default instance's settings come along
+    // (options, servers, Horizon's settings files, resource and shader packs), never its worlds
+    // or mods, and nothing the new folder already has is replaced.
+    if from.is_none() {
+        if let Ok(default) = instances::find_id(instances::DEFAULT) {
+            carry_settings(&default.home, &made.home);
+        }
+    }
     let _ = fs::write(
         &marker,
         format!(
@@ -192,4 +200,60 @@ pub fn import() -> Option<Result<String, String>> {
         }
     }
     chosen.or(other.filter(|r| r.is_ok()))
+}
+
+/// Settings files at a game folder's top that carry over to a new game-version folder.
+fn is_setting_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !name.ends_with(".lock")
+        && !name.ends_with(".tmp")
+        && (name.ends_with(".txt")
+            || name.ends_with(".json")
+            || name.ends_with(".toml")
+            || name.starts_with("servers.dat"))
+}
+
+/// Folders that carry over whole (file by file): the packs and their settings, not worlds or mods.
+const SETTING_DIRS: [&str; 3] = ["resourcepacks", "shaderpacks", "config"];
+
+/// Copies the settings in game folder `from` into `to` (a game-version folder just made), file by
+/// file, never replacing one `to` has. Best effort: a file that can't be copied is skipped.
+pub fn carry_settings(from: &std::path::Path, to: &std::path::Path) {
+    fn copy_missing(from: &std::path::Path, to: &std::path::Path) {
+        let Ok(entries) = fs::read_dir(from) else {
+            return;
+        };
+        let _ = fs::create_dir_all(to);
+        for entry in entries.flatten() {
+            let target = to.join(entry.file_name());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => copy_missing(&entry.path(), &target),
+                Ok(t) if t.is_file() && !target.exists() => {
+                    let _ = fs::copy(entry.path(), &target);
+                }
+                _ => {}
+            }
+        }
+    }
+    if from == to || !from.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(to);
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let target = to.join(&*name);
+        match entry.file_type() {
+            Ok(t) if t.is_file() && is_setting_file(&name) && !target.exists() => {
+                let _ = fs::copy(entry.path(), &target);
+            }
+            Ok(t) if t.is_dir() && SETTING_DIRS.contains(&&*name) => {
+                copy_missing(&entry.path(), &target)
+            }
+            _ => {}
+        }
+    }
 }

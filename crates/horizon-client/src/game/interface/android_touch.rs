@@ -22,7 +22,8 @@ use horizon_client::android_controls::{
 };
 use std::cell::RefCell;
 
-/// The launcher's control settings (Settings > Controls), written next to `launch-args.txt`.
+/// The touch control settings (Luvy Duvy Settings > Touch Controls, android_touch_page.rs; the
+/// launcher only creates the file when it is missing), next to `launch-args.txt`.
 const TOUCH_SETTINGS: &str = "touch-controls.txt";
 
 /// The touch settings the launcher wrote into the app's files folder (`HORIZON_PRIVATE`, set by
@@ -269,9 +270,14 @@ impl Game<'_> {
             .player
             .as_ref()
             .is_some_and(|p| p.flying);
+        // Luvy Duvy Settings > Touch Controls changed something: it applies now.
+        let changed = super::android_touch_page::take_changed();
         let (mut state, tap) = TOUCH.with(|t| {
             let mut t = t.borrow_mut();
             let controls = &mut t.controls;
+            if let Some(settings) = changed {
+                controls.settings = settings;
+            }
             controls.in_menu = !playing;
             controls.sneaking = sneaking;
             controls.toggle_crouch = self.settings.toggle_crouch;

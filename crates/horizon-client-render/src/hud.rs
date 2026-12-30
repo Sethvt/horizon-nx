@@ -2019,6 +2019,28 @@ impl HudAtlas {
             ));
         }
         images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
+        // Always and Forever: Seth's sunset art behind the loading overlay (`level_loading`),
+        // sampled smoothly, unless a pack brought its own.
+        if !images
+            .iter()
+            .any(|i| i.0 == crate::level_loading::LOADING_ART_SPRITE)
+            && let Ok((width, height, rgba)) =
+                decode_image_bytes(crate::level_loading::LOADING_ART_JPG)
+        {
+            images.push((
+                crate::level_loading::LOADING_ART_SPRITE.into(),
+                width,
+                height,
+                rgba,
+            ));
+            flags.insert(
+                crate::level_loading::LOADING_ART_SPRITE.to_owned(),
+                TextureFlags {
+                    blur: true,
+                    clamp: false,
+                },
+            );
+        }
         // The controller's art, unless a pack brought its own (walked above, as a mod's GUI
         // textures are).
         for image in crate::pad_glyph::images().chain(crate::mark_sprite::image()) {

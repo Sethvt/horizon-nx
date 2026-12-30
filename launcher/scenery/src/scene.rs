@@ -1048,6 +1048,22 @@ impl Render for Scene {
                         .w(px(baked.model.w as f32 * tx))
                         .h(px(baked.model.h as f32 * tx)),
                 )
+                // Seth's art, at full resolution, over the sky the texels carry on past it.
+                .children(
+                    crate::love::hero_image()
+                        .zip(crate::love::hero_place(
+                            baked.model.w as f64 * tx as f64,
+                            baked.model.h as f64 * tx as f64,
+                        ))
+                        .map(|(hero, [x, y, w, h])| {
+                            img(hero)
+                                .absolute()
+                                .left(px(x as f32))
+                                .top(px(y as f32))
+                                .w(px(w as f32))
+                                .h(px(h as f32))
+                        }),
+                )
                 .into_any_element();
         }
 

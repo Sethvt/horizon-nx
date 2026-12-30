@@ -434,6 +434,17 @@ impl Launcher {
     /// Play and its ⋯ menu (`PlayGroup`): Stop while the game runs, Update when the launcher's
     /// version has a newer one, the progress while preparing, updating or starting.
     pub(super) fn play_group(&mut self, tag: &str, ready: bool, cx: &mut Context<Self>) -> Div {
+        self.play_group_sized(tag, ready, TALL, cx)
+    }
+
+    /// `play_group`, `tall` logical pixels high (the love look's Play matches its 64 px picker).
+    pub(super) fn play_group_sized(
+        &mut self,
+        tag: &str,
+        ready: bool,
+        tall: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let accent = ui::color(self.look.accent);
         let state = self.selected_game_state();
@@ -664,7 +675,7 @@ impl Launcher {
             } else {
                 160.
             }))
-            .h(px(TALL))
+            .h(px(tall))
             .cut_straight()
             .rounded(px(radius::LARGE));
         let body = |label: SharedString, icon: &'static str| {
@@ -1021,7 +1032,7 @@ impl Launcher {
                 deferred(
                     div()
                         .absolute()
-                        .top(px(TALL + 8. - motion::POP_RISE * (1. - p)))
+                        .top(px(tall + 8. - motion::POP_RISE * (1. - p)))
                         .left_0()
                         .opacity(p.clamp(0., 1.))
                         .child(menu)

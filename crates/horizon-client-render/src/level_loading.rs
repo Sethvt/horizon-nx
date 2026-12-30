@@ -486,6 +486,34 @@ fn fill_corners(batch: &mut HudBatch, atlas: &HudAtlas, [x0, y0, x1, y1]: [i32; 
     batch.fill(atlas, left as f32, top as f32, w, h, color);
 }
 
+/// Always and Forever: Seth's art of the two of them watching a sunset (files/art/loading-sunset.png,
+/// 1024 x 472), drawn over the overlay's background in place of the Horizon logo.
+pub const LOADING_ART_JPG: &[u8] = include_bytes!("loading_sunset.jpg");
+/// Its sprite in the HUD atlas (`HudAtlas` packs it, sampled smoothly).
+pub const LOADING_ART_SPRITE: &str = "horizon/loading-sunset";
+const LOADING_ART_SIZE: (f32, f32) = (1024.0, 472.0);
+
+/// The art covering a GUI `w` x `h`, centred, at `alpha`. False when the atlas has no art.
+fn draw_loading_art(batch: &mut HudBatch, atlas: &HudAtlas, w: f32, h: f32, alpha: u8) -> bool {
+    if !atlas.sprites.contains_key(LOADING_ART_SPRITE) {
+        return false;
+    }
+    let (iw, ih) = LOADING_ART_SIZE;
+    let scale = (w / iw).max(h / ih);
+    let (dw, dh) = (iw * scale, ih * scale);
+    let tint = u32::from(alpha) << 24 | 0x00ff_ffff;
+    batch.sprite_scaled(
+        atlas,
+        LOADING_ART_SPRITE,
+        (w - dw) * 0.5,
+        (h - dh) * 0.5,
+        dw,
+        dh,
+        tint,
+    );
+    true
+}
+
 /// The overlay's plain style: black, with no logo, in place of `LoadingOverlay`'s
 /// Mojang logo on red. Colors are public ARGB.
 pub fn stock_style() -> LoadingOverlayStyle {
@@ -625,6 +653,10 @@ fn draw_brand(
         faded(style.background, background_alpha),
     );
     let (_, _, half_width, _) = logo_layout(w, h);
+    // The art fades with the background; with it, no logo.
+    if draw_loading_art(batch, atlas, w, h, background_alpha) {
+        return half_width;
+    }
     if logo_alpha != 0 {
         // Native fills record one run under `blend`; a pack's `core/gui` would add a second.
         let mut draw_logo = |tint: u32, blend| {

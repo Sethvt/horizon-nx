@@ -34,7 +34,10 @@ pub enum TitleBannerMode {
 }
 
 impl TitleBannerMode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Tilt, Self::Rust, Self::Both];
+    /// Always and Forever: only Off and Tilt are offered. Upstream's rust weathering is drawn
+    /// for the four "RUST" letters and stays off on the "ALWAYS AND FOREVER" banner (title.rs
+    /// `OXIDATION`), so Rust and Both would do nothing more than Off and Tilt.
+    pub const ALL: [Self; 2] = [Self::Off, Self::Tilt];
 
     pub const fn tilt(self) -> bool {
         matches!(self, Self::Tilt | Self::Both)

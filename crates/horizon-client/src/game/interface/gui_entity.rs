@@ -265,6 +265,30 @@ impl Game<'_> {
             .map_err(|_| GuiPlayerProfileError::BadView)
     }
 
+    /// Always and Forever: the player's own 3D skin on the title screen's main page, right of the
+    /// buttons, with their name above it like a name tag (`title::skin_view`, which turns it
+    /// when dragged). Nothing while the skin is still on its way, but the name.
+    pub(in crate::game) fn draw_title_skin(&self, batch: &mut HudBatch) {
+        let Some((rect, size, yaw)) =
+            horizon_client::title::skin_view::layout(batch.width, batch.height)
+        else {
+            return;
+        };
+        let view = GuiEntityView::new(rect, size, 0.0, GuiEntityLook::Turned { yaw, pitch: 0.0 });
+        let _ = self.native_draw_player_profile(batch, &GuiPlayerProfile::Local, view);
+        let name = self.options.player_name();
+        if name.is_empty() {
+            return;
+        }
+        let atlas = &self.gui.atlas;
+        let tw = HudBatch::text_width(atlas, &name).ceil();
+        let cx = ((rect[0] + rect[2]) / 2.0).round();
+        let (x, y) = (cx - (tw / 2.0).floor(), (rect[1] - 10.0).round());
+        // `EntityRenderer.extractNameTag`'s backdrop: black at a quarter.
+        batch.fill(atlas, x - 2.0, y - 1.0, tw + 3.0, 10.0, 0x4000_0000);
+        batch.text(atlas, &name, x, y, u32::MAX, false);
+    }
+
     fn local_profile_sprite(&self) -> Result<(String, Rect, bool), GuiPlayerProfileError> {
         if self.replay.standalone {
             return Err(GuiPlayerProfileError::Unavailable);
