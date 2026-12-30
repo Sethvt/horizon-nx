@@ -485,7 +485,7 @@ built_with = "test"
                 v.side = Some(mod_vocab::Side::Client);
                 v.api = "0.2".into();
                 v.capabilities = vec![horizon_platform::mod_package::Capability::Registries].into();
-                v.game = super::super::GAME.into();
+                v.game = super::super::played_game().into();
                 v.wasm = None;
                 v
             })
@@ -508,7 +508,7 @@ built_with = "test"
         };
         index.projects[0].versions[0].game = "26.3".into();
         assert_eq!(install(&index), "1.0.0");
-        index.projects[0].versions[0].game = super::super::GAME.into();
+        index.projects[0].versions[0].game = super::super::played_game().into();
         assert_eq!(install(&index), "2.0.0");
         index.projects[0].versions[0].game = "26.3".into();
         let p = &index.projects[0];
@@ -821,7 +821,7 @@ built_with = "test"
             assert_eq!(report, Report::default());
         });
         // Nor does a file that can't be kept pass for a version that doesn't load.
-        index.projects[0].versions[1].game = crate::browser::horizon::GAME.into();
+        index.projects[0].versions[1].game = crate::browser::played_game().into();
         fs::create_dir_all(home.join("mod-browser")).unwrap();
         fs::write(home.join("mod-browser/replaced"), "in the way").unwrap();
         on_build(dir.path(), OLD, || {

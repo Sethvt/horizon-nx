@@ -1,7 +1,7 @@
 //! What the browser shows beyond a search hit: a project's page (description, gallery, links,
 //! authors) and the search's filters (categories, loader, game version, environment, sort), with
 //! the lists of values each source offers for them. Data only: `mods_page` draws it.
-use super::{Kind, GAME};
+use super::{played_game, Kind};
 use serde_json::Value;
 
 /// How results are ordered.
@@ -131,7 +131,7 @@ impl Filters {
     }
     /// A game version other than the one Horizon plays was asked for.
     pub fn other_version(&self) -> bool {
-        self.game_version.as_deref().is_some_and(|v| v != GAME)
+        self.game_version.as_deref().is_some_and(|v| v != played_game())
     }
 }
 

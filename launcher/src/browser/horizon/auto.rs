@@ -522,7 +522,7 @@ fn run_until(
         // Only a version with code, or made for another Minecraft, can turn out not to load: what
         // loads is asked before anything is tried, so every failure after it is a real one.
         let mut v = v;
-        if v.wasm.is_some() || v.game != super::GAME || runs_code(home, &entry) {
+        if v.wasm.is_some() || v.game != super::played_game() || runs_code(home, &entry) {
             match better(index, files, p, &entry, home) {
                 Better::None => continue,
                 Better::Newer(next) => v = next,

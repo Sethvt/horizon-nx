@@ -618,7 +618,7 @@ impl Browser {
                 if selected.is_none() {
                     groups[2].push(tr("Selected build").to_owned());
                 }
-                let blocked = v.game != GAME
+                let blocked = v.game != played_game()
                     || !v.capabilities.unknown().is_empty()
                     || self.loaded.index.revoked(&p.id, &v.file.sha256).is_some();
                 for (id, label) in &builds {

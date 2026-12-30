@@ -159,6 +159,11 @@ impl Launcher {
         self.settings.instance =
             (instance.kind != InstanceKind::Default).then(|| instance.id.clone());
         self.save_settings();
+        // The mod browser offers what this instance's game version takes (26.3 or 26.4.1).
+        horizon_launcher::browser::play(
+            horizon_launcher::bundled_game::version_of(instance)
+                .unwrap_or(horizon_launcher::bundled_game::NEW),
+        );
     }
 
     /// A texture from the selected version's prepared files, its first frame, drawn as pixels.
