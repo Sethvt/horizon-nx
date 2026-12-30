@@ -1,3 +1,18 @@
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index b2f0c78d..4dc227ae 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -392,9 +392,7 @@ pub const LOD_DEFAULT_CHUNKS: u32 = 64;
+ pub const LOD_DEFAULT_CHUNKS: u32 = 512;
+ /// The farthest the LOD Distance slider and the file go, in chunks: far tiles'
+ /// memory and meshing grow with the area, which a phone's budget can't hold.
+-#[cfg(target_os = "android")]
+-pub const LOD_MAX_SETTING: u32 = 256;
+-#[cfg(not(target_os = "android"))]
++// Always and Forever: the same on Android as on a PC (was 256 on Android).
+ pub const LOD_MAX_SETTING: u32 = 2048;
+ /// The nearest the switch turns far terrain on at.
+ pub const LOD_MIN_SETTING: u32 = 16;
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 index 16d7a9b2..53dc54c0 100644
 --- a/crates/horizon-client-render/src/hud.rs

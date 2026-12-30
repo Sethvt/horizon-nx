@@ -390,11 +390,8 @@ pub enum Overlay {
 pub const LOD_DEFAULT_CHUNKS: u32 = 64;
 #[cfg(not(target_os = "android"))]
 pub const LOD_DEFAULT_CHUNKS: u32 = 512;
-/// The farthest the LOD Distance slider and the file go, in chunks: far tiles'
-/// memory and meshing grow with the area, which a phone's budget can't hold.
-#[cfg(target_os = "android")]
-pub const LOD_MAX_SETTING: u32 = 256;
-#[cfg(not(target_os = "android"))]
+/// The farthest the LOD Distance slider and the file go, in chunks. Always and Forever: the same
+/// on Android as on a PC (was 256 on Android).
 pub const LOD_MAX_SETTING: u32 = 2048;
 /// The nearest the switch turns far terrain on at.
 pub const LOD_MIN_SETTING: u32 = 16;
