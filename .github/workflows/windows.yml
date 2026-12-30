@@ -28,6 +28,7 @@ jobs:
         shell: pwsh
         run: |
           git -C game-26.3 apply --cached --binary "${{ github.workspace }}/packaging/patches/game-26.3.patch"
+          if ($LASTEXITCODE -ne 0) { throw "The 26.3 game patch did not apply" }
           git -C game-26.3 checkout -- .
           git -C game-26.3 status --short
       - name: Rust

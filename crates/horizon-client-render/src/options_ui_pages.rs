@@ -155,6 +155,19 @@ impl OptionsUi {
         }
     }
 
+    /// Always and Forever: the entries of the pages registered for Options > Controls, one
+    /// full-width button each, under the controller page's.
+    pub(super) fn controls_entries(&self, rows: &mut Vec<Row>) {
+        for (i, page) in registered().iter().enumerate() {
+            if page.place() == added::Place::Controls {
+                rows.push(Row::Buttons(
+                    button(0.0, 0.0, 310.0, tr(page.title()), Act::Push(Page::Added(i))),
+                    None,
+                ));
+            }
+        }
+    }
+
     pub(super) fn bind_page_key(&mut self, value: String) -> Vec<Event> {
         let Some((i, k)) = self.selected_page_key.take() else {
             return Vec::new();

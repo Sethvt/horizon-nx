@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 16d7a9b2d0..53dc54c0aa 100644
+index 16d7a9b2..53dc54c0 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
 @@ -1857,6 +1857,28 @@ impl HudAtlas {
@@ -32,7 +32,7 @@ index 16d7a9b2d0..53dc54c0aa 100644
          // textures are).
          for image in crate::pad_glyph::images().chain(crate::mark_sprite::image()) {
 diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
-index cae9b946d3..3aa2af837e 100644
+index cae9b946..3aa2af83 100644
 --- a/crates/horizon-client-render/src/level_loading.rs
 +++ b/crates/horizon-client-render/src/level_loading.rs
 @@ -441,6 +441,33 @@ pub fn draw(
@@ -1643,8 +1643,45 @@ Jbv7n{|Jex7PX7P^
 literal 0
 HcmV?d00001
 
+diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
+index d44b2764..dbbccb00 100644
+--- a/crates/horizon-client-render/src/options_ui.rs
++++ b/crates/horizon-client-render/src/options_ui.rs
+@@ -3148,6 +3148,8 @@ impl OptionsUi {
+                     ),
+                     None,
+                 ));
++                // Always and Forever: pages registered for Controls (Touch Controls on Android).
++                self.controls_entries(&mut rows);
+                 self.filter_option_rows(rows)
+             }
+             Page::Mouse => pairs(MOUSE_OPTIONS),
+diff --git a/crates/horizon-client-render/src/options_ui_pages.rs b/crates/horizon-client-render/src/options_ui_pages.rs
+index 5c4957fc..348dff70 100644
+--- a/crates/horizon-client-render/src/options_ui_pages.rs
++++ b/crates/horizon-client-render/src/options_ui_pages.rs
+@@ -257,6 +257,19 @@ impl OptionsUi {
+         }
+     }
+ 
++    /// Always and Forever: the entries of the pages registered for Options > Controls, one
++    /// full-width button each, under the controller page's.
++    pub(super) fn controls_entries(&self, rows: &mut Vec<Row>) {
++        for (i, page) in registered().iter().enumerate() {
++            if page.place() == added::Place::Controls {
++                rows.push(Row::Buttons(
++                    button(0.0, 0.0, 310.0, tr(page.title()), Act::Push(Page::Added(i))),
++                    None,
++                ));
++            }
++        }
++    }
++
+     pub(super) fn bind_page_key(&mut self, value: String) -> Vec<Event> {
+         let Some((i, k)) = self.selected_page_key.take() else {
+             return Vec::new();
 diff --git a/crates/horizon-client/assets/horizon/lang/af_za.json b/crates/horizon-client/assets/horizon/lang/af_za.json
-index 2f054eb7b6..af0bd74917 100644
+index 2f054eb7..af0bd749 100644
 --- a/crates/horizon-client/assets/horizon/lang/af_za.json
 +++ b/crates/horizon-client/assets/horizon/lang/af_za.json
 @@ -597,7 +597,7 @@
@@ -1675,7 +1712,7 @@ index 2f054eb7b6..af0bd74917 100644
    "horizon.options.block_vibration": "Haptiese terugvoer van Bedrock",
    "horizon.options.impulse_triggers": "Impulssnellers",
 diff --git a/crates/horizon-client/assets/horizon/lang/ar_sa.json b/crates/horizon-client/assets/horizon/lang/ar_sa.json
-index f6883ce25b..b9f5a09e22 100644
+index f6883ce2..b9f5a09e 100644
 --- a/crates/horizon-client/assets/horizon/lang/ar_sa.json
 +++ b/crates/horizon-client/assets/horizon/lang/ar_sa.json
 @@ -597,7 +597,7 @@
@@ -1706,7 +1743,7 @@ index f6883ce25b..b9f5a09e22 100644
    "horizon.options.block_vibration": "التغذية الراجعة اللمسية من Bedrock",
    "horizon.options.impulse_triggers": "أزرار الزناد النبضية",
 diff --git a/crates/horizon-client/assets/horizon/lang/az_az.json b/crates/horizon-client/assets/horizon/lang/az_az.json
-index dcc68dab3a..180fd0c03a 100644
+index dcc68dab..180fd0c0 100644
 --- a/crates/horizon-client/assets/horizon/lang/az_az.json
 +++ b/crates/horizon-client/assets/horizon/lang/az_az.json
 @@ -597,7 +597,7 @@
@@ -1737,7 +1774,7 @@ index dcc68dab3a..180fd0c03a 100644
    "horizon.options.block_vibration": "Bedrock-dan haptik əks əlaqə",
    "horizon.options.impulse_triggers": "İmpuls tetikləri",
 diff --git a/crates/horizon-client/assets/horizon/lang/ba_ru.json b/crates/horizon-client/assets/horizon/lang/ba_ru.json
-index 777eb632c0..877986c4a6 100644
+index 777eb632..877986c4 100644
 --- a/crates/horizon-client/assets/horizon/lang/ba_ru.json
 +++ b/crates/horizon-client/assets/horizon/lang/ba_ru.json
 @@ -597,7 +597,7 @@
@@ -1768,7 +1805,7 @@ index 777eb632c0..877986c4a6 100644
    "horizon.options.block_vibration": "Bedrockтан һаптик кире бәйләнеш",
    "horizon.options.impulse_triggers": "Импульс триггерҙары",
 diff --git a/crates/horizon-client/assets/horizon/lang/be_by.json b/crates/horizon-client/assets/horizon/lang/be_by.json
-index 786c7d7f66..9f51b85236 100644
+index 786c7d7f..9f51b852 100644
 --- a/crates/horizon-client/assets/horizon/lang/be_by.json
 +++ b/crates/horizon-client/assets/horizon/lang/be_by.json
 @@ -597,7 +597,7 @@
@@ -1799,7 +1836,7 @@ index 786c7d7f66..9f51b85236 100644
    "horizon.options.block_vibration": "Гаптычны водгук ад Bedrock",
    "horizon.options.impulse_triggers": "Імпульсныя трыгеры",
 diff --git a/crates/horizon-client/assets/horizon/lang/bg_bg.json b/crates/horizon-client/assets/horizon/lang/bg_bg.json
-index e84f96e837..2fcc46f17d 100644
+index e84f96e8..2fcc46f1 100644
 --- a/crates/horizon-client/assets/horizon/lang/bg_bg.json
 +++ b/crates/horizon-client/assets/horizon/lang/bg_bg.json
 @@ -597,7 +597,7 @@
@@ -1830,7 +1867,7 @@ index e84f96e837..2fcc46f17d 100644
    "horizon.options.block_vibration": "Хаптична обратна връзка от Bedrock",
    "horizon.options.impulse_triggers": "Импулсни спусъци",
 diff --git a/crates/horizon-client/assets/horizon/lang/br_fr.json b/crates/horizon-client/assets/horizon/lang/br_fr.json
-index 49a8076774..c348e2535b 100644
+index 49a80767..c348e253 100644
 --- a/crates/horizon-client/assets/horizon/lang/br_fr.json
 +++ b/crates/horizon-client/assets/horizon/lang/br_fr.json
 @@ -597,7 +597,7 @@
@@ -1861,7 +1898,7 @@ index 49a8076774..c348e2535b 100644
    "horizon.options.block_vibration": "Adlakaat haptek eus Bedrock",
    "horizon.options.impulse_triggers": "Tarzhoù impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/bs_ba.json b/crates/horizon-client/assets/horizon/lang/bs_ba.json
-index 109a4512ae..c9d2fba4ea 100644
+index 109a4512..c9d2fba4 100644
 --- a/crates/horizon-client/assets/horizon/lang/bs_ba.json
 +++ b/crates/horizon-client/assets/horizon/lang/bs_ba.json
 @@ -597,7 +597,7 @@
@@ -1892,7 +1929,7 @@ index 109a4512ae..c9d2fba4ea 100644
    "horizon.options.block_vibration": "Haptička povratna informacija iz Bedrocka",
    "horizon.options.impulse_triggers": "Impulsni triggeri",
 diff --git a/crates/horizon-client/assets/horizon/lang/ca_es.json b/crates/horizon-client/assets/horizon/lang/ca_es.json
-index 3936de1fe0..39d4f44833 100644
+index 3936de1f..39d4f448 100644
 --- a/crates/horizon-client/assets/horizon/lang/ca_es.json
 +++ b/crates/horizon-client/assets/horizon/lang/ca_es.json
 @@ -597,7 +597,7 @@
@@ -1923,7 +1960,7 @@ index 3936de1fe0..39d4f44833 100644
    "horizon.options.block_vibration": "Resposta hàptica de Bedrock",
    "horizon.options.impulse_triggers": "Gatells d'impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/cs_cz.json b/crates/horizon-client/assets/horizon/lang/cs_cz.json
-index 4aacd87e17..559fb7aced 100644
+index 4aacd87e..559fb7ac 100644
 --- a/crates/horizon-client/assets/horizon/lang/cs_cz.json
 +++ b/crates/horizon-client/assets/horizon/lang/cs_cz.json
 @@ -597,7 +597,7 @@
@@ -1954,7 +1991,7 @@ index 4aacd87e17..559fb7aced 100644
    "horizon.options.block_vibration": "Haptická odezva z Bedrocku",
    "horizon.options.impulse_triggers": "Impulzní spouště",
 diff --git a/crates/horizon-client/assets/horizon/lang/cv_cu.json b/crates/horizon-client/assets/horizon/lang/cv_cu.json
-index 3dbc2ed0e4..a95b63b7e1 100644
+index 3dbc2ed0..a95b63b7 100644
 --- a/crates/horizon-client/assets/horizon/lang/cv_cu.json
 +++ b/crates/horizon-client/assets/horizon/lang/cv_cu.json
 @@ -597,7 +597,7 @@
@@ -1985,7 +2022,7 @@ index 3dbc2ed0e4..a95b63b7e1 100644
    "horizon.options.block_vibration": "Bedrockран хаптик калаҫу",
    "horizon.options.impulse_triggers": "Импульс триггерĕсем",
 diff --git a/crates/horizon-client/assets/horizon/lang/cy_gb.json b/crates/horizon-client/assets/horizon/lang/cy_gb.json
-index 7c9a07cd7a..c4e956a16e 100644
+index 7c9a07cd..c4e956a1 100644
 --- a/crates/horizon-client/assets/horizon/lang/cy_gb.json
 +++ b/crates/horizon-client/assets/horizon/lang/cy_gb.json
 @@ -597,7 +597,7 @@
@@ -2016,7 +2053,7 @@ index 7c9a07cd7a..c4e956a16e 100644
    "horizon.options.block_vibration": "Adborth haptig o Bedrock",
    "horizon.options.impulse_triggers": "Trigolion byrlym",
 diff --git a/crates/horizon-client/assets/horizon/lang/da_dk.json b/crates/horizon-client/assets/horizon/lang/da_dk.json
-index e61989afa2..08db796105 100644
+index e61989af..08db7961 100644
 --- a/crates/horizon-client/assets/horizon/lang/da_dk.json
 +++ b/crates/horizon-client/assets/horizon/lang/da_dk.json
 @@ -597,7 +597,7 @@
@@ -2047,7 +2084,7 @@ index e61989afa2..08db796105 100644
    "horizon.options.block_vibration": "Haptisk feedback fra Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggere",
 diff --git a/crates/horizon-client/assets/horizon/lang/de_de.json b/crates/horizon-client/assets/horizon/lang/de_de.json
-index af47e4f16e..e6a460ba24 100644
+index af47e4f1..e6a460ba 100644
 --- a/crates/horizon-client/assets/horizon/lang/de_de.json
 +++ b/crates/horizon-client/assets/horizon/lang/de_de.json
 @@ -152,7 +152,7 @@
@@ -2078,7 +2115,7 @@ index af47e4f16e..e6a460ba24 100644
    "horizon.extras.header.inventory": "Inventar",
    "horizon.extras.header.multiplayer": "Mehrspieler",
 diff --git a/crates/horizon-client/assets/horizon/lang/el_gr.json b/crates/horizon-client/assets/horizon/lang/el_gr.json
-index f40f0ccf88..90346562a7 100644
+index f40f0ccf..90346562 100644
 --- a/crates/horizon-client/assets/horizon/lang/el_gr.json
 +++ b/crates/horizon-client/assets/horizon/lang/el_gr.json
 @@ -597,7 +597,7 @@
@@ -2109,7 +2146,7 @@ index f40f0ccf88..90346562a7 100644
    "horizon.options.block_vibration": "Απτική ανάδραση από το Bedrock",
    "horizon.options.impulse_triggers": "Σκανδάλες παλμού",
 diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
-index 0734c78b1f..32d18e7489 100644
+index 0734c78b..32d18e74 100644
 --- a/crates/horizon-client/assets/horizon/lang/en_us.json
 +++ b/crates/horizon-client/assets/horizon/lang/en_us.json
 @@ -254,7 +254,7 @@
@@ -2140,7 +2177,7 @@ index 0734c78b1f..32d18e7489 100644
    "horizon.extras.header.inventory": "Inventory",
    "horizon.extras.header.chat": "Chat",
 diff --git a/crates/horizon-client/assets/horizon/lang/eo_uy.json b/crates/horizon-client/assets/horizon/lang/eo_uy.json
-index 67e1264f46..23ad0d70f3 100644
+index 67e1264f..23ad0d70 100644
 --- a/crates/horizon-client/assets/horizon/lang/eo_uy.json
 +++ b/crates/horizon-client/assets/horizon/lang/eo_uy.json
 @@ -597,7 +597,7 @@
@@ -2171,7 +2208,7 @@ index 67e1264f46..23ad0d70f3 100644
    "horizon.options.block_vibration": "Hapta reago de Bedrock",
    "horizon.options.impulse_triggers": "Impulsaj ellasiloj",
 diff --git a/crates/horizon-client/assets/horizon/lang/es_es.json b/crates/horizon-client/assets/horizon/lang/es_es.json
-index 8c9b3e6036..e62c29601c 100644
+index 8c9b3e60..e62c2960 100644
 --- a/crates/horizon-client/assets/horizon/lang/es_es.json
 +++ b/crates/horizon-client/assets/horizon/lang/es_es.json
 @@ -597,7 +597,7 @@
@@ -2202,7 +2239,7 @@ index 8c9b3e6036..e62c29601c 100644
    "horizon.options.block_vibration": "Respuesta háptica de Bedrock",
    "horizon.options.impulse_triggers": "Gatillos de impulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/et_ee.json b/crates/horizon-client/assets/horizon/lang/et_ee.json
-index ded18bd1ca..949f7cda3f 100644
+index ded18bd1..949f7cda 100644
 --- a/crates/horizon-client/assets/horizon/lang/et_ee.json
 +++ b/crates/horizon-client/assets/horizon/lang/et_ee.json
 @@ -597,7 +597,7 @@
@@ -2233,7 +2270,7 @@ index ded18bd1ca..949f7cda3f 100644
    "horizon.options.block_vibration": "Bedrocki haptiline tagasiside",
    "horizon.options.impulse_triggers": "Impulsspäästikud",
 diff --git a/crates/horizon-client/assets/horizon/lang/eu_es.json b/crates/horizon-client/assets/horizon/lang/eu_es.json
-index 364e6fd804..5feb37a15f 100644
+index 364e6fd8..5feb37a1 100644
 --- a/crates/horizon-client/assets/horizon/lang/eu_es.json
 +++ b/crates/horizon-client/assets/horizon/lang/eu_es.json
 @@ -597,7 +597,7 @@
@@ -2264,7 +2301,7 @@ index 364e6fd804..5feb37a15f 100644
    "horizon.options.block_vibration": "Bedrocken erantzun haptikoa",
    "horizon.options.impulse_triggers": "Bultzada-gakoak",
 diff --git a/crates/horizon-client/assets/horizon/lang/fa_ir.json b/crates/horizon-client/assets/horizon/lang/fa_ir.json
-index fae984f2b6..82f4f692ef 100644
+index fae984f2..82f4f692 100644
 --- a/crates/horizon-client/assets/horizon/lang/fa_ir.json
 +++ b/crates/horizon-client/assets/horizon/lang/fa_ir.json
 @@ -597,7 +597,7 @@
@@ -2295,7 +2332,7 @@ index fae984f2b6..82f4f692ef 100644
    "horizon.options.block_vibration": "بازخورد لمسی از Bedrock",
    "horizon.options.impulse_triggers": "ماشه‌های ضربه‌ای",
 diff --git a/crates/horizon-client/assets/horizon/lang/fi_fi.json b/crates/horizon-client/assets/horizon/lang/fi_fi.json
-index 3c0381b3f2..2280200d11 100644
+index 3c0381b3..2280200d 100644
 --- a/crates/horizon-client/assets/horizon/lang/fi_fi.json
 +++ b/crates/horizon-client/assets/horizon/lang/fi_fi.json
 @@ -597,7 +597,7 @@
@@ -2326,7 +2363,7 @@ index 3c0381b3f2..2280200d11 100644
    "horizon.options.block_vibration": "Bedrockin haptinen palaute",
    "horizon.options.impulse_triggers": "Impulssiliipaisimet",
 diff --git a/crates/horizon-client/assets/horizon/lang/fil_ph.json b/crates/horizon-client/assets/horizon/lang/fil_ph.json
-index 67e549aa7a..c6f7892902 100644
+index 67e549aa..c6f78929 100644
 --- a/crates/horizon-client/assets/horizon/lang/fil_ph.json
 +++ b/crates/horizon-client/assets/horizon/lang/fil_ph.json
 @@ -597,7 +597,7 @@
@@ -2357,7 +2394,7 @@ index 67e549aa7a..c6f7892902 100644
    "horizon.options.block_vibration": "Haptic na feedback mula sa Bedrock",
    "horizon.options.impulse_triggers": "Impulse triggers",
 diff --git a/crates/horizon-client/assets/horizon/lang/fo_fo.json b/crates/horizon-client/assets/horizon/lang/fo_fo.json
-index e7f81e51a9..9a1aa82cfe 100644
+index e7f81e51..9a1aa82c 100644
 --- a/crates/horizon-client/assets/horizon/lang/fo_fo.json
 +++ b/crates/horizon-client/assets/horizon/lang/fo_fo.json
 @@ -597,7 +597,7 @@
@@ -2388,7 +2425,7 @@ index e7f81e51a9..9a1aa82cfe 100644
    "horizon.options.block_vibration": "Haptisk afturmelding frá Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggarar",
 diff --git a/crates/horizon-client/assets/horizon/lang/fr_fr.json b/crates/horizon-client/assets/horizon/lang/fr_fr.json
-index 613685daca..8d1758e361 100644
+index 613685da..8d1758e3 100644
 --- a/crates/horizon-client/assets/horizon/lang/fr_fr.json
 +++ b/crates/horizon-client/assets/horizon/lang/fr_fr.json
 @@ -602,7 +602,7 @@
@@ -2419,7 +2456,7 @@ index 613685daca..8d1758e361 100644
    "horizon.options.block_vibration": "Retour haptique de Bedrock",
    "horizon.options.impulse_triggers": "Gâchettes à impulsion",
 diff --git a/crates/horizon-client/assets/horizon/lang/fur_it.json b/crates/horizon-client/assets/horizon/lang/fur_it.json
-index 2ff6425045..d4a397786b 100644
+index 2ff64250..d4a39778 100644
 --- a/crates/horizon-client/assets/horizon/lang/fur_it.json
 +++ b/crates/horizon-client/assets/horizon/lang/fur_it.json
 @@ -597,7 +597,7 @@
@@ -2450,7 +2487,7 @@ index 2ff6425045..d4a397786b 100644
    "horizon.options.block_vibration": "Rispueste atiche di Bedrock",
    "horizon.options.impulse_triggers": "Grillets a impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/fy_nl.json b/crates/horizon-client/assets/horizon/lang/fy_nl.json
-index e67943328d..cdf3590dce 100644
+index e6794332..cdf3590d 100644
 --- a/crates/horizon-client/assets/horizon/lang/fy_nl.json
 +++ b/crates/horizon-client/assets/horizon/lang/fy_nl.json
 @@ -597,7 +597,7 @@
@@ -2481,7 +2518,7 @@ index e67943328d..cdf3590dce 100644
    "horizon.options.block_vibration": "Haptyske feedback fan Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggers",
 diff --git a/crates/horizon-client/assets/horizon/lang/ga_ie.json b/crates/horizon-client/assets/horizon/lang/ga_ie.json
-index 8dba497008..8315ca5c65 100644
+index 8dba4970..8315ca5c 100644
 --- a/crates/horizon-client/assets/horizon/lang/ga_ie.json
 +++ b/crates/horizon-client/assets/horizon/lang/ga_ie.json
 @@ -597,7 +597,7 @@
@@ -2512,7 +2549,7 @@ index 8dba497008..8315ca5c65 100644
    "horizon.options.block_vibration": "Aiseolas haptach ó Bedrock",
    "horizon.options.impulse_triggers": "Truicirí spreagtha",
 diff --git a/crates/horizon-client/assets/horizon/lang/gd_gb.json b/crates/horizon-client/assets/horizon/lang/gd_gb.json
-index 1d97e551bf..ff49b67724 100644
+index 1d97e551..ff49b677 100644
 --- a/crates/horizon-client/assets/horizon/lang/gd_gb.json
 +++ b/crates/horizon-client/assets/horizon/lang/gd_gb.json
 @@ -597,7 +597,7 @@
@@ -2543,7 +2580,7 @@ index 1d97e551bf..ff49b67724 100644
    "horizon.options.block_vibration": "Fios-air-ais haptach bho Bedrock",
    "horizon.options.impulse_triggers": "Truicearan brosnachaidh",
 diff --git a/crates/horizon-client/assets/horizon/lang/gl_es.json b/crates/horizon-client/assets/horizon/lang/gl_es.json
-index 4606a09e9c..4b39ae7f56 100644
+index 4606a09e..4b39ae7f 100644
 --- a/crates/horizon-client/assets/horizon/lang/gl_es.json
 +++ b/crates/horizon-client/assets/horizon/lang/gl_es.json
 @@ -597,7 +597,7 @@
@@ -2574,7 +2611,7 @@ index 4606a09e9c..4b39ae7f56 100644
    "horizon.options.block_vibration": "Resposta háptica de Bedrock",
    "horizon.options.impulse_triggers": "Gatillos de impulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/haw_us.json b/crates/horizon-client/assets/horizon/lang/haw_us.json
-index 710c5e2188..41ee494258 100644
+index 710c5e21..41ee4942 100644
 --- a/crates/horizon-client/assets/horizon/lang/haw_us.json
 +++ b/crates/horizon-client/assets/horizon/lang/haw_us.json
 @@ -597,7 +597,7 @@
@@ -2605,7 +2642,7 @@ index 710c5e2188..41ee494258 100644
    "horizon.options.block_vibration": "Pili haptika mai Bedrock",
    "horizon.options.impulse_triggers": "Nā puʻupuʻu hoʻopā",
 diff --git a/crates/horizon-client/assets/horizon/lang/he_il.json b/crates/horizon-client/assets/horizon/lang/he_il.json
-index 1023687a58..ecb6ab3f4d 100644
+index 1023687a..ecb6ab3f 100644
 --- a/crates/horizon-client/assets/horizon/lang/he_il.json
 +++ b/crates/horizon-client/assets/horizon/lang/he_il.json
 @@ -597,7 +597,7 @@
@@ -2636,7 +2673,7 @@ index 1023687a58..ecb6ab3f4d 100644
    "horizon.options.block_vibration": "משוב הפטי מ-Bedrock",
    "horizon.options.impulse_triggers": "הדקים אימפולסיביים",
 diff --git a/crates/horizon-client/assets/horizon/lang/hi_in.json b/crates/horizon-client/assets/horizon/lang/hi_in.json
-index b3d580b734..8c46a807ff 100644
+index b3d580b7..8c46a807 100644
 --- a/crates/horizon-client/assets/horizon/lang/hi_in.json
 +++ b/crates/horizon-client/assets/horizon/lang/hi_in.json
 @@ -597,7 +597,7 @@
@@ -2667,7 +2704,7 @@ index b3d580b734..8c46a807ff 100644
    "horizon.options.block_vibration": "Bedrock से हैप्टिक फ़ीडबैक",
    "horizon.options.impulse_triggers": "इम्पल्स ट्रिगर",
 diff --git a/crates/horizon-client/assets/horizon/lang/hr_hr.json b/crates/horizon-client/assets/horizon/lang/hr_hr.json
-index 5a4e5713b5..ed723e9015 100644
+index 5a4e5713..ed723e90 100644
 --- a/crates/horizon-client/assets/horizon/lang/hr_hr.json
 +++ b/crates/horizon-client/assets/horizon/lang/hr_hr.json
 @@ -597,7 +597,7 @@
@@ -2698,7 +2735,7 @@ index 5a4e5713b5..ed723e9015 100644
    "horizon.options.block_vibration": "Haptička povratna informacija iz Bedrocka",
    "horizon.options.impulse_triggers": "Impulsni okidači",
 diff --git a/crates/horizon-client/assets/horizon/lang/hu_hu.json b/crates/horizon-client/assets/horizon/lang/hu_hu.json
-index cf2eefbccd..e427cef0f0 100644
+index cf2eefbc..e427cef0 100644
 --- a/crates/horizon-client/assets/horizon/lang/hu_hu.json
 +++ b/crates/horizon-client/assets/horizon/lang/hu_hu.json
 @@ -597,7 +597,7 @@
@@ -2729,7 +2766,7 @@ index cf2eefbccd..e427cef0f0 100644
    "horizon.options.block_vibration": "Haptikus visszajelzés a Bedrockból",
    "horizon.options.impulse_triggers": "Impulzus ravaszok",
 diff --git a/crates/horizon-client/assets/horizon/lang/hy_am.json b/crates/horizon-client/assets/horizon/lang/hy_am.json
-index 4ca94cd63a..3f6451276a 100644
+index 4ca94cd6..3f645127 100644
 --- a/crates/horizon-client/assets/horizon/lang/hy_am.json
 +++ b/crates/horizon-client/assets/horizon/lang/hy_am.json
 @@ -597,7 +597,7 @@
@@ -2760,7 +2797,7 @@ index 4ca94cd63a..3f6451276a 100644
    "horizon.options.block_vibration": "Հապտիկ արձագանք Bedrock-ից",
    "horizon.options.impulse_triggers": "Իմպուլսային ձգաններ",
 diff --git a/crates/horizon-client/assets/horizon/lang/id_id.json b/crates/horizon-client/assets/horizon/lang/id_id.json
-index ca2168a14c..b70219be55 100644
+index ca2168a1..b70219be 100644
 --- a/crates/horizon-client/assets/horizon/lang/id_id.json
 +++ b/crates/horizon-client/assets/horizon/lang/id_id.json
 @@ -597,7 +597,7 @@
@@ -2791,7 +2828,7 @@ index ca2168a14c..b70219be55 100644
    "horizon.options.block_vibration": "Umpan balik haptik dari Bedrock",
    "horizon.options.impulse_triggers": "Pemicu impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/ig_ng.json b/crates/horizon-client/assets/horizon/lang/ig_ng.json
-index c9446be7d1..d02bd482a4 100644
+index c9446be7..d02bd482 100644
 --- a/crates/horizon-client/assets/horizon/lang/ig_ng.json
 +++ b/crates/horizon-client/assets/horizon/lang/ig_ng.json
 @@ -597,7 +597,7 @@
@@ -2822,7 +2859,7 @@ index c9446be7d1..d02bd482a4 100644
    "horizon.options.block_vibration": "Nzaghachi haptic si Bedrock",
    "horizon.options.impulse_triggers": "Ihe mkpalite mmetụ",
 diff --git a/crates/horizon-client/assets/horizon/lang/is_is.json b/crates/horizon-client/assets/horizon/lang/is_is.json
-index cec7b9e919..6602bae9f0 100644
+index cec7b9e9..6602bae9 100644
 --- a/crates/horizon-client/assets/horizon/lang/is_is.json
 +++ b/crates/horizon-client/assets/horizon/lang/is_is.json
 @@ -597,7 +597,7 @@
@@ -2853,7 +2890,7 @@ index cec7b9e919..6602bae9f0 100644
    "horizon.options.block_vibration": "Haptic endurgjöf frá Bedrock",
    "horizon.options.impulse_triggers": "Púlsgikkar",
 diff --git a/crates/horizon-client/assets/horizon/lang/it_it.json b/crates/horizon-client/assets/horizon/lang/it_it.json
-index 7bf8ca0721..f251c48592 100644
+index 7bf8ca07..f251c485 100644
 --- a/crates/horizon-client/assets/horizon/lang/it_it.json
 +++ b/crates/horizon-client/assets/horizon/lang/it_it.json
 @@ -597,7 +597,7 @@
@@ -2884,7 +2921,7 @@ index 7bf8ca0721..f251c48592 100644
    "horizon.options.block_vibration": "Risposta aptica da Bedrock",
    "horizon.options.impulse_triggers": "Grilletto a impulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/ja_jp.json b/crates/horizon-client/assets/horizon/lang/ja_jp.json
-index 7ae8d63d5c..8390d9e866 100644
+index 7ae8d63d..8390d9e8 100644
 --- a/crates/horizon-client/assets/horizon/lang/ja_jp.json
 +++ b/crates/horizon-client/assets/horizon/lang/ja_jp.json
 @@ -597,7 +597,7 @@
@@ -2915,7 +2952,7 @@ index 7ae8d63d5c..8390d9e866 100644
    "horizon.options.block_vibration": "Bedrockの触覚フィードバック",
    "horizon.options.impulse_triggers": "インパルストリガー",
 diff --git a/crates/horizon-client/assets/horizon/lang/ka_ge.json b/crates/horizon-client/assets/horizon/lang/ka_ge.json
-index 8cfab7708a..4579c62fa3 100644
+index 8cfab770..4579c62f 100644
 --- a/crates/horizon-client/assets/horizon/lang/ka_ge.json
 +++ b/crates/horizon-client/assets/horizon/lang/ka_ge.json
 @@ -597,7 +597,7 @@
@@ -2946,7 +2983,7 @@ index 8cfab7708a..4579c62fa3 100644
    "horizon.options.block_vibration": "ჰაპტური უკუკავშირი Bedrock-იდან",
    "horizon.options.impulse_triggers": "იმპულსური ტრიგერები",
 diff --git a/crates/horizon-client/assets/horizon/lang/kk_kz.json b/crates/horizon-client/assets/horizon/lang/kk_kz.json
-index 0d72a99eb7..2b5d470d2a 100644
+index 0d72a99e..2b5d470d 100644
 --- a/crates/horizon-client/assets/horizon/lang/kk_kz.json
 +++ b/crates/horizon-client/assets/horizon/lang/kk_kz.json
 @@ -597,7 +597,7 @@
@@ -2977,7 +3014,7 @@ index 0d72a99eb7..2b5d470d2a 100644
    "horizon.options.block_vibration": "Bedrock-тен хаптикалық кері байланыс",
    "horizon.options.impulse_triggers": "Импульстік триггерлер",
 diff --git a/crates/horizon-client/assets/horizon/lang/kn_in.json b/crates/horizon-client/assets/horizon/lang/kn_in.json
-index 0f89ea7d86..6abc73973b 100644
+index 0f89ea7d..6abc7397 100644
 --- a/crates/horizon-client/assets/horizon/lang/kn_in.json
 +++ b/crates/horizon-client/assets/horizon/lang/kn_in.json
 @@ -597,7 +597,7 @@
@@ -3008,7 +3045,7 @@ index 0f89ea7d86..6abc73973b 100644
    "horizon.options.block_vibration": "Bedrock ನಿಂದ ಹ್ಯಾಪ್ಟಿಕ್ ಪ್ರತಿಕ್ರಿಯೆ",
    "horizon.options.impulse_triggers": "ಇಂಪಲ್ಸ್ ಟ್ರಿಗರ್ಗಳು",
 diff --git a/crates/horizon-client/assets/horizon/lang/ko_kr.json b/crates/horizon-client/assets/horizon/lang/ko_kr.json
-index a971331a5d..39e9bc6c83 100644
+index a971331a..39e9bc6c 100644
 --- a/crates/horizon-client/assets/horizon/lang/ko_kr.json
 +++ b/crates/horizon-client/assets/horizon/lang/ko_kr.json
 @@ -597,7 +597,7 @@
@@ -3039,7 +3076,7 @@ index a971331a5d..39e9bc6c83 100644
    "horizon.options.block_vibration": "Bedrock의 햅틱 피드백",
    "horizon.options.impulse_triggers": "임펄스 트리거",
 diff --git a/crates/horizon-client/assets/horizon/lang/ky_kg.json b/crates/horizon-client/assets/horizon/lang/ky_kg.json
-index 55d47de97b..3951816aa4 100644
+index 55d47de9..3951816a 100644
 --- a/crates/horizon-client/assets/horizon/lang/ky_kg.json
 +++ b/crates/horizon-client/assets/horizon/lang/ky_kg.json
 @@ -597,7 +597,7 @@
@@ -3070,7 +3107,7 @@ index 55d47de97b..3951816aa4 100644
    "horizon.options.block_vibration": "Bedrockтан хаптикалык кайтарым байланыш",
    "horizon.options.impulse_triggers": "Импульстук триггерлер",
 diff --git a/crates/horizon-client/assets/horizon/lang/la_la.json b/crates/horizon-client/assets/horizon/lang/la_la.json
-index fb0a23f6bd..85e6b6dd61 100644
+index fb0a23f6..85e6b6dd 100644
 --- a/crates/horizon-client/assets/horizon/lang/la_la.json
 +++ b/crates/horizon-client/assets/horizon/lang/la_la.json
 @@ -597,7 +597,7 @@
@@ -3101,7 +3138,7 @@ index fb0a23f6bd..85e6b6dd61 100644
    "horizon.options.block_vibration": "Responsum hapticum ex Bedrock",
    "horizon.options.impulse_triggers": "Sclopuli impulsus",
 diff --git a/crates/horizon-client/assets/horizon/lang/lb_lu.json b/crates/horizon-client/assets/horizon/lang/lb_lu.json
-index 5d804aef06..88b8086be4 100644
+index 5d804aef..88b8086b 100644
 --- a/crates/horizon-client/assets/horizon/lang/lb_lu.json
 +++ b/crates/horizon-client/assets/horizon/lang/lb_lu.json
 @@ -597,7 +597,7 @@
@@ -3132,7 +3169,7 @@ index 5d804aef06..88b8086be4 100644
    "horizon.options.block_vibration": "Haptesche Rückmeldung vum Bedrock",
    "horizon.options.impulse_triggers": "Impulstrigger",
 diff --git a/crates/horizon-client/assets/horizon/lang/li_li.json b/crates/horizon-client/assets/horizon/lang/li_li.json
-index fa44d3dcf4..a8cebd9988 100644
+index fa44d3dc..a8cebd99 100644
 --- a/crates/horizon-client/assets/horizon/lang/li_li.json
 +++ b/crates/horizon-client/assets/horizon/lang/li_li.json
 @@ -597,7 +597,7 @@
@@ -3163,7 +3200,7 @@ index fa44d3dcf4..a8cebd9988 100644
    "horizon.options.block_vibration": "Haptische feedback van Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggers",
 diff --git a/crates/horizon-client/assets/horizon/lang/lmo.json b/crates/horizon-client/assets/horizon/lang/lmo.json
-index 82b2ab61e8..4897ddc5d7 100644
+index 82b2ab61..4897ddc5 100644
 --- a/crates/horizon-client/assets/horizon/lang/lmo.json
 +++ b/crates/horizon-client/assets/horizon/lang/lmo.json
 @@ -597,7 +597,7 @@
@@ -3194,7 +3231,7 @@ index 82b2ab61e8..4897ddc5d7 100644
    "horizon.options.block_vibration": "Risposta atica de Bedrock",
    "horizon.options.impulse_triggers": "Grillet a impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/lo_la.json b/crates/horizon-client/assets/horizon/lang/lo_la.json
-index d38379f443..2e66c2f75e 100644
+index d38379f4..2e66c2f7 100644
 --- a/crates/horizon-client/assets/horizon/lang/lo_la.json
 +++ b/crates/horizon-client/assets/horizon/lang/lo_la.json
 @@ -597,7 +597,7 @@
@@ -3225,7 +3262,7 @@ index d38379f443..2e66c2f75e 100644
    "horizon.options.block_vibration": "ການຕອບສະໜອງແບບສຳຜັດຈາກ Bedrock",
    "horizon.options.impulse_triggers": "ທຣິກເກີອິມພັນ",
 diff --git a/crates/horizon-client/assets/horizon/lang/lt_lt.json b/crates/horizon-client/assets/horizon/lang/lt_lt.json
-index e2dc0fa509..d66738fdee 100644
+index e2dc0fa5..d66738fd 100644
 --- a/crates/horizon-client/assets/horizon/lang/lt_lt.json
 +++ b/crates/horizon-client/assets/horizon/lang/lt_lt.json
 @@ -597,7 +597,7 @@
@@ -3256,7 +3293,7 @@ index e2dc0fa509..d66738fdee 100644
    "horizon.options.block_vibration": "Bedrock haptinis atsiliepimas",
    "horizon.options.impulse_triggers": "Impulsiniai gaidukai",
 diff --git a/crates/horizon-client/assets/horizon/lang/lv_lv.json b/crates/horizon-client/assets/horizon/lang/lv_lv.json
-index 609f39d9bb..3e216d00b2 100644
+index 609f39d9..3e216d00 100644
 --- a/crates/horizon-client/assets/horizon/lang/lv_lv.json
 +++ b/crates/horizon-client/assets/horizon/lang/lv_lv.json
 @@ -597,7 +597,7 @@
@@ -3287,7 +3324,7 @@ index 609f39d9bb..3e216d00b2 100644
    "horizon.options.block_vibration": "Bedrock haptiskā atgriezeniskā saite",
    "horizon.options.impulse_triggers": "Impulsa sprūdi",
 diff --git a/crates/horizon-client/assets/horizon/lang/mk_mk.json b/crates/horizon-client/assets/horizon/lang/mk_mk.json
-index aec17e93ee..0e70ab43dc 100644
+index aec17e93..0e70ab43 100644
 --- a/crates/horizon-client/assets/horizon/lang/mk_mk.json
 +++ b/crates/horizon-client/assets/horizon/lang/mk_mk.json
 @@ -597,7 +597,7 @@
@@ -3318,7 +3355,7 @@ index aec17e93ee..0e70ab43dc 100644
    "horizon.options.block_vibration": "Хаптичка повратна информација од Bedrock",
    "horizon.options.impulse_triggers": "Импулсни тригери",
 diff --git a/crates/horizon-client/assets/horizon/lang/mn_mn.json b/crates/horizon-client/assets/horizon/lang/mn_mn.json
-index 68392865bc..58bfbace55 100644
+index 68392865..58bfbace 100644
 --- a/crates/horizon-client/assets/horizon/lang/mn_mn.json
 +++ b/crates/horizon-client/assets/horizon/lang/mn_mn.json
 @@ -597,7 +597,7 @@
@@ -3349,7 +3386,7 @@ index 68392865bc..58bfbace55 100644
    "horizon.options.block_vibration": "Bedrock-оос хаптик эргэх холбоо",
    "horizon.options.impulse_triggers": "Импульсийн триггер",
 diff --git a/crates/horizon-client/assets/horizon/lang/ms_my.json b/crates/horizon-client/assets/horizon/lang/ms_my.json
-index f63cdef721..c64de22ba3 100644
+index f63cdef7..c64de22b 100644
 --- a/crates/horizon-client/assets/horizon/lang/ms_my.json
 +++ b/crates/horizon-client/assets/horizon/lang/ms_my.json
 @@ -597,7 +597,7 @@
@@ -3380,7 +3417,7 @@ index f63cdef721..c64de22ba3 100644
    "horizon.options.block_vibration": "Maklum balas haptik daripada Bedrock",
    "horizon.options.impulse_triggers": "Pencetus impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/mt_mt.json b/crates/horizon-client/assets/horizon/lang/mt_mt.json
-index 548341a02e..c7286abc5f 100644
+index 548341a0..c7286abc 100644
 --- a/crates/horizon-client/assets/horizon/lang/mt_mt.json
 +++ b/crates/horizon-client/assets/horizon/lang/mt_mt.json
 @@ -597,7 +597,7 @@
@@ -3411,7 +3448,7 @@ index 548341a02e..c7286abc5f 100644
    "horizon.options.block_vibration": "Feedback haptic minn Bedrock",
    "horizon.options.impulse_triggers": "Triggers tal-impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/nl_nl.json b/crates/horizon-client/assets/horizon/lang/nl_nl.json
-index 7747c274a7..d34af3f899 100644
+index 7747c274..d34af3f8 100644
 --- a/crates/horizon-client/assets/horizon/lang/nl_nl.json
 +++ b/crates/horizon-client/assets/horizon/lang/nl_nl.json
 @@ -597,7 +597,7 @@
@@ -3442,7 +3479,7 @@ index 7747c274a7..d34af3f899 100644
    "horizon.options.block_vibration": "Haptische feedback van Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggers",
 diff --git a/crates/horizon-client/assets/horizon/lang/no_no.json b/crates/horizon-client/assets/horizon/lang/no_no.json
-index c33dcbcc4a..83b3cedbc7 100644
+index c33dcbcc..83b3cedb 100644
 --- a/crates/horizon-client/assets/horizon/lang/no_no.json
 +++ b/crates/horizon-client/assets/horizon/lang/no_no.json
 @@ -597,7 +597,7 @@
@@ -3473,7 +3510,7 @@ index c33dcbcc4a..83b3cedbc7 100644
    "horizon.options.block_vibration": "Haptisk tilbakemelding fra Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggere",
 diff --git a/crates/horizon-client/assets/horizon/lang/oc_fr.json b/crates/horizon-client/assets/horizon/lang/oc_fr.json
-index 16a2bd78b6..c2fd3e33be 100644
+index 16a2bd78..c2fd3e33 100644
 --- a/crates/horizon-client/assets/horizon/lang/oc_fr.json
 +++ b/crates/horizon-client/assets/horizon/lang/oc_fr.json
 @@ -597,7 +597,7 @@
@@ -3504,7 +3541,7 @@ index 16a2bd78b6..c2fd3e33be 100644
    "horizon.options.block_vibration": "Retorn haptic de Bedrock",
    "horizon.options.impulse_triggers": "Gachetas d'impulsion",
 diff --git a/crates/horizon-client/assets/horizon/lang/pl_pl.json b/crates/horizon-client/assets/horizon/lang/pl_pl.json
-index 415731f1db..3829507335 100644
+index 415731f1..38295073 100644
 --- a/crates/horizon-client/assets/horizon/lang/pl_pl.json
 +++ b/crates/horizon-client/assets/horizon/lang/pl_pl.json
 @@ -600,7 +600,7 @@
@@ -3535,7 +3572,7 @@ index 415731f1db..3829507335 100644
    "horizon.options.block_vibration": "Haptyczne sprzężenie zwrotne z Bedrock",
    "horizon.options.impulse_triggers": "Spusty impulsowe",
 diff --git a/crates/horizon-client/assets/horizon/lang/pt_br.json b/crates/horizon-client/assets/horizon/lang/pt_br.json
-index 37cd6da565..82ee5aa1e4 100644
+index 37cd6da5..82ee5aa1 100644
 --- a/crates/horizon-client/assets/horizon/lang/pt_br.json
 +++ b/crates/horizon-client/assets/horizon/lang/pt_br.json
 @@ -597,7 +597,7 @@
@@ -3566,7 +3603,7 @@ index 37cd6da565..82ee5aa1e4 100644
    "horizon.options.block_vibration": "Feedback háptico da bedrock",
    "horizon.options.impulse_triggers": "Gatilhos de impulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/pt_pt.json b/crates/horizon-client/assets/horizon/lang/pt_pt.json
-index e8796171ce..56d45fe11b 100644
+index e8796171..56d45fe1 100644
 --- a/crates/horizon-client/assets/horizon/lang/pt_pt.json
 +++ b/crates/horizon-client/assets/horizon/lang/pt_pt.json
 @@ -597,7 +597,7 @@
@@ -3597,7 +3634,7 @@ index e8796171ce..56d45fe11b 100644
    "horizon.options.block_vibration": "Feedback háptico da bedrock",
    "horizon.options.impulse_triggers": "Gatilhos de impulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/ro_ro.json b/crates/horizon-client/assets/horizon/lang/ro_ro.json
-index e75dbd9ce8..0d0e6076e8 100644
+index e75dbd9c..0d0e6076 100644
 --- a/crates/horizon-client/assets/horizon/lang/ro_ro.json
 +++ b/crates/horizon-client/assets/horizon/lang/ro_ro.json
 @@ -597,7 +597,7 @@
@@ -3628,7 +3665,7 @@ index e75dbd9ce8..0d0e6076e8 100644
    "horizon.options.block_vibration": "Feedback haptic de la Bedrock",
    "horizon.options.impulse_triggers": "Trăgaci cu impuls",
 diff --git a/crates/horizon-client/assets/horizon/lang/ru_ru.json b/crates/horizon-client/assets/horizon/lang/ru_ru.json
-index cc7841403f..2d61ea3ba7 100644
+index cc784140..2d61ea3b 100644
 --- a/crates/horizon-client/assets/horizon/lang/ru_ru.json
 +++ b/crates/horizon-client/assets/horizon/lang/ru_ru.json
 @@ -127,7 +127,7 @@
@@ -3659,7 +3696,7 @@ index cc7841403f..2d61ea3ba7 100644
    "horizon.extras.header.inventory": "Инвентарь",
    "horizon.extras.header.chat": "Чат",
 diff --git a/crates/horizon-client/assets/horizon/lang/sah_sah.json b/crates/horizon-client/assets/horizon/lang/sah_sah.json
-index c52473f8f8..e5ba46ad39 100644
+index c52473f8..e5ba46ad 100644
 --- a/crates/horizon-client/assets/horizon/lang/sah_sah.json
 +++ b/crates/horizon-client/assets/horizon/lang/sah_sah.json
 @@ -597,7 +597,7 @@
@@ -3690,7 +3727,7 @@ index c52473f8f8..e5ba46ad39 100644
    "horizon.options.block_vibration": "Bedrockтан хаптик эппиэт",
    "horizon.options.impulse_triggers": "Импульс триггердар",
 diff --git a/crates/horizon-client/assets/horizon/lang/se_no.json b/crates/horizon-client/assets/horizon/lang/se_no.json
-index b3cac513c5..0787ce8f3f 100644
+index b3cac513..0787ce8f 100644
 --- a/crates/horizon-client/assets/horizon/lang/se_no.json
 +++ b/crates/horizon-client/assets/horizon/lang/se_no.json
 @@ -597,7 +597,7 @@
@@ -3721,7 +3758,7 @@ index b3cac513c5..0787ce8f3f 100644
    "horizon.options.block_vibration": "Haptalaš máhcahat Bedrockis",
    "horizon.options.impulse_triggers": "Impulstriggárat",
 diff --git a/crates/horizon-client/assets/horizon/lang/sk_sk.json b/crates/horizon-client/assets/horizon/lang/sk_sk.json
-index a4ae873e1e..ac96229942 100644
+index a4ae873e..ac962299 100644
 --- a/crates/horizon-client/assets/horizon/lang/sk_sk.json
 +++ b/crates/horizon-client/assets/horizon/lang/sk_sk.json
 @@ -597,7 +597,7 @@
@@ -3752,7 +3789,7 @@ index a4ae873e1e..ac96229942 100644
    "horizon.options.block_vibration": "Haptická odozva z Bedrocku",
    "horizon.options.impulse_triggers": "Impulzné spúšte",
 diff --git a/crates/horizon-client/assets/horizon/lang/sl_si.json b/crates/horizon-client/assets/horizon/lang/sl_si.json
-index b2632baff6..5e8907d2b5 100644
+index b2632baf..5e8907d2 100644
 --- a/crates/horizon-client/assets/horizon/lang/sl_si.json
 +++ b/crates/horizon-client/assets/horizon/lang/sl_si.json
 @@ -597,7 +597,7 @@
@@ -3783,7 +3820,7 @@ index b2632baff6..5e8907d2b5 100644
    "horizon.options.block_vibration": "Haptična povratna informacija iz Bedrocka",
    "horizon.options.impulse_triggers": "Impulzni sprožilci",
 diff --git a/crates/horizon-client/assets/horizon/lang/so_so.json b/crates/horizon-client/assets/horizon/lang/so_so.json
-index ca6d8252c3..afa8882af8 100644
+index ca6d8252..afa8882a 100644
 --- a/crates/horizon-client/assets/horizon/lang/so_so.json
 +++ b/crates/horizon-client/assets/horizon/lang/so_so.json
 @@ -597,7 +597,7 @@
@@ -3814,7 +3851,7 @@ index ca6d8252c3..afa8882af8 100644
    "horizon.options.block_vibration": "Jawaab celin haptic ah oo ka timid Bedrock",
    "horizon.options.impulse_triggers": "Triggers-ka impulse",
 diff --git a/crates/horizon-client/assets/horizon/lang/sq_al.json b/crates/horizon-client/assets/horizon/lang/sq_al.json
-index 1c142dd91d..32626e198c 100644
+index 1c142dd9..32626e19 100644
 --- a/crates/horizon-client/assets/horizon/lang/sq_al.json
 +++ b/crates/horizon-client/assets/horizon/lang/sq_al.json
 @@ -597,7 +597,7 @@
@@ -3845,7 +3882,7 @@ index 1c142dd91d..32626e198c 100644
    "horizon.options.block_vibration": "Përgjigje haptike nga Bedrock",
    "horizon.options.impulse_triggers": "Tregues impulsi",
 diff --git a/crates/horizon-client/assets/horizon/lang/sr_cs.json b/crates/horizon-client/assets/horizon/lang/sr_cs.json
-index 1211412af1..74f4e651a7 100644
+index 1211412a..74f4e651 100644
 --- a/crates/horizon-client/assets/horizon/lang/sr_cs.json
 +++ b/crates/horizon-client/assets/horizon/lang/sr_cs.json
 @@ -370,11 +370,11 @@
@@ -3872,7 +3909,7 @@ index 1211412af1..74f4e651a7 100644
    "horizon.options.impulse_triggers": "Импулсни окидачи",
    "The light on a DualSense or a DualShock 4 shows your health, from green through amber to red.": "Светло на DualSense или DualShock 4 приказује ваше здравље, од зелене преко јантарне до црвене.",
 diff --git a/crates/horizon-client/assets/horizon/lang/sr_sp.json b/crates/horizon-client/assets/horizon/lang/sr_sp.json
-index 6ae0483a15..7262dcf839 100644
+index 6ae0483a..7262dcf8 100644
 --- a/crates/horizon-client/assets/horizon/lang/sr_sp.json
 +++ b/crates/horizon-client/assets/horizon/lang/sr_sp.json
 @@ -597,7 +597,7 @@
@@ -3903,7 +3940,7 @@ index 6ae0483a15..7262dcf839 100644
    "horizon.options.block_vibration": "Haptička povratna informacija iz Bedrocka",
    "horizon.options.impulse_triggers": "Impulsni okidači",
 diff --git a/crates/horizon-client/assets/horizon/lang/sv_se.json b/crates/horizon-client/assets/horizon/lang/sv_se.json
-index 51835d5b7c..8cc558bce2 100644
+index 51835d5b..8cc558bc 100644
 --- a/crates/horizon-client/assets/horizon/lang/sv_se.json
 +++ b/crates/horizon-client/assets/horizon/lang/sv_se.json
 @@ -597,7 +597,7 @@
@@ -3934,7 +3971,7 @@ index 51835d5b7c..8cc558bce2 100644
    "horizon.options.block_vibration": "Haptisk återkoppling från Bedrock",
    "horizon.options.impulse_triggers": "Impulstriggers",
 diff --git a/crates/horizon-client/assets/horizon/lang/szl.json b/crates/horizon-client/assets/horizon/lang/szl.json
-index 78fd706861..a377bb9081 100644
+index 78fd7068..a377bb90 100644
 --- a/crates/horizon-client/assets/horizon/lang/szl.json
 +++ b/crates/horizon-client/assets/horizon/lang/szl.json
 @@ -597,7 +597,7 @@
@@ -3965,7 +4002,7 @@ index 78fd706861..a377bb9081 100644
    "horizon.options.block_vibration": "Haptyczne sprzyńżyni zwrotne ze Bedrocka",
    "horizon.options.impulse_triggers": "Impulsowe spusty",
 diff --git a/crates/horizon-client/assets/horizon/lang/ta_in.json b/crates/horizon-client/assets/horizon/lang/ta_in.json
-index 76d28a3ddf..3a6368a2fd 100644
+index 76d28a3d..3a6368a2 100644
 --- a/crates/horizon-client/assets/horizon/lang/ta_in.json
 +++ b/crates/horizon-client/assets/horizon/lang/ta_in.json
 @@ -597,7 +597,7 @@
@@ -3996,7 +4033,7 @@ index 76d28a3ddf..3a6368a2fd 100644
    "horizon.options.block_vibration": "Bedrock இலிருந்து ஹாப்டிக் பின்னூட்டம்",
    "horizon.options.impulse_triggers": "இம்பல்ஸ் தூண்டிகள்",
 diff --git a/crates/horizon-client/assets/horizon/lang/th_th.json b/crates/horizon-client/assets/horizon/lang/th_th.json
-index 8218dbcac5..c84a5cdf2d 100644
+index 8218dbca..c84a5cdf 100644
 --- a/crates/horizon-client/assets/horizon/lang/th_th.json
 +++ b/crates/horizon-client/assets/horizon/lang/th_th.json
 @@ -616,7 +616,7 @@
@@ -4027,7 +4064,7 @@ index 8218dbcac5..c84a5cdf2d 100644
    "horizon.options.block_vibration": "การตอบสนองแบบสัมผัสจาก Bedrock",
    "horizon.options.impulse_triggers": "ไทรเกอร์อิมพัลส์",
 diff --git a/crates/horizon-client/assets/horizon/lang/tr_tr.json b/crates/horizon-client/assets/horizon/lang/tr_tr.json
-index fd4d794d75..73cd277f40 100644
+index fd4d794d..73cd277f 100644
 --- a/crates/horizon-client/assets/horizon/lang/tr_tr.json
 +++ b/crates/horizon-client/assets/horizon/lang/tr_tr.json
 @@ -597,7 +597,7 @@
@@ -4058,7 +4095,7 @@ index fd4d794d75..73cd277f40 100644
    "horizon.options.block_vibration": "Bedrock'tan dokunsal geri bildirim",
    "horizon.options.impulse_triggers": "Darbeli tetikler",
 diff --git a/crates/horizon-client/assets/horizon/lang/tt_ru.json b/crates/horizon-client/assets/horizon/lang/tt_ru.json
-index 61447ab132..55858be145 100644
+index 61447ab1..55858be1 100644
 --- a/crates/horizon-client/assets/horizon/lang/tt_ru.json
 +++ b/crates/horizon-client/assets/horizon/lang/tt_ru.json
 @@ -597,7 +597,7 @@
@@ -4089,7 +4126,7 @@ index 61447ab132..55858be145 100644
    "horizon.options.block_vibration": "Bedrockтан хаптик кире элемтә",
    "horizon.options.impulse_triggers": "Импульс триггерлары",
 diff --git a/crates/horizon-client/assets/horizon/lang/uk_ua.json b/crates/horizon-client/assets/horizon/lang/uk_ua.json
-index f0b4b0bcf5..484663fabc 100644
+index f0b4b0bc..484663fa 100644
 --- a/crates/horizon-client/assets/horizon/lang/uk_ua.json
 +++ b/crates/horizon-client/assets/horizon/lang/uk_ua.json
 @@ -616,7 +616,7 @@
@@ -4120,7 +4157,7 @@ index f0b4b0bcf5..484663fabc 100644
    "horizon.options.block_vibration": "Гаптичний відгук від Bedrock",
    "horizon.options.impulse_triggers": "Імпульсні курки",
 diff --git a/crates/horizon-client/assets/horizon/lang/ur_pk.json b/crates/horizon-client/assets/horizon/lang/ur_pk.json
-index f9cd20c161..97cab79af2 100644
+index f9cd20c1..97cab79a 100644
 --- a/crates/horizon-client/assets/horizon/lang/ur_pk.json
 +++ b/crates/horizon-client/assets/horizon/lang/ur_pk.json
 @@ -597,7 +597,7 @@
@@ -4151,7 +4188,7 @@ index f9cd20c161..97cab79af2 100644
    "horizon.options.block_vibration": "Bedrock کی طرف سے ہیپٹک فیڈبیک",
    "horizon.options.impulse_triggers": "امپلس ٹرگرز",
 diff --git a/crates/horizon-client/assets/horizon/lang/uz_uz.json b/crates/horizon-client/assets/horizon/lang/uz_uz.json
-index a1df08c962..a67ed32858 100644
+index a1df08c9..a67ed328 100644
 --- a/crates/horizon-client/assets/horizon/lang/uz_uz.json
 +++ b/crates/horizon-client/assets/horizon/lang/uz_uz.json
 @@ -597,7 +597,7 @@
@@ -4182,7 +4219,7 @@ index a1df08c962..a67ed32858 100644
    "horizon.options.block_vibration": "Bedrock’dan haptik qayta aloqa",
    "horizon.options.impulse_triggers": "Impuls triggerlari",
 diff --git a/crates/horizon-client/assets/horizon/lang/vec_it.json b/crates/horizon-client/assets/horizon/lang/vec_it.json
-index 46ff25bc93..7d421061b2 100644
+index 46ff25bc..7d421061 100644
 --- a/crates/horizon-client/assets/horizon/lang/vec_it.json
 +++ b/crates/horizon-client/assets/horizon/lang/vec_it.json
 @@ -597,7 +597,7 @@
@@ -4213,7 +4250,7 @@ index 46ff25bc93..7d421061b2 100644
    "horizon.options.block_vibration": "Risposta atica da Bedrock",
    "horizon.options.impulse_triggers": "Griléti a inpulso",
 diff --git a/crates/horizon-client/assets/horizon/lang/vi_vn.json b/crates/horizon-client/assets/horizon/lang/vi_vn.json
-index 6a23b33c1d..5e5f8ed570 100644
+index 6a23b33c..5e5f8ed5 100644
 --- a/crates/horizon-client/assets/horizon/lang/vi_vn.json
 +++ b/crates/horizon-client/assets/horizon/lang/vi_vn.json
 @@ -597,7 +597,7 @@
@@ -4244,7 +4281,7 @@ index 6a23b33c1d..5e5f8ed570 100644
    "horizon.options.block_vibration": "Phản hồi xúc giác từ Bedrock",
    "horizon.options.impulse_triggers": "Cò bấm xung",
 diff --git a/crates/horizon-client/assets/horizon/lang/yi_de.json b/crates/horizon-client/assets/horizon/lang/yi_de.json
-index 608998b120..889b420006 100644
+index 608998b1..889b4200 100644
 --- a/crates/horizon-client/assets/horizon/lang/yi_de.json
 +++ b/crates/horizon-client/assets/horizon/lang/yi_de.json
 @@ -597,7 +597,7 @@
@@ -4275,7 +4312,7 @@ index 608998b120..889b420006 100644
    "horizon.options.block_vibration": "האַפּטישע פֿידבעק פֿון Bedrock",
    "horizon.options.impulse_triggers": "אימפּולס טריגערס",
 diff --git a/crates/horizon-client/assets/horizon/lang/yo_ng.json b/crates/horizon-client/assets/horizon/lang/yo_ng.json
-index 47ccfd1ba3..cbff17a070 100644
+index 47ccfd1b..cbff17a0 100644
 --- a/crates/horizon-client/assets/horizon/lang/yo_ng.json
 +++ b/crates/horizon-client/assets/horizon/lang/yo_ng.json
 @@ -597,7 +597,7 @@
@@ -4306,7 +4343,7 @@ index 47ccfd1ba3..cbff17a070 100644
    "horizon.options.block_vibration": "Ìdáhùn ìfọwọ́kàn láti Bedrock",
    "horizon.options.impulse_triggers": "Awọn titẹ impulsu",
 diff --git a/crates/horizon-client/assets/horizon/lang/zh_cn.json b/crates/horizon-client/assets/horizon/lang/zh_cn.json
-index 269ba86db5..ea07ca6536 100644
+index 269ba86d..ea07ca65 100644
 --- a/crates/horizon-client/assets/horizon/lang/zh_cn.json
 +++ b/crates/horizon-client/assets/horizon/lang/zh_cn.json
 @@ -597,7 +597,7 @@
@@ -4337,7 +4374,7 @@ index 269ba86db5..ea07ca6536 100644
    "horizon.options.block_vibration": "来自 Bedrock 的触觉反馈",
    "horizon.options.impulse_triggers": "脉冲扳机",
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 2a7aec3d7f..6896bbcdfd 100644
+index 2a7aec3d..6896bbcd 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -5477,6 +5477,12 @@ impl Game<'_> {
@@ -4353,8 +4390,335 @@ index 2a7aec3d7f..6896bbcdfd 100644
              }
              // ScreenEvent.Render.Post over the title's own screens: a mod draws
              // over them here (a pack browser over Create New World, say), and the
+diff --git a/crates/horizon-client/src/game/interface/android_touch.rs b/crates/horizon-client/src/game/interface/android_touch.rs
+index 66d0de58..f2c604c7 100644
+--- a/crates/horizon-client/src/game/interface/android_touch.rs
++++ b/crates/horizon-client/src/game/interface/android_touch.rs
+@@ -22,7 +22,8 @@ use horizon_client::android_controls::{
+ };
+ use std::cell::RefCell;
+ 
+-/// The launcher's control settings (Settings > Controls), written next to `launch-args.txt`.
++/// The touch control settings (Options > Controls > Touch Controls, android_touch_page.rs; the
++/// launcher only creates the file when it is missing), next to `launch-args.txt`.
+ const TOUCH_SETTINGS: &str = "touch-controls.txt";
+ 
+ /// The touch settings the launcher wrote into the app's files folder (`HORIZON_PRIVATE`, set by
+@@ -269,9 +270,14 @@ impl Game<'_> {
+             .player
+             .as_ref()
+             .is_some_and(|p| p.flying);
++        // Options > Controls > Touch Controls changed something: it applies now.
++        let changed = super::android_touch_page::take_changed();
+         let (mut state, tap) = TOUCH.with(|t| {
+             let mut t = t.borrow_mut();
+             let controls = &mut t.controls;
++            if let Some(settings) = changed {
++                controls.settings = settings;
++            }
+             controls.in_menu = !playing;
+             controls.sneaking = sneaking;
+             controls.toggle_crouch = self.settings.toggle_crouch;
+diff --git a/crates/horizon-client/src/game/interface/android_touch_page.rs b/crates/horizon-client/src/game/interface/android_touch_page.rs
+new file mode 100644
+index 00000000..bc3e3868
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/android_touch_page.rs
+@@ -0,0 +1,292 @@
++// game-module-cfg: target_os = "android"
++//! Always and Forever on Android: Options > Controls > Touch Controls.
++//!
++//! The touch-control choices the launcher's Settings > Controls page used to hold, in the game's
++//! own settings. They live in the app's `files/touch-controls.txt` (`HORIZON_PRIVATE`), the same
++//! `key=value` lines the launcher wrote (`SettingsPage.touchControlsText`) and the game reads as it
++//! starts (`android_controls::Settings::apply_text`). Each change rewrites that file and hands the
++//! new settings to the touch controls at once (`android_touch.rs` takes them on its next poll).
++use horizon_hooks::pages::{Act, Label, Page, Place, Row};
++use std::sync::Mutex;
++use horizon_client::android_controls::Settings;
++
++const FILE: &str = "touch-controls.txt";
++
++/// The control styles as the file names them, and their labels.
++const MODES: [&str; 3] = ["crosshair", "tap", "dpad"];
++const MODE_NAMES: [&str; 3] = [
++    "Joystick + crosshair buttons",
++    "Joystick + tap to use, hold to break",
++    "D-pad",
++];
++
++/// A switch: its key, label, explanation, factory value, and the styles it applies to (empty: all).
++/// The launcher's `SettingsPage.TOGGLES`, in its order.
++struct Toggle {
++    key: &'static str,
++    title: &'static str,
++    help: &'static str,
++    def: bool,
++    modes: &'static [&'static str],
++}
++
++const JOY: &[&str] = &["crosshair", "tap"];
++const ALL: &[&str] = &[];
++
++const TOGGLES: [Toggle; 15] = [
++    Toggle { key: "dynamic_joystick", title: "Dynamic joystick", help: "The joystick appears under your thumb anywhere in the left side.", def: true, modes: JOY },
++    Toggle { key: "sprint_button", title: "Sprint button", help: "Show a Sprint button.", def: true, modes: JOY },
++    Toggle { key: "sprint_toggle", title: "Tap Sprint to toggle", help: "Sprint stays on until you tap it again.", def: false, modes: JOY },
++    Toggle { key: "sprint_with_joystick", title: "Sprint by pushing the joystick fully", help: "Push past the joystick's edge to sprint (hides the Sprint button).", def: false, modes: JOY },
++    Toggle { key: "swap_jump_sneak", title: "Swap Jump and Sneak", help: "Puts Sneak where Jump is on the D-pad.", def: false, modes: &["dpad"] },
++    Toggle { key: "toggle_sneak", title: "Toggle sneak", help: "Tap Sneak to crouch and tap again to stand (double tap on the D-pad).", def: false, modes: ALL },
++    Toggle { key: "split_controls", title: "Attack and Use buttons", help: "Show the crosshair's Attack and Use buttons with tap controls too.", def: false, modes: &["tap", "dpad"] },
++    Toggle { key: "crosshair_gestures", title: "Tap and hold the world", help: "Tap to use and hold to break with crosshair buttons too.", def: false, modes: &["crosshair"] },
++    Toggle { key: "attack_button_look", title: "Look while holding Attack or Use", help: "Dragging a finger on Attack or Use also turns the camera.", def: true, modes: ALL },
++    Toggle { key: "invert_y", title: "Invert look up and down", help: "Dragging up looks down.", def: false, modes: ALL },
++    Toggle { key: "left_handed", title: "Left-handed", help: "Mirrors the buttons left to right.", def: false, modes: ALL },
++    Toggle { key: "shield_button", title: "Shield button", help: "A Use button while holding a shield.", def: true, modes: ALL },
++    Toggle { key: "offhand_button", title: "Swap hands button", help: "Swaps the items in your hands.", def: false, modes: ALL },
++    Toggle { key: "chat_button", title: "Chat button", help: "Show the Chat button at the top.", def: true, modes: ALL },
++    Toggle { key: "perspective_button", title: "Perspective button", help: "Show the camera view button at the top.", def: true, modes: ALL },
++];
++
++/// A slider: key, label, range and factory value in percent (100 = factory). Written as a
++/// multiplier (`1.00`), as the launcher wrote it.
++struct Slider {
++    key: &'static str,
++    title: &'static str,
++    min: i32,
++    max: i32,
++    def: i32,
++}
++
++const SLIDERS: [Slider; 3] = [
++    Slider { key: "sensitivity", title: "Camera sensitivity", min: 10, max: 300, def: 100 },
++    Slider { key: "button_scale", title: "Button size", min: 50, max: 200, def: 100 },
++    Slider { key: "button_opacity", title: "Button opacity", min: 10, max: 100, def: 100 },
++];
++
++#[derive(Clone)]
++struct Model {
++    mode: usize,
++    toggles: [bool; 15],
++    sliders: [i32; 3],
++}
++
++impl Default for Model {
++    fn default() -> Self {
++        Self {
++            mode: 0,
++            toggles: std::array::from_fn(|i| TOGGLES[i].def),
++            sliders: std::array::from_fn(|i| SLIDERS[i].def),
++        }
++    }
++}
++
++impl Model {
++    /// The file's lines over the factory choices; what it doesn't say keeps the factory value.
++    fn parse(text: &str) -> Self {
++        let mut m = Self::default();
++        for line in text.lines() {
++            let line = line.trim();
++            if line.starts_with('#') {
++                continue;
++            }
++            let Some((key, value)) = line.split_once('=') else {
++                continue;
++            };
++            let (key, value) = (key.trim(), value.trim().to_ascii_lowercase());
++            if key == "mode" {
++                if let Some(i) = MODES.iter().position(|m| *m == value) {
++                    m.mode = i;
++                }
++            } else if let Some(i) = TOGGLES.iter().position(|t| t.key == key) {
++                match value.as_str() {
++                    "1" | "true" | "on" | "yes" => m.toggles[i] = true,
++                    "0" | "false" | "off" | "no" => m.toggles[i] = false,
++                    _ => {}
++                }
++            } else if let Some(i) = SLIDERS.iter().position(|s| s.key == key) {
++                if let Ok(v) = value.parse::<f32>()
++                    && v.is_finite()
++                {
++                    let s = &SLIDERS[i];
++                    m.sliders[i] = ((v * 100.0).round() as i32).clamp(s.min, s.max);
++                }
++            }
++        }
++        m
++    }
++
++    /// The file, in the launcher's format.
++    fn text(&self) -> String {
++        let mut out =
++            String::from("# Always and Forever touch controls (Options > Controls > Touch Controls)\n");
++        out.push_str(&format!("mode={}\n", MODES[self.mode]));
++        for (t, on) in TOGGLES.iter().zip(self.toggles) {
++            out.push_str(&format!("{}={}\n", t.key, on));
++        }
++        for (s, v) in SLIDERS.iter().zip(self.sliders) {
++            out.push_str(&format!("{}={:.2}\n", s.key, v as f32 / 100.0));
++        }
++        out
++    }
++
++    /// The switches that apply to the current style, as indices into `TOGGLES`.
++    fn shown(&self) -> Vec<usize> {
++        let mode = MODES[self.mode];
++        (0..TOGGLES.len())
++            .filter(|&i| TOGGLES[i].modes.is_empty() || TOGGLES[i].modes.contains(&mode))
++            .collect()
++    }
++}
++
++/// What a row of the page is.
++enum Item {
++    Heading,
++    Mode,
++    Toggle(usize),
++    Slider(usize),
++    Reset,
++}
++
++fn items(m: &Model) -> Vec<Item> {
++    let mut items = vec![Item::Heading, Item::Mode];
++    items.extend(m.shown().into_iter().map(Item::Toggle));
++    items.extend((0..SLIDERS.len()).map(Item::Slider));
++    items.push(Item::Reset);
++    items
++}
++
++fn path() -> Option<std::path::PathBuf> {
++    std::env::var_os("HORIZON_PRIVATE").map(|dir| std::path::Path::new(&dir).join(FILE))
++}
++
++/// The page's choices, read from the file the first time the page is asked for.
++static MODEL: Mutex<Option<Model>> = Mutex::new(None);
++/// New settings for the touch controls, waiting for their next poll.
++static CHANGED: Mutex<Option<Settings>> = Mutex::new(None);
++
++fn with_model<R>(f: impl FnOnce(&mut Model) -> R) -> R {
++    let mut guard = MODEL.lock().unwrap_or_else(|e| e.into_inner());
++    let model = guard.get_or_insert_with(|| {
++        path()
++            .and_then(|p| std::fs::read_to_string(p).ok())
++            .map(|text| Model::parse(&text))
++            .unwrap_or_default()
++    });
++    f(model)
++}
++
++/// Writes the file and hands the settings it makes to the touch controls.
++fn save(m: &Model) {
++    let text = m.text();
++    if let Some(p) = path() {
++        let tmp = p.with_extension("txt.tmp");
++        let written = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &p));
++        if let Err(e) = written {
++            log::warn!("Touch Controls: couldn't write {}: {e}", p.display());
++        }
++    }
++    let mut settings = Settings::default();
++    settings.apply_text(&text);
++    *CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings);
++}
++
++/// The settings the page changed since the last call, for `android_touch_pad`.
++pub(super) fn take_changed() -> Option<Settings> {
++    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).take()
++}
++
++pub(super) struct TouchPage;
++pub(super) static PAGE: TouchPage = TouchPage;
++
++impl Page for TouchPage {
++    fn id(&self) -> &'static str {
++        "always-and-forever.touch_controls"
++    }
++    fn title(&self) -> &'static str {
++        "Touch Controls"
++    }
++    fn place(&self) -> Place {
++        Place::Controls
++    }
++    fn rows(&self, rows: &mut Vec<Row>) {
++        with_model(|m| {
++            for item in items(m) {
++                rows.push(match item {
++                    Item::Heading => Row::Heading("Touch Controls"),
++                    Item::Mode => Row::Cycle {
++                        label: "Control style",
++                        value: Label::Value(MODE_NAMES[m.mode].to_owned()),
++                    },
++                    Item::Toggle(i) => Row::Toggle {
++                        label: TOGGLES[i].title,
++                        on: m.toggles[i],
++                    },
++                    Item::Slider(i) => {
++                        let s = &SLIDERS[i];
++                        let v = m.sliders[i];
++                        Row::Slider {
++                            label: s.title,
++                            value: (v - s.min) as f32 / (s.max - s.min) as f32,
++                            text: Label::Value(format!("{v}%")),
++                        }
++                    }
++                    Item::Reset => Row::button("Reset touch controls"),
++                });
++            }
++        });
++    }
++    fn act(&self, row: usize, act: Act) {
++        with_model(|m| {
++            let list = items(m);
++            let Some(item) = list.get(row) else {
++                return;
++            };
++            match (item, act) {
++                (Item::Mode, Act::Press) => m.mode = (m.mode + 1) % MODES.len(),
++                (Item::Mode, Act::PressBack) => m.mode = (m.mode + MODES.len() - 1) % MODES.len(),
++                (Item::Toggle(i), Act::Press | Act::PressBack) => m.toggles[*i] = !m.toggles[*i],
++                (Item::Slider(i), Act::Slide(at)) => {
++                    let s = &SLIDERS[*i];
++                    let v = s.min as f32 + at.clamp(0.0, 1.0) * (s.max - s.min) as f32;
++                    m.sliders[*i] = (((v / 5.0).round() * 5.0) as i32).clamp(s.min, s.max);
++                }
++                (Item::Reset, Act::Press) => *m = Model::default(),
++                _ => return,
++            }
++            save(m);
++        });
++    }
++    fn tooltip(&self, row: usize) -> Option<Label> {
++        with_model(|m| match items(m).get(row)? {
++            Item::Mode => Some(Label::Value(
++                "How the touch controls play: a joystick with crosshair buttons, a joystick with tap to use and hold to break, or the classic D-pad.".to_owned(),
++            )),
++            Item::Toggle(i) => Some(Label::Value(TOGGLES[*i].help.to_owned())),
++            Item::Reset => Some(Label::Value("Puts every touch control choice back to its factory value.".to_owned())),
++            _ => None,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_file_round_trips_in_the_launchers_format() {
++        let mut m = Model::default();
++        m.mode = 2;
++        m.toggles[10] = true;
++        m.sliders[0] = 150;
++        let text = m.text();
++        assert!(text.contains("mode=dpad\n"));
++        assert!(text.contains("left_handed=true\n"));
++        assert!(text.contains("sensitivity=1.50\n"));
++        let back = Model::parse(&text);
++        assert_eq!((back.mode, back.toggles, back.sliders), (m.mode, m.toggles, m.sliders));
++    }
++}
 diff --git a/crates/horizon-client/src/game/interface/gui_entity.rs b/crates/horizon-client/src/game/interface/gui_entity.rs
-index d46181213d..9894bf6682 100644
+index d4618121..9894bf66 100644
 --- a/crates/horizon-client/src/game/interface/gui_entity.rs
 +++ b/crates/horizon-client/src/game/interface/gui_entity.rs
 @@ -251,6 +251,30 @@ impl Game<'_> {
@@ -4388,8 +4752,24 @@ index d46181213d..9894bf6682 100644
      fn local_profile_sprite(&self) -> Result<(String, Rect, bool), GuiPlayerProfileError> {
          if self.replay.standalone {
              return Err(GuiPlayerProfileError::Unavailable);
+diff --git a/crates/horizon-client/src/game/interface/player_hooks.rs b/crates/horizon-client/src/game/interface/player_hooks.rs
+index 3f3f6559..365eb25f 100644
+--- a/crates/horizon-client/src/game/interface/player_hooks.rs
++++ b/crates/horizon-client/src/game/interface/player_hooks.rs
+@@ -25,6 +25,11 @@ pub(crate) fn register() {
+     if let Err(e) = super::cosmetics::register() {
+         log::error!("Cosmetics: their hooks came too late: {e}");
+     }
++    // Always and Forever on Android: Options > Controls > Touch Controls (android_touch_page.rs).
++    #[cfg(target_os = "android")]
++    if let Err(e) = horizon_hooks::pages::register(&super::android_touch_page::PAGE) {
++        log::error!("Touch Controls: its page came too late: {e}");
++    }
+     // Fullbright key mapping (#18700): always registered, as the emote key is.
+     static FULLBRIGHT: &horizon_hooks::actions::Mappings =
+         &[("key.fullbright", "key.keyboard.unknown", "misc")];
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index 6f2d2c9581..b52d8394fc 100644
+index 6f2d2c95..b52d8394 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
 @@ -31,6 +31,7 @@ mod missing_biome_regions;
@@ -4431,7 +4811,7 @@ index 6f2d2c9581..b52d8394fc 100644
          // MenuTabBar: a new tab clears the focus and clicks.
          if let Some(tab) = create_world::tab_at(w, (x, y))
 diff --git a/crates/horizon-client/src/title/draw.rs b/crates/horizon-client/src/title/draw.rs
-index c16c4ee3c9..23c3e79e17 100644
+index c16c4ee3..23c3e79e 100644
 --- a/crates/horizon-client/src/title/draw.rs
 +++ b/crates/horizon-client/src/title/draw.rs
 @@ -171,7 +171,7 @@ impl Title {
@@ -4445,7 +4825,7 @@ index c16c4ee3c9..23c3e79e17 100644
                  // high at `height - 10`; `extractContents` underlines it while
 diff --git a/crates/horizon-client/src/title/skin_view.rs b/crates/horizon-client/src/title/skin_view.rs
 new file mode 100644
-index 0000000000..981a08c7e7
+index 00000000..973a68e4
 --- /dev/null
 +++ b/crates/horizon-client/src/title/skin_view.rs
 @@ -0,0 +1,75 @@
@@ -4515,7 +4895,7 @@ index 0000000000..981a08c7e7
 +    let Some(last) = s.drag else {
 +        return false;
 +    };
-+    s.yaw = (s.yaw + (x - last) * TURN).rem_euclid(360.0);
++    s.yaw = (s.yaw - (x - last) * TURN).rem_euclid(360.0);
 +    s.drag = Some(x);
 +    true
 +}
@@ -4524,3 +4904,16 @@ index 0000000000..981a08c7e7
 +pub fn release() {
 +    state().drag = None;
 +}
+diff --git a/crates/horizon-hooks/src/pages.rs b/crates/horizon-hooks/src/pages.rs
+index 68b37ab0..dab7b7fb 100644
+--- a/crates/horizon-hooks/src/pages.rs
++++ b/crates/horizon-hooks/src/pages.rs
+@@ -24,6 +24,8 @@ pub enum Place {
+     /// its own, as Join a Friend is drawn ([`Row::Field`]). It shows heading, note, text, space,
+     /// field and button rows; the others belong in the options shell.
+     Title,
++    /// Always and Forever: a full-width button on Options > Controls, under the controller page's.
++    Controls,
+ }
+ 
+ /// One page. Its values live in the crate (statics, often its settings [`crate::settings::Store`]);

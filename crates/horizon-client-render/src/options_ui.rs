@@ -3449,6 +3449,8 @@ impl OptionsUi {
                     ),
                     None,
                 ));
+                // Always and Forever: pages registered for Controls (Touch Controls on Android).
+                self.controls_entries(&mut rows);
                 self.filter_option_rows(rows)
             }
             Page::Mouse => pairs(MOUSE_OPTIONS),

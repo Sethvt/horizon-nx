@@ -25,7 +25,7 @@ pub(crate) fn register() {
     if let Err(e) = super::cosmetics::register() {
         log::error!("Cosmetics: their hooks came too late: {e}");
     }
-    // Always and Forever on Android: Luvy Duvy Settings > Touch Controls (android_touch_page.rs).
+    // Always and Forever on Android: Options > Controls > Touch Controls (android_touch_page.rs).
     #[cfg(target_os = "android")]
     if let Err(e) = horizon_hooks::pages::register(&super::android_touch_page::PAGE) {
         log::error!("Touch Controls: its page came too late: {e}");

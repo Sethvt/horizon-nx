@@ -24,6 +24,8 @@ pub enum Place {
     /// its own, as Join a Friend is drawn ([`Row::Field`]). It shows heading, note, text, space,
     /// field and button rows; the others belong in the options shell.
     Title,
+    /// Always and Forever: a full-width button on Options > Controls, under the controller page's.
+    Controls,
 }
 
 /// One page. Its values live in the crate (statics, often its settings [`crate::settings::Store`]);

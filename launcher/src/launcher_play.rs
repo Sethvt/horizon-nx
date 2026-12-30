@@ -889,6 +889,8 @@ impl Launcher {
             );
             backend::complete_assets(&tag);
             steps.end();
+            // Always and Forever: DirectX 12 by default on Windows (the default game folder).
+            backend::default_to_dx12(&backend::game_home());
             // The game folder this start uses gets the index the launcher verified last, found as the start finds
             // it (`handle_game_session`), not by the window's list.
             let home_result = match (&pack, launched.as_deref()) {
@@ -900,6 +902,8 @@ impl Launcher {
                 let step = backend::PlayStepTimer::start("syncing the registry index");
                 match result {
                     Ok(instance) => {
+                        // Always and Forever: DirectX 12 by default on Windows.
+                        backend::default_to_dx12(&instance.home);
                         let synced = horizon_launcher::browser::horizon::sync_copy(&instance.home);
                         step.done_with(if synced.is_some() {
                             "synced"

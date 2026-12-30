@@ -64,7 +64,7 @@ pub fn drag(x: f32) -> bool {
     let Some(last) = s.drag else {
         return false;
     };
-    s.yaw = (s.yaw + (x - last) * TURN).rem_euclid(360.0);
+    s.yaw = (s.yaw - (x - last) * TURN).rem_euclid(360.0);
     s.drag = Some(x);
     true
 }

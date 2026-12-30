@@ -3602,6 +3602,24 @@ fn options_choose_api(home: &Path) -> bool {
         })
 }
 
+/// In a game folder: Always and Forever already made DirectX 12 its default once.
+const DX12_DEFAULT_MARK: &str = "af-dx12-default.txt";
+
+/// Always and Forever on Windows: DirectX 12 is the default graphics API (Auto froze at the boot
+/// screen on some PCs). Once per game folder, an unset or `auto` choice becomes `dx12`; a choice
+/// the player made (here or in Video Settings) stays, and so does Auto picked again afterwards.
+pub fn default_to_dx12(home: &Path) {
+    if !cfg!(windows) || home.join(DX12_DEFAULT_MARK).exists() {
+        return;
+    }
+    match switch_from_auto(home, "dx12") {
+        Ok(_) => {
+            let _ = fs::write(home.join(DX12_DEFAULT_MARK), "dx12\n");
+        }
+        Err(e) => eprintln!("Horizon launcher: could not make DirectX 12 the default: {e}"),
+    }
+}
+
 /// Sets `graphicsApi:<api>` in `home`'s graphics settings when it is unset or `auto` and options.txt
 /// names no API either. Drop automatic API holds that could override the new choice.
 pub fn switch_from_auto(home: &Path, api: &str) -> Result<bool, String> {

@@ -1,5 +1,5 @@
 // game-module-cfg: target_os = "android"
-//! Always and Forever on Android: Luvy Duvy Settings > Touch Controls.
+//! Always and Forever on Android: Options > Controls > Touch Controls.
 //!
 //! The touch-control choices the launcher's Settings > Controls page used to hold, in the game's
 //! own settings. They live in the app's `files/touch-controls.txt` (`HORIZON_PRIVATE`), the same
@@ -122,7 +122,7 @@ impl Model {
     /// The file, in the launcher's format.
     fn text(&self) -> String {
         let mut out =
-            String::from("# Always and Forever touch controls (Luvy Duvy Settings > Touch Controls)\n");
+            String::from("# Always and Forever touch controls (Options > Controls > Touch Controls)\n");
         out.push_str(&format!("mode={}\n", MODES[self.mode]));
         for (t, on) in TOGGLES.iter().zip(self.toggles) {
             out.push_str(&format!("{}={}\n", t.key, on));
@@ -210,7 +210,7 @@ impl Page for TouchPage {
         "Touch Controls"
     }
     fn place(&self) -> Place {
-        Place::HorizonSettings
+        Place::Controls
     }
     fn rows(&self, rows: &mut Vec<Row>) {
         with_model(|m| {

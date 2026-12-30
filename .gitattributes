@@ -20,3 +20,6 @@ tools/mixins/*.patch text eol=lf
 # Append-only inventory/ledger tables: independent rows merge without false conflicts (CI still checks syntax and duplicates).
 tools/ci/ignored-tests/*.txt merge=union
 docs/paper-ledger.md merge=union
+# Always and Forever: the 26.3 game patch carries a GIT binary patch; a CRLF checkout on Windows
+# breaks it (git apply: "diff header lacks filename information"), so never convert it.
+packaging/patches/*.patch -text
